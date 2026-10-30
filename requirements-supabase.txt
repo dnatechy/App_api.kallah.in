@@ -1,0 +1,4 @@
+# Optional: install ONLY when Supabase integration is being developed.
+# Core MySQL/R2 dependencies are included for consistency.
+-r requirements.txt
+supabase==2.33.0
