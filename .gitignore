@@ -1,0 +1,36 @@
+# Secrets: keep runtime values off GitHub
+.env
+.env.*
+!.env.example
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments (actual cPanel virtualenv lives outside this app folder)
+.venv/
+venv/
+env/
+virtualenv/
+
+# Server-generated runtime files
+*.log
+*.pid
+*.sock
+tmp/
+logs/
+uploads/
+*.sqlite
+*.sqlite3
+
+# cPanel-managed web server configuration
+/.htaccess
+
+# Local editor/OS metadata
+.DS_Store
+Thumbs.db
