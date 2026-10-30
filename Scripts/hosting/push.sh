@@ -10,10 +10,10 @@ guard_tracked_secrets
 printf 'Files staged for commit:\n'
 git diff --cached --name-only
 if git diff --cached --quiet; then
-  echo "Nothing new to push."
-  exit 0
+  echo "No new changes to commit; checking for earlier unpushed commits."
+else
+  echo "Review the paths above. Application source may still contain hardcoded secrets."
+  git commit -m "$message"
 fi
-echo "Review the paths above. Application source may still contain hardcoded secrets."
-git commit -m "$message"
 git push origin Publish
 echo "Pushed to origin/Publish."

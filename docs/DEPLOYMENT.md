@@ -6,6 +6,14 @@
 - `/home/dnatechy/virtualenv/api.kallah.in/<python-version>/` is the **existing** cPanel-managed virtual environment. Never commit, remove, or recreate it through Git.
 - The checked-in `passenger_wsgi.py` currently serves a placeholder response. These scripts do **not** change it or implement DB/R2/Supabase connections.
 
+## First-time Windows Git setup
+If you have not cloned this repository locally, clone the hosting branch:
+```powershell
+git clone --branch Publish https://github.com/dnatechy/App_api.kallah.in.git
+cd App_api.kallah.in
+```
+If you already cloned `main`, use `git fetch origin Publish` then `git switch --track origin/Publish` (or `git switch Publish` if your local branch already exists). Use Git Credential Manager/GitHub sign-in for this private repository.
+
 ## Windows PowerShell (from repository root)
 ```powershell
 .\Scripts\windows\install.ps1 -PythonVersion 3.10
