@@ -28,6 +28,16 @@ uploads/
 *.sqlite
 *.sqlite3
 
+# Private keys, database dumps and local backup files
+*.pem
+*.key
+*.p12
+*.pfx
+*.sql
+*.sql.gz
+.secrets/
+backups/
+
 # cPanel-managed web server configuration
 /.htaccess
 
