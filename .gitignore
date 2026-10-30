@@ -44,3 +44,10 @@ backups/
 # Local editor/OS metadata
 .DS_Store
 Thumbs.db
+
+# Development-only assets should not be deployed to this hosting branch.
+.vscode/
+.ai/
+docs/
+Scripts/windows/
+dev_server.py

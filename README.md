@@ -1,17 +1,14 @@
-# KALLAH API — api.kallah.in
+# KALLAH API — Production Hosting (`Publish`)
 
-MilesWeb cPanel / Passenger Python API. **`Publish`** is the two-way Windows ↔ GitHub ↔ Hosting branch. Current `passenger_wsgi.py` is a placeholder; DB and Cloudflare R2 integrations are planned.
+MilesWeb cPanel Python/Passenger application at `/home/dnatechy/api.kallah.in`. Development is in `Dev_v01`.
 
-**Hosting (Linux / cPanel Terminal):**
+**Hosting deploy (Linux Terminal):**
 ```bash
 cd /home/dnatechy/api.kallah.in && bash Scripts/hosting/deploy.sh
-bash Scripts/hosting/push.sh "Server changes"  # or bash Scripts/hosting/restart.sh
+```
+**Hosting push / restart:**
+```bash
+bash Scripts/hosting/push.sh "Server update"   # or bash Scripts/hosting/restart.sh
 ```
 
-**Windows (PowerShell / repo root):**
-```powershell
-.\Scripts\windows\install.ps1 -PythonVersion 3.10   # match the hosting Python version
-.\Scripts\windows\pull.ps1; .\Scripts\windows\push.ps1 -Message "Dev changes"
-```
-
-Core packages: `requirements.txt`; optional future Supabase SDK: `requirements-supabase.txt`. Never commit `.env`, credentials, or cPanel virtualenv. More details: [Deployment guide](docs/DEPLOYMENT.md).
+Install uses the existing cPanel Python environment and root `requirements.txt`; `requirements-supabase.txt` is future optional. Keep secrets in untracked `.env`. The current `passenger_wsgi.py` is a placeholder.
