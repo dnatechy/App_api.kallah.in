@@ -42,3 +42,5 @@ Current scope: verified first-time native device activation and two owner-only *
 5. When testing finishes set KALLAH_DEVICE_TEST_ENABLED=false and restart Passenger. Do not run destructive SQL reset. For release rollback, restore reviewed Publish commit and redeploy with operator consent.
 
 No runtime tests were run against your hosting database or live keys by GitHub authoring.
+
+Reauthentication after 30-day session expiry: on the SAME registered native installation, re-enter owner email/password and both activation keys and reuse the securely saved installation_instance_id plus activation_request_id. Server creates a fresh session without returning sqlite_key_hex again after the first 10-minute retry window; keep using the existing OS-secured SQLite key. A different installed instance still receives 409 DEVICE_ALREADY_ACTIVATED, requiring authorized admin recovery/rebinding. Never regenerate the local key on reauthentication.
