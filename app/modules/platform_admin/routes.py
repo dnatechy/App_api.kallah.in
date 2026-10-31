@@ -1,0 +1,343 @@
+"""HTTPS-only, narrow CORS Platform Admin routes; all writes stage or prove approval."""
+from functools import wraps
+from flask import Blueprint, request, current_app, make_response
+from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError, IntegrityError
+from app.core.errors import ApiError
+from app.core.response import success, failure
+from . import service as s, tables as t, crypto as c, management as m
+
+blueprint = Blueprint('platform_admin', __name__)
+
+
+def origins():
+    return current_app.config['ADMIN_ALLOWED_ORIGINS']
+
+
+@blueprint.before_request
+def boundary():
+    origin = request.headers.get('Origin')
+    if origin and origin not in origins():
+        c.fail('ORIGIN_DENIED', 403, 'Browser origin is not allowed')
+    if request.method == 'OPTIONS':
+        if not origin:
+            c.fail('ORIGIN_DENIED', 403, 'Browser origin required')
+        return '', 204
+    if not current_app.config.get('PLATFORM_ADMIN_ENABLED'):
+        c.fail('ADMIN_DISABLED', 503, 'Platform Admin is not enabled')
+    s.secret()
+    if not request.is_secure:
+        c.fail('HTTPS_REQUIRED', 403, 'HTTPS is required')
+    if request.content_length and request.content_length > 32768:
+        c.fail('REQUEST_TOO_LARGE', 413, 'Admin request exceeds the size limit')
+    if request.method not in ('GET', 'HEAD') and not request.headers.get('Authorization', '').startswith('Bearer '):
+        if request.path not in ('/api/v1/admin/mobile/challenge', '/api/v1/admin/mobile/session') and not origin:
+            c.fail('ORIGIN_REQUIRED', 403, 'Browser origin required')
+
+
+@blueprint.after_request
+def cors(response):
+    origin = request.headers.get('Origin')
+    if origin in origins():
+        response.headers['Access-Control-Allow-Origin'] = origin
+        response.headers['Access-Control-Allow-Credentials'] = 'true'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-CSRF-Token, Authorization'
+        response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, OPTIONS'
+        response.headers['Vary'] = 'Origin'
+    if request.path.endswith('/logout') and response.status_code == 200:
+        cookie(response, '__Host-kallah_admin', '', 0)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@blueprint.errorhandler(SQLAlchemyError)
+def database_error(error):
+    if isinstance(error, IntegrityError):
+        return failure('CONSTRAINT_CONFLICT', 'A conflicting record or dependency prevents this change', 409)
+    return failure('ADMIN_UNAVAILABLE', 'Platform Admin database setup or connection is unavailable', 503)
+
+
+@blueprint.errorhandler(RuntimeError)
+def configuration_error(error):
+    return failure('ADMIN_UNAVAILABLE', 'Platform Admin setup is incomplete', 503)
+
+
+def body():
+    value = request.get_json(silent=True)
+    if not isinstance(value, dict):
+        c.fail('INVALID_JSON', 400, 'A JSON object is required')
+    return value
+
+
+def reply(value, status=200):
+    # Returned errors are raised AFTER the transaction commits failed-attempt state.
+    if isinstance(value, ApiError):
+        raise value
+    return success(value, status)
+
+
+def cookie(response, name, value, seconds):
+    response.set_cookie(name, value, max_age=seconds, secure=True, httponly=True, samesite='Strict', path='/')
+
+
+def budget(category):
+    s.limit(category, request.remote_addr or 'unknown')  # Never trust arbitrary X-Forwarded-For.
+
+
+def authenticated(mobile=False):
+    def decorate(fn):
+        @wraps(fn)
+        def call(*args, **kwargs):
+            if request.method != 'GET':
+                budget('modification-code' if request.path.endswith('/commit') else 'authenticated-write')
+            with s.transaction() as db:
+                actor = s.authenticate(db, mobile)
+                result = fn(db, actor, *args, **kwargs)
+            return reply(result)
+        return call
+    return decorate
+
+
+@blueprint.post('/mobile/challenge')
+def mobile_challenge():
+    budget('mobile-auth')
+    with s.transaction() as db:
+        result = s.mobile_challenge(db, body())
+    return reply(result)
+
+
+@blueprint.post('/mobile/session')
+def mobile_session():
+    budget('mobile-auth')
+    with s.transaction() as db:
+        result = s.mobile_session(db, body())
+    return reply(result)
+
+
+@blueprint.get('/me')
+@authenticated()
+def me(db, actor):
+    phone = s.device(db, actor['installation_id'])
+    return {'admin_id': '1', 'role': 'platform_admin', 'kind': actor['kind'],
+            'session_id': actor['session_id'], 'installation_id': actor['installation_id'],
+            'fingerprint': phone['fingerprint'], 'expires_at': actor['expires_at'],
+            'csrf_token': s.csrf(actor['session_id'])}
+
+
+@blueprint.post('/logout')
+@blueprint.post('/mobile/logout')
+@blueprint.post('/browser-login/logout')
+@authenticated()
+def logout(db, actor):
+    db.execute(update(t.sessions).where(t.sessions.c.session_id == actor['session_id']).values(revoked_at=c.now()))
+    s.audit(db, 'session.logout', actor['session_id'], actor=actor)
+    return {'status': 'revoked'}
+
+
+@blueprint.post('/browser-login/start')
+def start():
+    budget('browser-login')
+    metadata = ''.join(ch for ch in request.headers.get('User-Agent', '') if 32 <= ord(ch) < 127)[:200]
+    # Metadata is descriptive only, never an identity/authorization factor.
+    with s.transaction() as db:
+        result, binding = s.start_login(db, metadata)
+    response = make_response(*success(result))
+    cookie(response, '__Host-kallah_login', binding, 90)
+    return response
+
+
+@blueprint.post('/browser-login/verify')
+def verify():
+    budget('browser-code')
+    with s.transaction() as db:
+        result = s.verify_login(db, body())
+    if isinstance(result, ApiError):
+        raise result
+    token = result.pop('token')
+    response = make_response(*success(result))
+    cookie(response, '__Host-kallah_admin', token, 28800)
+    cookie(response, '__Host-kallah_login', '', 0)
+    return response
+
+
+@blueprint.get('/browser-login/status')
+def login_status():
+    with s.transaction() as db:
+        row = s.bound_login(db, request.args.get('login_id'))
+        result = {k: row[k] for k in ('login_id', 'status', 'expires_at')}
+        if row['expires_at'] <= c.now() and row['status'] not in ('consumed', 'rejected'):
+            result['status'] = 'expired'
+    return reply(result)
+
+
+@blueprint.get('/browser-login/pending')
+@authenticated(mobile=True)
+def pending_logins(db, actor):
+    rows = db.execute(select(t.logins.c.login_id, t.logins.c.metadata, t.logins.c.expires_at).where(
+        t.logins.c.status == 'pending', t.logins.c.expires_at > c.now()).order_by(t.logins.c.created_at).limit(3)).mappings()
+    return {'items': [dict(row) for row in rows]}
+
+
+@blueprint.post('/browser-login/<lid>/challenge')
+@authenticated(mobile=True)
+def login_challenge(db, actor, lid):
+    return s.login_challenge(db, actor, lid, body().get('decision'))
+
+
+@blueprint.post('/browser-login/<lid>/confirm')
+@authenticated(mobile=True)
+def confirm(db, actor, lid):
+    return s.confirm_login(db, actor, lid, body(), 'confirm')
+
+
+@blueprint.post('/browser-login/<lid>/reject')
+@authenticated(mobile=True)
+def reject(db, actor, lid):
+    return s.confirm_login(db, actor, lid, body(), 'reject')
+
+
+@blueprint.get('/sessions')
+@authenticated(mobile=True)
+def sessions(db, actor):
+    rows = db.execute(select(t.sessions.c.session_id, t.sessions.c.kind, t.sessions.c.metadata,
+        t.sessions.c.created_at, t.sessions.c.last_seen, t.sessions.c.expires_at, t.sessions.c.revoked_at)
+        .where(t.sessions.c.revoked_at.is_(None), t.sessions.c.expires_at > c.now()).order_by(t.sessions.c.created_at.desc()).limit(50)).mappings()
+    return {'items': [dict(r) for r in rows]}
+
+
+@blueprint.post('/sessions/<sid>/challenge')
+@authenticated(mobile=True)
+def revoke_challenge(db, actor, sid):
+    s.active_session(db, c.uuid(sid))
+    return s.challenge(db, actor['installation_id'], actor['session_id'], 'session.revoke', sid,
+                       {'session_id': sid}, '/sessions/' + sid + '/revoke')
+
+
+@blueprint.post('/sessions/<sid>/revoke')
+@authenticated(mobile=True)
+def revoke(db, actor, sid):
+    s.proof(db, body(), actor['installation_id'], actor['session_id'], 'session.revoke', sid, {'session_id': sid})
+    db.execute(update(t.sessions).where(t.sessions.c.session_id == sid).values(revoked_at=c.now()))
+    s.audit(db, 'session.revoke', sid, actor=actor)
+    return {'status': 'revoked'}
+
+
+@blueprint.get('/dashboard')
+@authenticated()
+def dashboard(db, actor):
+    return m.dashboard(db)
+
+
+@blueprint.get('/system/providers')
+@authenticated()
+def providers(db, actor):
+    return {'database': 'connected', 'r2': 'not_probed', 'admin_enabled': True,
+            'schema_version': 5, 'timestamp': c.now()}
+
+
+@blueprint.get('/audit')
+@authenticated()
+def audit(db, actor):
+    page = m.number(request.args.get('page', 1))
+    size = min(m.number(request.args.get('page_size', 20)), 50)
+    rows = db.execute(select(t.audit).order_by(t.audit.c.created_at.desc(), t.audit.c.audit_id).limit(size).offset((page-1)*size)).mappings()
+    return {'items': [dict(r) for r in rows], 'page': page, 'page_size': size}
+
+
+@blueprint.post('/approvals')
+@authenticated()
+def stage(db, actor):
+    return s.stage(db, actor, body())
+
+
+@blueprint.get('/approvals')
+@blueprint.get('/approvals/pending')
+@authenticated()
+def approvals(db, actor):
+    query = select(t.approvals)
+    if actor['kind'] != 'mobile':
+        query = query.where(t.approvals.c.session_id == actor['session_id'])
+    if request.path.endswith('/pending'):
+        query = query.where(t.approvals.c.status == 'pending', t.approvals.c.expires_at > c.now())
+    page = m.number(request.args.get('page', 1))
+    rows = db.execute(query.order_by(t.approvals.c.created_at.desc()).limit(20).offset((page-1)*20)).mappings()
+    return {'items': [s.visible_approval(row) for row in rows], 'page': page, 'page_size': 20}
+
+
+@blueprint.get('/approvals/<aid>')
+@authenticated()
+def approval(db, actor, aid):
+    row = s.one(db, t.approvals, t.approvals.c.approval_id == c.uuid(aid))
+    if actor['kind'] != 'mobile' and row['session_id'] != actor['session_id']:
+        c.fail()
+    return s.visible_approval(row)
+
+
+@blueprint.post('/approvals/<aid>/challenge')
+@authenticated(mobile=True)
+def approval_challenge(db, actor, aid):
+    return s.approval_challenge(db, actor, aid, body())
+
+
+@blueprint.post('/approvals/<aid>/decide')
+@authenticated(mobile=True)
+def decide(db, actor, aid):
+    return s.decide(db, actor, aid, body())
+
+
+@blueprint.post('/approvals/<aid>/commit')
+@authenticated()
+def commit(db, actor, aid):
+    return s.commit_browser(db, actor, aid, body())
+
+
+@blueprint.get('/tenants/<tid>/branches')
+@authenticated()
+def tenant_branches(db, actor, tid):
+    return m.listing(db, 'branches', {**request.args, 'tenant_id': tid})
+
+
+@blueprint.route('/plans/<pid>/entitlements', methods=['GET', 'PATCH'])
+@authenticated()
+def plan_entitlements(db, actor, pid):
+    if request.method == 'GET':
+        return m.listing(db, 'entitlements', {**request.args, 'plan_id': pid})
+    value = body()
+    target = str(m.number(pid)) + '~' + str(m.number(value.pop('feature_id', None)))
+    return s.stage(db, actor, {**value, 'resource': 'entitlements', 'operation': 'update', 'target_id': target})
+
+
+@blueprint.route('/<name>', methods=['GET', 'POST'])
+@authenticated()
+def collection(db, actor, name):
+    if request.method == 'GET':
+        return m.listing(db, name, request.args)
+    return s.stage(db, actor, {**body(), 'resource': name, 'operation': 'create'})
+
+
+@blueprint.route('/<name>/<target>', methods=['GET', 'PATCH'])
+@authenticated()
+def record(db, actor, name, target):
+    if request.method == 'GET':
+        return m.detail(db, name, target)
+    return s.stage(db, actor, {**body(), 'resource': name, 'operation': 'update', 'target_id': target})
+
+
+@blueprint.post('/devices/register')
+@authenticated()
+def register_device(db, actor):
+    return s.stage(db, actor, {**body(), 'resource': 'devices', 'operation': 'create'})
+
+
+@blueprint.post('/licenses/<target>/renew')
+@authenticated()
+def renew(db, actor, target):
+    return s.stage(db, actor, {**body(), 'resource': 'licenses', 'operation': 'update', 'target_id': target})
+
+
+@blueprint.post('/licenses/<target>/rotate-key')
+@blueprint.post('/devices/<target>/rotate-installation-key')
+@authenticated()
+def rotate(db, actor, target):
+    name = 'licenses' if '/licenses/' in request.path else 'devices'
+    return s.stage(db, actor, {**body(), 'resource': name, 'operation': 'rotate-key', 'target_id': target})

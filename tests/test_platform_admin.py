@@ -1,0 +1,215 @@
+"""Eight focused local tests. Ephemeral SQL double; NEVER connects to MySQL.
+
+Exercises real Flask routes, real P-256 signatures and transaction decisions.
+SQLite is only a test double; MySQL locking/migration acceptance remains manual.
+"""
+import base64
+import hashlib
+import json
+import unittest
+from unittest.mock import patch
+from datetime import timedelta
+from sqlalchemy import create_engine, insert, select, update
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from app import create_app
+from app.modules.platform_admin import tables as t, management as m, crypto as c
+
+
+class AdminSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine('sqlite://')
+        t.metadata.create_all(self.engine)
+        m.meta.create_all(self.engine)
+        self.clock = patch.object(c, 'now', return_value=1800000000)
+        self.now = self.clock.start()
+        self.app = create_app({'TESTING': True, 'PLATFORM_ADMIN_ENABLED': True,
+            'ADMIN_CODE_SECRET': 'ab' * 32, 'ADMIN_TEST_ENGINE': self.engine})
+        self.web = self.app.test_client()
+        self.phone = self.app.test_client()
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.phone_id = c.uid()
+        raw = self.key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        with self.engine.begin() as db:
+            db.execute(insert(t.admins).values(admin_id=1, status='active', schema_version=5, created_at=c.now()))
+            db.execute(insert(t.devices).values(installation_id=self.phone_id, admin_id=1, public_key=raw,
+                fingerprint=hashlib.sha256(raw).hexdigest(), label='Test phone', status='active', created_at=c.now()))
+            db.execute(insert(m.plans).values(plan_id=1, plan_code='mini', plan_name='Mini', device_limit=1, status='active', created_at=m.utc(), updated_at=m.utc()))
+            db.execute(insert(m.branches).values(branch_id=1, tenant_id=1, tenant_code='T1', tenant_name='Test Tenant', business_type='retail', tenant_status='active', branch_code='B1', branch_name='Main', branch_status='active', timezone_name='UTC', sync_revision=0, created_at=m.utc(), updated_at=m.utc()))
+            db.execute(insert(m.licenses).values(license_id=1, tenant_id=1, branch_id=1, plan_id=1, status='active', activation_key_digest=b'x'*32, valid_from=m.utc()-timedelta(days=1), valid_until=m.utc()+timedelta(days=30), created_at=m.utc(), updated_at=m.utc()))
+        self.auth = {}
+        self.csrf = ''
+
+    def tearDown(self):
+        self.clock.stop()
+        self.engine.dispose()
+
+    def call(self, path, data=None, phone=False, method='POST', headers=None):
+        extra = self.auth.copy() if phone else {'Origin': 'https://admin.kallah.in', 'X-CSRF-Token': self.csrf}
+        extra.update(headers or {})
+        return (self.phone if phone else self.web).open('/api/v1/admin'+path, method=method,
+            json=data, headers=extra, base_url='https://api.kallah.in')
+
+    def data(self, response):
+        self.assertEqual(response.status_code, 200, response.get_json())
+        return response.get_json()['data']
+
+    def signed(self, challenge):
+        return {'challenge_id': challenge['challenge_id'], 'signature': base64.b64encode(
+            self.key.sign(challenge['signing_payload'].encode(), ec.ECDSA(hashes.SHA256()))).decode()}
+
+    def mobile(self):
+        value = self.data(self.call('/mobile/challenge', {'installation_id': self.phone_id}, phone=True))
+        result = self.data(self.call('/mobile/session', {'installation_id':self.phone_id, **self.signed(value)}, phone=True))
+        self.auth = {'Authorization': 'Bearer '+result['token']}
+        return result
+
+    def browser(self):
+        start = self.data(self.call('/browser-login/start', {}))
+        self.csrf = start['csrf_token']
+        lid = start['login_id']
+        challenge = self.data(self.call('/browser-login/'+lid+'/challenge', {'decision':'confirm'}, phone=True))
+        with patch('secrets.randbelow', return_value=42):
+            confirmed = self.data(self.call('/browser-login/'+lid+'/confirm', self.signed(challenge), phone=True))
+        self.assertEqual(confirmed['code'], '0042')
+        response = self.call('/browser-login/verify', {'login_id':lid,'code':'0042'})
+        result = self.data(response)
+        self.assertNotIn('token', result)
+        self.assertIn('HttpOnly', response.headers['Set-Cookie'])
+        self.assertIn('Secure', response.headers['Set-Cookie'])
+        self.csrf = result['csrf_token']
+        return result
+
+    def stage(self, operation='update', resource='plans', target='1', changes=None, phone=False):
+        record = self.data(self.call('/'+resource+'/'+target, method='GET', phone=phone))
+        return self.data(self.call('/approvals', {'idempotency_key':c.uid(), 'resource':resource,
+            'operation':operation, 'target_id':target, 'expected_revision':record['revision'],
+            'reason':'Reviewed test change', 'changes': changes if changes is not None else {'plan_name':'Revised'}}, phone=phone))
+
+    def approve(self, row):
+        aid = row['approval_id']
+        body = {'decision':'approve','reason':'Reviewed exact diff'}
+        challenge = self.data(self.call('/approvals/'+aid+'/challenge', body, phone=True))
+        return self.call('/approvals/'+aid+'/decide', {**body, **self.signed(challenge)}, phone=True)
+
+    def test_01_default_off_missing_schema_and_pos_routes(self):
+        self.app.config['PLATFORM_ADMIN_ENABLED'] = False
+        self.assertEqual(self.call('/dashboard', method='GET').status_code, 503)
+        public = self.web.get('/api/v1/health')
+        self.assertEqual(public.status_code, 200)
+        routes = {r.rule for r in self.app.url_map.iter_rules()}
+        for route in ('/api/v1/devices/activate','/api/v1/devices/status','/api/v1/auth/refresh','/api/v1/diagnostics/connections'):
+            self.assertIn(route, routes)
+        self.app.config['PLATFORM_ADMIN_ENABLED'] = True
+        t.metadata.drop_all(self.engine)
+        self.assertEqual(self.call('/dashboard', method='GET').status_code, 503)
+        self.assertEqual(self.web.get('/api/v1/health').status_code, 200)
+
+    def test_02_owner_spoof_unsigned_wrong_and_replayed_phone_proof(self):
+        self.assertEqual(self.call('/me', method='GET', headers={'Authorization':'Bearer tenant-owner-token'}).status_code,401)
+        self.assertEqual(self.call('/mobile/challenge', {'installation_id':c.uid()}, phone=True).status_code,401)
+        value = self.data(self.call('/mobile/challenge', {'installation_id':self.phone_id}, phone=True))
+        self.assertEqual(self.call('/mobile/session', {'installation_id':self.phone_id, 'challenge_id':value['challenge_id'], 'biometric_success':True}, phone=True).status_code,401)
+        signed = self.signed(value)
+        signed['signature'] = base64.b64encode(b'not a signature').decode()
+        self.assertEqual(self.call('/mobile/session', {'installation_id':self.phone_id, **signed}, phone=True).status_code,401)
+        signed = self.signed(value)
+        self.data(self.call('/mobile/session', {'installation_id':self.phone_id, **signed}, phone=True))
+        self.assertEqual(self.call('/mobile/session', {'installation_id':self.phone_id, **signed}, phone=True).status_code,409)
+
+    def test_03_four_digit_requires_signed_phone_browser_binding_and_leading_zero(self):
+        self.mobile()
+        start = self.data(self.call('/browser-login/start', {}))
+        self.csrf = start['csrf_token']
+        self.assertNotIn('code', start)
+        self.assertEqual(self.call('/browser-login/verify', {'login_id':start['login_id'],'code':'0042'}).status_code,409)
+        self.browser()
+        self.assertEqual(self.data(self.call('/me',method='GET'))['role'], 'platform_admin')
+        self.assertEqual(self.call('/approvals/'+c.uid()+'/challenge', {'decision':'approve'}).status_code,403)
+        self.assertNotIn('code_hash', self.data(self.call('/browser-login/pending',method='GET',phone=True)))
+
+    def test_04_three_guesses_expiry_and_rate_budget_persist(self):
+        self.mobile()
+        start = self.data(self.call('/browser-login/start', {}))
+        self.csrf = start['csrf_token']
+        lid = start['login_id']
+        value = self.data(self.call('/browser-login/'+lid+'/challenge', {'decision':'confirm'},phone=True))
+        code = self.data(self.call('/browser-login/'+lid+'/confirm', self.signed(value),phone=True))['code']
+        bad = '9999' if code != '9999' else '0000'
+        for i in range(3):
+            self.assertEqual(self.call('/browser-login/verify', {'login_id':lid,'code':bad}).status_code,401)
+            self.now.return_value += 10
+        self.assertEqual(self.call('/browser-login/verify', {'login_id':lid,'code':code}).status_code,409)
+        with self.engine.connect() as db:
+            row = db.execute(select(t.logins).where(t.logins.c.login_id==lid)).mappings().one()
+            self.assertEqual(row['attempts'],3)
+            self.assertEqual(row['status'],'locked')
+        value = self.data(self.call('/mobile/challenge', {'installation_id':self.phone_id},phone=True))
+        self.now.return_value += 61
+        self.assertEqual(self.call('/mobile/session', {'installation_id':self.phone_id,**self.signed(value)},phone=True).status_code,409)
+        for _ in range(12):
+            result = self.call('/mobile/challenge', {'installation_id':c.uid()},phone=True)
+        self.assertEqual(result.status_code,429)
+
+    def test_05_csrf_origin_and_revoked_phone_invalidate_browser(self):
+        self.mobile()
+        self.browser()
+        self.assertEqual(self.call('/logout', {}, headers={'X-CSRF-Token':'bad'}).status_code,403)
+        self.assertEqual(self.call('/me',method='GET',headers={'Origin':'https://evil.example'}).status_code,403)
+        with self.engine.begin() as db:
+            db.execute(update(t.devices).where(t.devices.c.installation_id==self.phone_id).values(status='revoked',revoked_at=c.now()))
+        self.assertEqual(self.call('/me',method='GET').status_code,401)
+        self.assertEqual(self.call('/me',method='GET',phone=True).status_code,401)
+
+    def test_06_browser_change_stays_pending_until_distinct_six_digit_commit(self):
+        self.mobile()
+        self.browser()
+        row = self.stage()
+        aid = row['approval_id']
+        self.assertEqual(self.data(self.call('/plans/1',method='GET'))['plan_name'],'Mini')
+        code = self.data(self.approve(row))['code']
+        self.assertEqual(len(code),6)
+        self.assertEqual(self.data(self.call('/plans/1',method='GET'))['plan_name'],'Mini')
+        self.assertEqual(self.call('/approvals/'+aid+'/commit',{'code':'0042'}).status_code,401)
+        self.now.return_value += 3
+        result = self.data(self.call('/approvals/'+aid+'/commit',{'code':code}))
+        self.assertEqual(result['status'],'completed')
+        self.assertEqual(self.data(self.call('/plans/1',method='GET'))['plan_name'],'Revised')
+        self.assertEqual(self.call('/approvals/'+aid+'/commit',{'code':code}).status_code,409)
+        self.assertNotIn(code, str(self.data(self.call('/approvals/'+aid,method='GET'))))
+
+    def test_07_stale_and_tampered_payload_never_commit(self):
+        self.mobile()
+        row = self.stage(phone=True)
+        with self.engine.begin() as db:
+            db.execute(update(m.plans).where(m.plans.c.plan_id==1).values(plan_name='Concurrent edit'))
+        result = self.approve(row)
+        self.assertEqual(result.status_code,409,result.get_json())
+        self.assertEqual(self.data(self.call('/plans/1',method='GET',phone=True))['plan_name'],'Concurrent edit')
+        row = self.stage(phone=True)
+        with self.engine.begin() as db:
+            db.execute(update(t.approvals).where(t.approvals.c.approval_id==row['approval_id']).values(payload='{}'))
+        self.assertEqual(self.approve(row).status_code,409)
+
+    def test_08_rotation_digest_commit_once_and_claimed_device_guard(self):
+        self.mobile()
+        row = self.stage('rotate-key','licenses',changes={},phone=True)
+        result = self.data(self.approve(row))
+        key = result['one_time_key']['value']
+        self.assertRegex(key,r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        with self.engine.connect() as db:
+            digest = db.execute(select(m.licenses.c.activation_key_digest)).scalar_one()
+            self.assertEqual(digest,hashlib.sha256(key.encode()).digest())
+            stored = db.execute(select(t.approvals.c.result)).scalar_one()
+            self.assertNotIn(key,stored)
+            self.assertEqual(db.execute(select(t.audit.c.audit_id).where(t.audit.c.event=='change.committed')).fetchall().__len__(),1)
+        self.assertNotIn(key,str(self.data(self.call('/licenses/1',method='GET',phone=True))))
+        with self.engine.begin() as db:
+            db.execute(insert(m.devices).values(device_id=1,tenant_id=1,branch_id=1,license_id=1,install_key_digest=b'y'*32,status='active',platform='android',activation_claimed_at=m.utc(),installation_instance_id=c.uid(),updated_at=m.utc()))
+        record = self.data(self.call('/devices/1',method='GET',phone=True))
+        response = self.call('/approvals', {'idempotency_key':c.uid(),'resource':'devices','operation':'rotate-key','target_id':'1','expected_revision':record['revision'],'changes':{},'reason':'Test'},phone=True)
+        self.assertEqual(response.status_code,409)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -17,6 +18,9 @@ def load_settings() -> dict:
         "JSON_SORT_KEYS": False,
         "APP_ENV": os.getenv("APP_ENV", "production"),
         "TESTING": False,
+        "PLATFORM_ADMIN_ENABLED": os.getenv("KALLAH_PLATFORM_ADMIN_ENABLED", "false").lower() == "true",
+        "ADMIN_CODE_SECRET": os.getenv("KALLAH_ADMIN_CODE_SECRET_HEX", ""),
+        "ADMIN_ALLOWED_ORIGINS": _admin_origins(),
     }
 
 
@@ -31,3 +35,22 @@ def required(name: str) -> str:
     if name == "APP_SECRET_KEY" and len(value) < 32:
         raise RuntimeError("APP_SECRET_KEY must contain at least 32 characters")
     return value
+
+
+def _admin_origins():
+    origins = {'https://admin.kallah.in'}
+    if os.getenv('APP_ENV', 'production') != 'development':
+        return origins
+    for value in os.getenv('KALLAH_ADMIN_DEV_ORIGINS', '').split(','):
+        value = value.strip()
+        try:
+            parsed = urlsplit(value)
+            valid = (parsed.hostname in ('localhost', '127.0.0.1')
+                     and parsed.scheme in ('http', 'https') and parsed.port
+                     and not parsed.username and not parsed.password
+                     and not parsed.path and not parsed.query and not parsed.fragment)
+        except ValueError:
+            valid = False
+        if valid:
+            origins.add(value)
+    return origins

@@ -1,0 +1,503 @@
+"""Allowlisted SQL projections and approved changes against the existing POS schema.
+
+No reflection, arbitrary SQL identifiers, hard deletes, password reads or SQLite keys.
+All admin writes serialize on the singleton admin row; target/dependency rows are
+also locked to coordinate with POS activation. Revisions include full row state.
+"""
+import hashlib
+import re
+import secrets
+from datetime import datetime, timezone
+from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, String,
+                        DateTime, LargeBinary, select, update, insert, func, and_, or_)
+from . import crypto as c, tables as a
+
+meta = MetaData()
+
+def table(name, fields, pk):
+    cols = []
+    for field in fields.split():
+        if field.endswith('_at') or field in ('valid_from', 'valid_until', 'access_from', 'access_until'):
+            kind = DateTime
+        elif field.endswith('_digest'):
+            kind = LargeBinary(32)
+        elif field.endswith('_id') or field.endswith('_bytes') or field in ('device_limit', 'media_file_limit', 'media_file_count', 'is_allowed', 'is_enabled', 'is_system_owner_only', 'sync_revision'):
+            kind = BigInteger if field != pk else Integer
+        else:
+            kind = String(255)
+        cols.append(C(field, kind, primary_key=field == pk))
+    return Table(name, meta, *cols)
+
+branches = table('org_tenants', 'branch_id tenant_id tenant_code tenant_name business_type tenant_status branch_code branch_name branch_status timezone_name created_at updated_at sync_revision', 'branch_id')
+users = table('org_users', 'user_id tenant_id email password_hash status created_at updated_at', 'user_id')
+assignments = table('org_user_branches', 'assignment_id user_id tenant_id branch_id role_code status access_from access_until created_at updated_at', 'assignment_id')
+plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_limit_bytes media_storage_limit_bytes media_file_limit status created_at updated_at', 'plan_id')
+features = table('org_features', 'feature_id feature_code feature_name feature_group is_system_owner_only status updated_at', 'feature_id')
+entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
+permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
+licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest status valid_from valid_until created_at updated_at', 'license_id')
+devices = table('org_devices', 'device_id tenant_id branch_id license_id install_key_digest platform device_label status activated_at last_verified_at revoked_at activation_claimed_at installation_instance_id updated_at', 'device_id')
+usage = table('org_branch_usage', 'branch_id tenant_id db_used_bytes media_used_bytes media_file_count measured_at updated_at', 'branch_id')
+
+RESOURCES = {
+ 'tenants': (branches, 'tenant_id', {'tenant_name', 'business_type', 'tenant_status'}),
+ 'branches': (branches, 'branch_id', {'branch_name', 'branch_code', 'branch_status', 'timezone_name'}),
+ 'users': (users, 'user_id', {'email', 'status'}),
+ 'assignments': (assignments, 'assignment_id', {'role_code', 'status', 'access_from', 'access_until'}),
+ 'plans': (plans, 'plan_id', {'plan_name', 'device_limit', 'db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit', 'status'}),
+ 'features': (features, 'feature_id', set()),
+ 'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
+ 'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
+ 'licenses': (licenses, 'license_id', {'plan_id', 'status', 'valid_from', 'valid_until'}),
+ 'devices': (devices, 'device_id', {'device_label', 'status'}),
+ 'usage': (usage, 'branch_id', set()),
+}
+HIDDEN = {'password_hash', 'activation_key_digest', 'install_key_digest'}
+STATUSES = {
+ 'tenant_status': {'pending', 'active', 'disabled', 'suspended'},
+ 'branch_status': {'active', 'disabled'},
+ 'users': {'invited', 'active', 'suspended', 'disabled'},
+ 'assignments': {'active', 'disabled'}, 'plans': {'active', 'disabled'},
+ 'licenses': {'draft', 'active', 'suspended', 'expired', 'revoked'},
+ 'devices': {'active', 'disabled', 'revoked'},
+}
+
+
+def utc():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def wire(value):
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc).isoformat()
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, int):
+        return str(value)  # Preserve unsigned BIGINT across Flutter Web JSON.
+    return value
+
+
+def resource(name):
+    if name not in RESOURCES:
+        c.fail('NOT_FOUND', 404, 'Unknown management resource')
+    return RESOURCES[name]
+
+
+def number(value, zero=False):
+    if isinstance(value, bool) or not re.fullmatch(r'[0-9]{1,19}', str(value)):
+        c.fail('INVALID_INPUT', 400, 'Expected a numeric identifier or limit')
+    result = int(value)
+    if result < (0 if zero else 1) or result > 2 ** 63 - 1:
+        c.fail('INVALID_INPUT', 400, 'Number is out of range')
+    return result
+
+
+def condition(name, target):
+    tbl, pk, _ = resource(name)
+    keys = (pk,) if isinstance(pk, str) else pk
+    values = str(target).split('~')
+    if len(keys) != len(values):
+        c.fail('INVALID_INPUT', 400, 'Invalid resource identifier')
+    clauses = []
+    for key, value in zip(keys, values):
+        if key == 'role_code':
+            if value not in ('manager', 'senior_employee', 'employee'):
+                c.fail('INVALID_INPUT', 400, 'Owner overrides are not supported')
+        else:
+            value = number(value, zero=key in ('branch_id', 'user_id') and name == 'permissions')
+        clauses.append(tbl.c[key] == value)
+    return and_(*clauses)
+
+
+def target_id(name, row):
+    _, pk, _ = resource(name)
+    keys = (pk,) if isinstance(pk, str) else pk
+    return '~'.join(str(row[key]) for key in keys)
+
+
+def snapshot(db, name, target):
+    tbl, pk, _ = resource(name)
+    ordering = [tbl.c[key] for key in ((pk,) if isinstance(pk, str) else pk)]
+    if name == 'tenants':
+        ordering.append(tbl.c.branch_id)
+    return [dict(r) for r in db.execute(select(tbl).where(condition(name, target)).order_by(*ordering).with_for_update()).mappings()]
+
+
+def revision(db, name, target, rows):
+    key = name + ':' + str(target)
+    version = db.execute(select(a.versions.c.revision).where(a.versions.c.resource_key == key)).scalar_one_or_none() or 0
+    return c.digest(c.canonical({'version': version, 'rows': [{k: wire(v) for k, v in r.items()} for r in rows]}))
+
+
+def project(db, name, row, rows=None):
+    target = target_id(name, row)
+    result = {k: wire(v) for k, v in row.items() if k not in HIDDEN}
+    if name == 'tenants':
+        result = {k: result[k] for k in ('tenant_id', 'tenant_code', 'tenant_name', 'business_type', 'tenant_status', 'created_at', 'updated_at')}
+        result['branch_count'] = len(rows or [])
+    result['id'] = target
+    result['revision'] = revision(db, name, target, rows or [row])
+    if name in ('licenses', 'devices'):
+        result['key_present'] = True
+    return result
+
+
+def listing(db, name, params):
+    tbl, pk, _ = resource(name)
+    page = number(params.get('page', 1))
+    size = min(number(params.get('page_size', 20)), 50)
+    if page > 10000:
+        c.fail('INVALID_INPUT', 400, 'Page out of range')
+    clauses = []
+    for key in ('tenant_id', 'branch_id', 'plan_id'):
+        if params.get(key) and key in tbl.c:
+            clauses.append(tbl.c[key] == number(params[key]))
+    status_field = 'tenant_status' if name == 'tenants' else 'branch_status' if name == 'branches' else 'status'
+    if params.get('status') and status_field in tbl.c:
+        clauses.append(tbl.c[status_field] == str(params['status'])[:20])
+    if params.get('q'):
+        query = str(params['q'])[:100].replace('!', '!!').replace('%', '!%').replace('_', '!_')
+        searchable = [col for col in tbl.c if col.name.endswith('_name') or col.name in ('email', 'device_label', 'feature_code', 'role_code')]
+        if searchable:
+            clauses.append(or_(*(col.like('%' + query + '%', escape='!') for col in searchable)))
+    order = pk if isinstance(pk, str) else pk[0]
+    allowed_sort = {order, 'created_at', status_field, 'tenant_name', 'branch_name', 'email', 'plan_name', 'device_label'}
+    sort = str(params.get('sort', order))
+    if sort not in allowed_sort or sort not in tbl.c:
+        c.fail('INVALID_INPUT', 400, 'Unsupported sort field')
+    sort_col = tbl.c[sort].desc() if params.get('direction') == 'desc' else tbl.c[sort].asc()
+    if name == 'tenants':
+        count = db.execute(select(func.count(func.distinct(tbl.c.tenant_id))).where(*clauses)).scalar_one()
+        ids = db.execute(select(tbl.c.tenant_id).where(*clauses).group_by(tbl.c.tenant_id)
+            .order_by((func.min(tbl.c[sort]).desc() if params.get('direction') == 'desc' else func.min(tbl.c[sort]).asc()), tbl.c.tenant_id)
+            .limit(size).offset((page - 1) * size)).scalars().all()
+        items = []
+        for tid in ids:
+            rows = snapshot(db, name, tid)
+            items.append(project(db, name, rows[0], rows))
+    else:
+        count = db.execute(select(func.count()).select_from(tbl).where(*clauses)).scalar_one()
+        rows = db.execute(select(tbl).where(*clauses).order_by(sort_col, tbl.c[order]).limit(size).offset((page - 1) * size)).mappings()
+        items = [project(db, name, dict(row)) for row in rows]
+    return {'items': items, 'page': page, 'page_size': size, 'total': count, 'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
+
+
+def detail(db, name, target):
+    rows = snapshot(db, name, target)
+    if not rows:
+        c.fail('NOT_FOUND', 404, 'Record not found')
+    return project(db, name, rows[0], rows)
+
+
+def normalize(name, changes, create=False):
+    tbl, _, editable = resource(name)
+    allowed = set(editable)
+    if create:
+        allowed |= {
+          'tenants': {'tenant_code', 'branch_code', 'branch_name', 'timezone_name', 'owner_email', 'plan_id'},
+          'branches': {'tenant_id'}, 'users': {'tenant_id'},
+          'assignments': {'tenant_id', 'branch_id', 'user_id'},
+          'licenses': {'tenant_id', 'branch_id'},
+          'devices': {'tenant_id', 'branch_id', 'license_id', 'platform'},
+          'permissions': {'tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'},
+          'entitlements': {'plan_id', 'feature_id'},
+        }.get(name, set())
+    if not isinstance(changes, dict) or not changes or set(changes) - allowed:
+        c.fail('INVALID_FIELDS', 400, 'Unknown, immutable or empty change fields')
+    result = {}
+    for key, value in changes.items():
+        if key.endswith('_id') or key.endswith('_bytes') or key in ('device_limit', 'media_file_limit'):
+            if value is None and key in ('db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit'):
+                result[key] = None
+            else:
+                result[key] = number(value, zero=key in ('branch_id', 'user_id') and name == 'permissions' or key.endswith('_bytes') or key == 'media_file_limit')
+        elif key in ('is_allowed', 'is_enabled'):
+            if value not in (True, False, 0, 1, '0', '1'):
+                c.fail('INVALID_INPUT', 400, 'A boolean permission is required')
+            result[key] = int(value)
+        elif key in ('valid_from', 'valid_until', 'access_from', 'access_until'):
+            if value is None and key.endswith('until'):
+                result[key] = None
+            else:
+                try:
+                    parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                    if parsed.tzinfo is None:
+                        raise ValueError()
+                    result[key] = parsed.astimezone(timezone.utc).isoformat()
+                except (ValueError, TypeError, AttributeError):
+                    c.fail('INVALID_INPUT', 400, 'Use an ISO 8601 timestamp with timezone')
+        else:
+            maximum = {'tenant_name':120, 'branch_name':120, 'device_label':80, 'email':191,
+                       'owner_email':191, 'timezone_name':64, 'plan_name':40}.get(key, 40)
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum or any(ord(ch) < 32 for ch in value):
+                c.fail('INVALID_INPUT', 400, 'Invalid ' + key)
+            value = value.strip()
+            if key in ('email', 'owner_email'):
+                value = value.lower()
+                if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+                    c.fail('INVALID_INPUT', 400, 'Invalid email address')
+            if key in ('tenant_status', 'branch_status') or key == 'status':
+                if value not in STATUSES.get(name if key == 'status' else key, set()):
+                    c.fail('INVALID_INPUT', 400, 'Unsupported status')
+            if key == 'role_code' and value not in ('owner', 'manager', 'senior_employee', 'employee'):
+                c.fail('INVALID_INPUT', 400, 'Unsupported role')
+            if key == 'platform' and value not in ('android', 'windows'):
+                c.fail('INVALID_INPUT', 400, 'Unsupported POS platform')
+            if key == 'timezone_name':
+                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+                try:
+                    ZoneInfo(value)
+                except ZoneInfoNotFoundError:
+                    c.fail('INVALID_INPUT', 400, 'Unknown timezone')
+            result[key] = value
+    return result
+
+
+def db_values(values):
+    return {k: datetime.fromisoformat(v).replace(tzinfo=None) if k in ('valid_from', 'valid_until', 'access_from', 'access_until') and isinstance(v, str) else v for k, v in values.items()}
+
+
+def required(values, *keys):
+    if any(k not in values or values[k] is None for k in keys):
+        c.fail('INVALID_INPUT', 400, 'Required fields: ' + ', '.join(keys))
+
+
+def locked(db, tbl, clause):
+    row = db.execute(select(tbl).where(clause).with_for_update()).mappings().first()
+    if not row:
+        c.fail('DEPENDENCY_MISSING', 409, 'Required related record is missing')
+    return dict(row)
+
+
+def validate(db, name, values, old=None):
+    old = old or {}
+    merged = {**old, **db_values(values)}
+    if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions'):
+        required(merged, 'tenant_id')
+        tenant = locked(db, branches, branches.c.tenant_id == merged['tenant_id'])
+        if merged.get('branch_id'):
+            locked(db, branches, and_(branches.c.tenant_id == merged['tenant_id'], branches.c.branch_id == merged['branch_id']))
+    if name == 'users':
+        required(merged, 'email')
+        if merged.get('status') == 'active' and (not old or old.get('status') == 'invited'):
+            c.fail('INVITATION_PENDING', 409, 'Complete the separate trusted tenant credential setup first')
+        clash = db.execute(select(users.c.user_id).where(users.c.tenant_id == merged['tenant_id'], users.c.email == merged['email'], users.c.user_id != old.get('user_id', 0))).first()
+        if clash:
+            c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
+    if name == 'branches' and not old:
+        required(merged, 'branch_code', 'branch_name')
+    if name == 'assignments':
+        required(merged, 'user_id', 'branch_id', 'role_code', 'access_from')
+        locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
+        start, end = merged['access_from'], merged.get('access_until')
+        if end and end <= start:
+            c.fail('INVALID_WINDOW', 400, 'Access end must follow start')
+        if merged.get('status', 'active') == 'active':
+            overlap = db.execute(select(assignments.c.assignment_id).where(
+                assignments.c.user_id == merged['user_id'], assignments.c.branch_id == merged['branch_id'],
+                assignments.c.status == 'active', assignments.c.assignment_id != old.get('assignment_id', 0),
+                or_(assignments.c.access_until.is_(None), assignments.c.access_until > start),
+                assignments.c.access_from < (end or datetime.max)).with_for_update()).first()
+            if overlap:
+                c.fail('ROLE_OVERLAP', 409, 'Role access windows overlap')
+    if name in ('licenses', 'entitlements'):
+        required(merged, 'plan_id')
+        plan = locked(db, plans, plans.c.plan_id == merged['plan_id'])
+        if plan['status'] != 'active':
+            c.fail('PLAN_DISABLED', 409, 'Plan is inactive')
+    if name == 'licenses':
+        required(merged, 'branch_id')
+        if old.get('status') == 'revoked' and merged.get('status') != 'revoked':
+            c.fail('RECOVERY_REQUIRED', 409, 'Revoked license cannot be reactivated here')
+        if merged.get('status') == 'active':
+            required(merged, 'valid_from', 'valid_until')
+            if merged['valid_until'] <= max(merged['valid_from'], utc()):
+                c.fail('INVALID_LICENSE_WINDOW', 400, 'Active license must have a future expiry')
+        if old:
+            count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == old['license_id'], devices.c.status == 'active')).scalar_one()
+            if count > plan['device_limit']:
+                c.fail('DEVICE_LIMIT', 409, 'Plan would exclude existing registered devices')
+    if name == 'plans':
+        cap = merged.get('device_limit', 1)
+        if cap < 1 or cap > 100:
+            c.fail('INVALID_LIMIT', 400, 'Device cap must be between 1 and 100')
+        if old:
+            for lic in db.execute(select(licenses.c.license_id, licenses.c.branch_id).where(licenses.c.plan_id == old['plan_id']).with_for_update()).mappings():
+                count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == lic['license_id'], devices.c.status == 'active')).scalar_one()
+                if count > cap:
+                    c.fail('DEVICE_LIMIT', 409, 'Current registrations exceed the proposed cap')
+                measured = db.execute(select(usage).where(usage.c.branch_id == lic['branch_id'])).mappings().first()
+                for limit, used in [('db_storage_limit_bytes','db_used_bytes'), ('media_storage_limit_bytes','media_used_bytes'), ('media_file_limit','media_file_count')]:
+                    if measured and merged.get(limit) is not None and measured[used] > merged[limit]:
+                        c.fail('QUOTA_BELOW_USAGE', 409, 'Proposed quota is below measured usage')
+    if name == 'devices':
+        required(merged, 'license_id')
+        lic = locked(db, licenses, and_(licenses.c.license_id == merged['license_id'], licenses.c.tenant_id == merged['tenant_id'], licenses.c.branch_id == merged['branch_id']))
+        plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+        if not old or merged.get('status') == 'active':
+            if lic['status'] != 'active' or not lic['valid_until'] or lic['valid_until'] <= utc() or (lic['valid_from'] and lic['valid_from'] > utc()):
+                c.fail('LICENSE_INACTIVE', 409, 'Active current license required')
+            count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == lic['license_id'], devices.c.status == 'active', devices.c.device_id != old.get('device_id', 0))).scalar_one()
+            if count >= plan['device_limit']:
+                c.fail('DEVICE_LIMIT', 409, 'Plan device registration limit reached')
+        if old.get('revoked_at') and merged.get('status') != 'revoked':
+            c.fail('RECOVERY_REQUIRED', 409, 'Revoked device needs a separately reviewed recovery procedure')
+    if name in ('permissions', 'entitlements'):
+        required(merged, 'feature_id')
+        feature = locked(db, features, features.c.feature_id == merged['feature_id'])
+        if name == 'permissions':
+            required(merged, 'branch_id', 'user_id', 'role_code', 'is_allowed')
+            if merged['role_code'] == 'owner' or feature['is_system_owner_only']:
+                c.fail('OWNER_IMPLICIT', 400, 'Owner-only permissions cannot be overridden')
+            if merged['user_id']:
+                locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
+            if merged['is_allowed']:
+                scope = select(branches.c.branch_id).where(branches.c.tenant_id == merged['tenant_id'])
+                if merged['branch_id']:
+                    scope = scope.where(branches.c.branch_id == merged['branch_id'])
+                for bid in db.execute(scope).scalars():
+                    entitlement = db.execute(select(entitlements.c.is_enabled).join(licenses, licenses.c.plan_id == entitlements.c.plan_id).where(licenses.c.branch_id == bid, licenses.c.status == 'active', entitlements.c.feature_id == merged['feature_id'])).scalar_one_or_none()
+                    if entitlement != 1:
+                        c.fail('PLAN_DENIED', 409, 'Every scoped branch must have the enabled plan entitlement')
+    return merged
+
+
+def prepare(db, body):
+    name, operation = body.get('resource'), body.get('operation')
+    resource(name)
+    if operation not in ('create', 'update', 'rotate-key') or name in ('features', 'usage'):
+        c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
+    if operation == 'create' and name == 'plans':
+        c.fail('OPERATION_UNSUPPORTED', 400, 'Edit the existing commercial plans')
+    target = str(body.get('target_id', ''))
+    reason = body.get('reason', '')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 300:
+        c.fail('REASON_REQUIRED', 400, 'A change reason of at most 300 characters is required')
+    before, expected = None, None
+    if operation != 'create':
+        before = detail(db, name, target)
+        expected = body.get('expected_revision')
+        if expected != before['revision']:
+            c.fail('STALE_REVISION', 409, 'Refresh this record before staging a change')
+    if operation == 'rotate-key':
+        if name not in ('licenses', 'devices') or body.get('changes') not in (None, {}):
+            c.fail('INVALID_ROTATION', 400, 'Select a license or unclaimed device key')
+        if name == 'devices' and (before['activation_claimed_at'] or before['installation_instance_id'] or before['revoked_at']):
+            c.fail('RECOVERY_REQUIRED', 409, 'Claimed or revoked device keys cannot be rotated here')
+        changes = {}
+    else:
+        changes = normalize(name, body.get('changes'), operation == 'create')
+        if name == 'devices' and operation == 'create':
+            required(changes, 'platform', 'branch_id', 'license_id', 'tenant_id')
+        if name == 'tenants' and operation == 'create':
+            required(changes, 'tenant_code', 'tenant_name', 'branch_code', 'branch_name', 'owner_email', 'plan_id')
+            locked(db, plans, plans.c.plan_id == changes['plan_id'])
+        else:
+            prior = snapshot(db, name, target)[0] if before else None
+            validate(db, name, changes, prior)
+    # Change payload is generated server-side; client cannot supply a false before/diff.
+    return dict(resource=name, operation=operation, target_id=target if before else None,
+                expected_revision=expected, reason=reason.strip(), before=before, changes=changes)
+
+
+def bump(db, name, target):
+    key = name + ':' + str(target)
+    exists = db.execute(select(a.versions.c.revision).where(a.versions.c.resource_key == key)).scalar_one_or_none()
+    if exists is None:
+        db.execute(insert(a.versions).values(resource_key=key, revision=1))
+    else:
+        db.execute(update(a.versions).where(a.versions.c.resource_key == key).values(revision=exists + 1))
+
+
+def new_key():
+    symbols = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    raw = ''.join(secrets.choice(symbols) for _ in range(16))
+    value = '-'.join(raw[i:i+4] for i in range(0, 16, 4))
+    # Matches the existing POS normalize_key: hash uppercase HYPHENATED text.
+    return value, hashlib.sha256(value.encode('ascii')).digest()
+
+
+def execute(db, change):
+    name, operation, target = change['resource'], change['operation'], change['target_id']
+    tbl, pk, _ = resource(name)
+    values = db_values(change['changes'])
+    stamp = utc()
+    old = None
+    if operation != 'create':
+        rows = snapshot(db, name, target)
+        if not rows or revision(db, name, target, rows) != change['expected_revision']:
+            c.fail('STALE_REVISION', 409, 'Record changed after approval was staged')
+        old = rows[0]
+    one_time = None
+    if operation == 'rotate-key':
+        if name == 'devices' and (old['activation_claimed_at'] or old['installation_instance_id'] or old['revoked_at']):
+            c.fail('RECOVERY_REQUIRED', 409, 'Claimed or revoked device cannot rotate installation key')
+        if old.get('status') == 'revoked':
+            c.fail('RECOVERY_REQUIRED', 409, 'Revoked records cannot rotate keys')
+        one_time, key_digest = new_key()
+        field = 'activation_key_digest' if name == 'licenses' else 'install_key_digest'
+        db.execute(update(tbl).where(condition(name, target)).values(**{field: key_digest, 'updated_at': stamp}))
+    elif operation == 'update':
+        validate(db, name, values, old)
+        if name == 'devices' and values.get('status') == 'revoked':
+            values['revoked_at'] = stamp
+        db.execute(update(tbl).where(condition(name, target)).values(**values, updated_at=stamp))
+    elif name == 'tenants':
+        required(values, 'tenant_code', 'tenant_name', 'branch_code', 'branch_name', 'owner_email', 'plan_id')
+        if db.execute(select(branches.c.tenant_id).where(branches.c.tenant_code == values['tenant_code']).with_for_update()).first():
+            c.fail('DUPLICATE_TENANT', 409, 'Tenant code already exists')
+        tid = secrets.randbelow(2 ** 63 - 1) + 1
+        if db.execute(select(branches.c.tenant_id).where(branches.c.tenant_id == tid)).first():
+            c.fail('ID_CONFLICT', 409, 'Retry with a new reviewed request')
+        plan = locked(db, plans, plans.c.plan_id == values['plan_id'])
+        if plan['status'] != 'active':
+            c.fail('PLAN_DISABLED', 409, 'Plan is inactive')
+        branch = {k: v for k, v in values.items() if k in branches.c}
+        branch.update(tenant_id=tid, tenant_status=values.get('tenant_status', 'pending'), branch_status='active', timezone_name=values.get('timezone_name','Asia/Kolkata'), created_at=stamp, updated_at=stamp, sync_revision=0)
+        bid = db.execute(insert(branches).values(**branch)).inserted_primary_key[0]
+        user = db.execute(insert(users).values(tenant_id=tid, email=values['owner_email'], password_hash='!invitation-pending:' + c.token(), status='invited', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+        db.execute(insert(assignments).values(tenant_id=tid, branch_id=bid, user_id=user, role_code='owner', status='active', access_from=stamp, created_at=stamp, updated_at=stamp))
+        _, key_digest = new_key()
+        db.execute(insert(licenses).values(tenant_id=tid, branch_id=bid, plan_id=values['plan_id'], status='draft', activation_key_digest=key_digest, created_at=stamp, updated_at=stamp))
+        target = str(tid)
+    else:
+        validate(db, name, values)
+        if name == 'branches':
+            tenant = locked(db, branches, branches.c.tenant_id == values['tenant_id'])
+            for field in ('tenant_code', 'tenant_name', 'business_type', 'tenant_status'):
+                values[field] = tenant[field]
+            values.setdefault('branch_status', 'active')
+            values.setdefault('timezone_name', 'Asia/Kolkata')
+            values['sync_revision'] = 0
+        if name == 'users':
+            values.update(status='invited', password_hash='!invitation-pending:' + c.token())
+        if name in ('devices', 'licenses'):
+            one_time, key_digest = new_key()
+            values['install_key_digest' if name == 'devices' else 'activation_key_digest'] = key_digest
+            values.setdefault('status', 'active' if name == 'devices' else 'draft')
+            if name == 'devices':
+                required(values, 'platform')
+                values['activated_at'] = stamp  # Historical registration timestamp, NOT a claim.
+        if name == 'assignments':
+            values.setdefault('status', 'active')
+        if 'created_at' in tbl.c:
+            values['created_at'] = stamp
+        values['updated_at'] = stamp
+        result = db.execute(insert(tbl).values(**values))
+        target = str(result.inserted_primary_key[0]) if isinstance(pk, str) else target_id(name, values)
+    bump(db, name, target)
+    result = {'resource': name, 'target_id': target, 'record': detail(db, name, target)}
+    if name in ('users', 'tenants') and operation == 'create':
+        result['credential_setup'] = 'pending_private_operator_workflow_no_email_sent'
+    if one_time:
+        result['one_time_key'] = {'type': 'license_activation' if name == 'licenses' else 'device_installation', 'value': one_time, 'display_seconds': 60}
+    return result
+
+
+def dashboard(db):
+    return {'tenants': db.execute(select(func.count(func.distinct(branches.c.tenant_id)))).scalar_one(),
+            'branches': db.execute(select(func.count()).select_from(branches)).scalar_one(),
+            'users': db.execute(select(func.count()).select_from(users)).scalar_one(),
+            'devices': db.execute(select(func.count()).select_from(devices)).scalar_one(),
+            'pending_approvals': db.execute(select(func.count()).select_from(a.approvals).where(a.approvals.c.status.in_(['pending', 'confirmed']), a.approvals.c.expires_at > c.now())).scalar_one(),
+            'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}

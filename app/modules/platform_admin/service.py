@@ -1,0 +1,360 @@
+"""Transactional platform identity, browser codes and immutable approvals."""
+import json
+import hmac
+from contextlib import contextmanager
+from sqlalchemy import select, update, insert, func, text
+from sqlalchemy.exc import IntegrityError
+from flask import current_app, g, request
+from app.core.database import get_engine
+from app.core.errors import ApiError
+from . import tables as t, crypto as c
+
+
+def engine():
+    # Injection exists only for an explicitly TESTING Flask app.
+    if current_app.testing and current_app.config.get('ADMIN_TEST_ENGINE') is not None:
+        return current_app.config['ADMIN_TEST_ENGINE']
+    return get_engine()
+
+
+def secret():
+    value = current_app.config.get('ADMIN_CODE_SECRET', '')
+    try:
+        raw = bytes.fromhex(value)
+    except (ValueError, TypeError):
+        raw = b''
+    if len(raw) != 32:
+        c.fail('ADMIN_UNAVAILABLE', 503, 'Platform Admin setup is incomplete')
+    return raw
+
+
+@contextmanager
+def transaction():
+    with engine().begin() as db:
+        if db.dialect.name == 'mysql' and db.execute(text('SELECT @@session.time_zone')).scalar_one() != '+00:00':
+            c.fail('ADMIN_UNAVAILABLE', 503, 'Platform Admin requires reviewed UTC database connections')
+        account = db.execute(select(t.admins).where(t.admins.c.admin_id == 1).with_for_update()).mappings().first()
+        if not account or account['status'] != 'active' or account['schema_version'] != 5:
+            c.fail('ADMIN_UNAVAILABLE', 503, 'Platform Admin setup is incomplete')
+        yield db
+
+
+def one(db, table, condition):
+    row = db.execute(select(table).where(condition).with_for_update()).mappings().first()
+    if not row:
+        c.fail('NOT_FOUND', 404, 'Record not found')
+    return dict(row)
+
+
+def audit(db, event, target=None, outcome='completed', actor=None):
+    actor = actor or {}
+    db.execute(insert(t.audit).values(audit_id=c.uid(), session_id=actor.get('session_id'),
+        installation_id=actor.get('installation_id'), event=event, target_id=target,
+        outcome=outcome, request_id=g.get('request_id'), created_at=c.now()))
+
+
+def limit(category, ip):
+    # Separate committed transaction: failed requests cannot roll back budgets.
+    stamp = c.now()
+    with transaction() as db:
+        for key, maximum in [('global:' + category, 120 if category == 'authenticated-write' else 60), ('ip:' + category + ':' + ip, 60 if category == 'authenticated-write' else 12)]:
+            bucket = c.mac(secret(), 'rate', key, '')
+            row = db.execute(select(t.rates).where(t.rates.c.bucket == bucket).with_for_update()).mappings().first()
+            if row and row['window_start'] > stamp - 300:
+                if row['count'] >= maximum:
+                    c.fail('RATE_LIMITED', 429, 'Please wait before retrying')
+                db.execute(update(t.rates).where(t.rates.c.bucket == bucket).values(count=row['count'] + 1))
+            elif row:
+                db.execute(update(t.rates).where(t.rates.c.bucket == bucket).values(count=1, window_start=stamp))
+            else:
+                db.execute(insert(t.rates).values(bucket=bucket, count=1, window_start=stamp))
+
+
+def device(db, installation_id):
+    row = db.execute(select(t.devices).where(t.devices.c.installation_id == installation_id).with_for_update()).mappings().first()
+    if not row or row['status'] != 'active' or row['revoked_at'] or row['admin_id'] != 1:
+        c.fail('DEVICE_NOT_ENROLLED', 401, 'An active registered Admin phone is required')
+    return dict(row)
+
+
+def csrf(session_id):
+    return c.mac(secret(), 'csrf', session_id, '')
+
+
+def new_session(db, kind, phone_id, metadata):
+    sid, bearer = c.uid(), c.token()
+    stamp = c.now()
+    row = dict(session_id=sid, admin_id=1, installation_id=phone_id, kind=kind,
+        token_hash=c.digest(bearer), csrf_hash=c.digest(csrf(sid)), metadata=metadata,
+        created_at=stamp, last_seen=stamp, expires_at=stamp + (3600 if kind == 'mobile' else 28800))
+    db.execute(insert(t.sessions).values(**row))
+    return {'session_id': sid, 'kind': kind, 'expires_at': row['expires_at'],
+            'csrf_token': csrf(sid), 'token': bearer}
+
+
+def authenticate(db, mobile=False):
+    header = request.headers.get('Authorization', '')
+    bearer = header[7:] if header.startswith('Bearer ') else ''
+    kind = 'mobile' if bearer else 'browser'
+    bearer = bearer or request.cookies.get('__Host-kallah_admin', '')
+    row = db.execute(select(t.sessions).where(t.sessions.c.token_hash == c.digest(bearer)).with_for_update()).mappings().first()
+    stamp = c.now()
+    if (not bearer or not row or row['kind'] != kind or row['admin_id'] != 1 or row['revoked_at']
+            or row['expires_at'] <= stamp or row['last_seen'] <= stamp - 1200):
+        c.fail('ADMIN_SESSION_REQUIRED', 401, 'Sign in with your registered Admin phone')
+    row = dict(row)
+    device(db, row['installation_id'])  # Also invalidates browsers approved by a revoked phone.
+    if mobile and kind != 'mobile':
+        c.fail('PHONE_REQUIRED', 403, 'Registered Admin phone required')
+    if kind == 'browser' and request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        if not hmac.compare_digest(c.digest(request.headers.get('X-CSRF-Token', '')), row['csrf_hash']):
+            c.fail('CSRF_REQUIRED', 403, 'Refresh this browser session')
+    db.execute(update(t.sessions).where(t.sessions.c.session_id == row['session_id']).values(last_seen=stamp))
+    return row
+
+
+def active_session(db, sid):
+    row = one(db, t.sessions, t.sessions.c.session_id == sid)
+    if row['revoked_at'] or row['expires_at'] <= c.now() or row['last_seen'] <= c.now() - 1200:
+        c.fail('SESSION_REVOKED', 403, 'Initiating session is no longer active')
+    device(db, row['installation_id'])
+    return row
+
+
+def challenge(db, phone_id, sid, action, target, binding, path):
+    device(db, phone_id)
+    cid, expires = c.uid(), c.now() + 60
+    payload = c.canonical(dict(v=1, audience='kallah-platform-admin', admin_id=1,
+        challenge_id=cid, installation_id=phone_id, session_id=sid, action=action,
+        target_id=target, binding=binding, method='POST', path='/api/v1/admin' + path,
+        nonce=c.token(), expires_at=expires))
+    db.execute(insert(t.challenges).values(challenge_id=cid, installation_id=phone_id,
+        session_id=sid, action=action, target_id=target, payload=payload, expires_at=expires))
+    return {'challenge_id': cid, 'signing_payload': payload, 'expires_at': expires}
+
+
+def proof(db, body, phone_id, sid, action, target, binding):
+    cid = c.uuid(body.get('challenge_id'))
+    row = one(db, t.challenges, t.challenges.c.challenge_id == cid)
+    if (row['consumed_at'] or row['expires_at'] <= c.now() or row['installation_id'] != phone_id
+            or row['session_id'] != sid or row['action'] != action or row['target_id'] != target
+            or json.loads(row['payload'])['binding'] != binding):
+        c.fail('CHALLENGE_INVALID', 409, 'Challenge expired, consumed or does not match this action')
+    enrolled = device(db, phone_id)
+    c.verify(enrolled['public_key'], row['payload'], body.get('signature'))
+    db.execute(update(t.challenges).where(t.challenges.c.challenge_id == cid).values(consumed_at=c.now()))
+
+
+def mobile_challenge(db, body):
+    phone = c.uuid(body.get('installation_id'))
+    return challenge(db, phone, None, 'mobile.session', phone, {}, '/mobile/session')
+
+
+def mobile_session(db, body):
+    phone = c.uuid(body.get('installation_id'))
+    proof(db, body, phone, None, 'mobile.session', phone, {})
+    result = new_session(db, 'mobile', phone, 'Enrolled Android Admin')
+    audit(db, 'mobile.session', phone, actor={'installation_id': phone})
+    return result
+
+
+def start_login(db, metadata):
+    # At most three pending logins account-wide, regardless of source IP.
+    count = db.execute(select(func.count()).select_from(t.logins).where(
+        t.logins.c.status.in_(['pending', 'confirmed']), t.logins.c.expires_at > c.now())).scalar_one()
+    if count >= 3:
+        c.fail('LOGIN_QUEUE_FULL', 429, 'Resolve pending browser sign-ins before retrying')
+    lid, binding, csrf_token = c.uid(), c.token(), c.token()
+    expires = c.now() + 90
+    db.execute(insert(t.logins).values(login_id=lid, binding_hash=c.digest(binding),
+        csrf_hash=c.digest(csrf_token), metadata=metadata, status='pending', attempts=0,
+        next_attempt=0, expires_at=expires, created_at=c.now()))
+    return {'login_id': lid, 'status': 'pending', 'expires_at': expires, 'csrf_token': csrf_token}, binding
+
+
+def bound_login(db, lid, csrf_required=False):
+    row = one(db, t.logins, t.logins.c.login_id == c.uuid(lid))
+    if not hmac.compare_digest(row['binding_hash'], c.digest(request.cookies.get('__Host-kallah_login', ''))):
+        c.fail()
+    if csrf_required and not hmac.compare_digest(row['csrf_hash'], c.digest(request.headers.get('X-CSRF-Token', ''))):
+        c.fail('CSRF_REQUIRED', 403, 'Refresh the browser sign-in request')
+    return row
+
+
+def login_binding(row, decision):
+    return {'login_id': row['login_id'], 'browser_binding': row['binding_hash'],
+            'metadata': row['metadata'], 'expires_at': row['expires_at'], 'decision': decision}
+
+
+def login_challenge(db, actor, lid, decision):
+    if decision not in ('confirm', 'reject'):
+        c.fail('INVALID_INPUT', 400, 'Choose confirm or reject')
+    row = one(db, t.logins, t.logins.c.login_id == c.uuid(lid))
+    if row['status'] != 'pending' or row['expires_at'] <= c.now():
+        c.fail('LOGIN_EXPIRED', 409, 'Browser sign-in is no longer pending')
+    return challenge(db, actor['installation_id'], actor['session_id'], 'login.' + decision,
+                     lid, login_binding(row, decision), '/browser-login/' + lid + '/' + decision)
+
+
+def confirm_login(db, actor, lid, body, decision):
+    row = one(db, t.logins, t.logins.c.login_id == c.uuid(lid))
+    if row['status'] != 'pending' or row['expires_at'] <= c.now():
+        c.fail('LOGIN_EXPIRED', 409, 'Browser sign-in is no longer pending')
+    proof(db, body, actor['installation_id'], actor['session_id'], 'login.' + decision,
+          lid, login_binding(row, decision))
+    result = {'login_id': lid, 'status': 'rejected', 'expires_at': row['expires_at']}
+    values = dict(status='rejected', phone_id=actor['installation_id'])
+    if decision == 'confirm':
+        # Generate/reveal only after fresh signed proof; plaintext never persisted.
+        code, verifier = c.code_verifier(secret(), 'login4', lid + ':' + row['binding_hash'], 4)
+        values.update(status='confirmed', code_hash=verifier)
+        result.update(status='confirmed', code=code)
+    db.execute(update(t.logins).where(t.logins.c.login_id == lid).values(**values))
+    audit(db, 'browser.login.' + decision, lid, actor=actor)
+    return result
+
+
+def attempt(db, table, id_column, row, expected_status, code, purpose, binding, digits):
+    if (row['status'] != expected_status or row['expires_at'] <= c.now()
+            or row['attempts'] >= 3):
+        return ApiError(409, 'CODE_UNAVAILABLE', 'Request expired, rejected or consumed')
+    if row['next_attempt'] > c.now():
+        return ApiError(429, 'RATE_LIMITED', 'Wait before retrying the code')
+    if not c.code_matches(secret(), purpose, binding, code, row['code_hash'], digits):
+        tries = row['attempts'] + 1
+        db.execute(update(table).where(id_column == row[id_column.name]).values(
+            attempts=tries, next_attempt=c.now() + (2 ** tries),
+            status='locked' if tries >= 3 else row['status']))
+        audit(db, purpose + '.failed', row[id_column.name], 'denied')
+        return ApiError(401, 'INVALID_CODE', 'Incorrect code')
+    return None
+
+
+def verify_login(db, body):
+    row = bound_login(db, body.get('login_id'), True)
+    error = attempt(db, t.logins, t.logins.c.login_id, row, 'confirmed', body.get('code'),
+                    'login4', row['login_id'] + ':' + row['binding_hash'], 4)
+    if error:
+        return error
+    device(db, row['phone_id'])
+    db.execute(update(t.logins).where(t.logins.c.login_id == row['login_id']).values(status='consumed', code_hash=None))
+    result = new_session(db, 'browser', row['phone_id'], row['metadata'])
+    audit(db, 'browser.session', result['session_id'])
+    return result
+
+
+def visible_approval(row):
+    return {'approval_id': row['approval_id'], 'session_id': row['session_id'],
+            'digest': row['digest'], 'change': json.loads(row['payload']),
+            'status': 'expired' if row['expires_at'] <= c.now() and row['status'] in ('pending', 'confirmed') else row['status'],
+            'expires_at': row['expires_at'], 'created_at': row['created_at'],
+            'result': json.loads(row['result']) if row['result'] else None}
+
+
+def stage(db, actor, body):
+    from .management import prepare
+    idem = c.uuid(body.get('idempotency_key'))
+    request_hash = c.digest(c.canonical(body))
+    old = db.execute(select(t.approvals).where(t.approvals.c.session_id == actor['session_id'],
+        t.approvals.c.idempotency_key == idem).with_for_update()).mappings().first()
+    if old:
+        if old['request_hash'] != request_hash:
+            c.fail('IDEMPOTENCY_CONFLICT', 409, 'Request key already used for another change')
+        return visible_approval(old)
+    pending = db.execute(select(func.count()).select_from(t.approvals).where(
+        t.approvals.c.status.in_(['pending', 'confirmed']), t.approvals.c.expires_at > c.now())).scalar_one()
+    if pending >= 20:
+        c.fail('QUEUE_FULL', 429, 'Resolve existing pending changes')
+    payload = c.canonical(prepare(db, body))
+    row = dict(approval_id=c.uid(), session_id=actor['session_id'], idempotency_key=idem,
+        request_hash=request_hash, payload=payload, digest=c.digest(payload), status='pending',
+        attempts=0, next_attempt=0, expires_at=c.now() + 120, created_at=c.now(), result=None)
+    db.execute(insert(t.approvals).values(**row))
+    audit(db, 'change.staged', row['approval_id'], 'pending', actor)
+    return visible_approval(row)
+
+
+def approval_binding(row, decision, reason):
+    return {'approval_id': row['approval_id'], 'digest': row['digest'],
+            'change': json.loads(row['payload']), 'initiating_session': row['session_id'],
+            'expires_at': row['expires_at'], 'decision': decision, 'reason': reason}
+
+
+def decision_values(body):
+    decision, reason = body.get('decision'), body.get('reason', '')
+    if decision not in ('approve', 'reject') or not isinstance(reason, str) or len(reason) > 300:
+        c.fail('INVALID_INPUT', 400, 'Invalid decision or reason')
+    if decision == 'reject' and not reason.strip():
+        c.fail('REASON_REQUIRED', 400, 'Rejection reason required')
+    return decision, reason.strip()
+
+
+def pending_approval(db, aid):
+    row = one(db, t.approvals, t.approvals.c.approval_id == c.uuid(aid))
+    if row['status'] != 'pending' or row['expires_at'] <= c.now():
+        c.fail('APPROVAL_UNAVAILABLE', 409, 'Change is no longer pending')
+    active_session(db, row['session_id'])
+    return row
+
+
+def approval_challenge(db, actor, aid, body):
+    row = pending_approval(db, aid)
+    decision, reason = decision_values(body)
+    return challenge(db, actor['installation_id'], actor['session_id'], 'change.' + decision,
+        aid, approval_binding(row, decision, reason), '/approvals/' + aid + '/decide')
+
+
+def execute_change(db, row, actor):
+    from .management import execute
+    if c.digest(row['payload']) != row['digest']:
+        c.fail('PAYLOAD_MISMATCH', 409, 'Immutable change digest mismatch')
+    # Nested transaction ensures even an SQL error cannot commit partial business writes.
+    try:
+        with db.begin_nested():
+            result = execute(db, json.loads(row['payload']))
+    except (ApiError, IntegrityError) as error:
+        if isinstance(error, IntegrityError):
+            error = ApiError(409, 'CONSTRAINT_CONFLICT', 'Conflicting record or dependency; refresh before a new request')
+        db.execute(update(t.approvals).where(t.approvals.c.approval_id == row['approval_id']).values(
+            status='failed', code_hash=None, result=c.canonical({'code': error.code})))
+        audit(db, 'change.failed', row['approval_id'], 'failed', actor)
+        return error
+    safe_result = {k: v for k, v in result.items() if k != 'one_time_key'}
+    db.execute(update(t.approvals).where(t.approvals.c.approval_id == row['approval_id']).values(
+        status='completed', code_hash=None, result=c.canonical(safe_result)))
+    audit(db, 'change.committed', row['approval_id'], actor=actor)
+    return {'approval_id': row['approval_id'], 'status': 'completed', **result}
+
+
+def decide(db, actor, aid, body):
+    row = pending_approval(db, aid)
+    decision, reason = decision_values(body)
+    proof(db, body, actor['installation_id'], actor['session_id'], 'change.' + decision,
+          aid, approval_binding(row, decision, reason))
+    if decision == 'reject':
+        db.execute(update(t.approvals).where(t.approvals.c.approval_id == aid).values(
+            status='rejected', phone_id=actor['installation_id'], result=c.canonical({'reason': reason})))
+        audit(db, 'change.rejected', aid, 'rejected', actor)
+        return {'approval_id': aid, 'status': 'rejected'}
+    initiator = active_session(db, row['session_id'])
+    if initiator['kind'] == 'mobile':
+        if initiator['installation_id'] != actor['installation_id'] or initiator['session_id'] != actor['session_id']:
+            c.fail('INITIATING_PHONE_REQUIRED', 403, 'Confirm this change on its initiating phone session')
+        return execute_change(db, row, actor)
+    code, verifier = c.code_verifier(secret(), 'modify6', aid + ':' + row['session_id'] + ':' + row['digest'], 6)
+    db.execute(update(t.approvals).where(t.approvals.c.approval_id == aid).values(
+        status='confirmed', code_hash=verifier, phone_id=actor['installation_id']))
+    audit(db, 'change.phone_confirmed', aid, 'pending', actor)
+    return {'approval_id': aid, 'status': 'confirmed', 'code': code, 'expires_at': row['expires_at']}
+
+
+def commit_browser(db, actor, aid, body):
+    row = one(db, t.approvals, t.approvals.c.approval_id == c.uuid(aid))
+    if actor['kind'] != 'browser' or row['session_id'] != actor['session_id']:
+        c.fail()
+    error = attempt(db, t.approvals, t.approvals.c.approval_id, row, 'confirmed', body.get('code'),
+        'modify6', aid + ':' + row['session_id'] + ':' + row['digest'], 6)
+    if error:
+        return error
+    device(db, row['phone_id'])
+    return execute_change(db, row, actor)

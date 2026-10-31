@@ -35,6 +35,11 @@ def create_app(test_config: dict | None = None) -> Flask:
     for blueprint in (health, auth, devices, diagnostics):
         app.register_blueprint(blueprint, url_prefix="/api/v1")
 
+    from app.modules.platform_admin.routes import blueprint as platform_admin
+    from app.modules.platform_admin.cli import cli as platform_admin_cli
+    app.register_blueprint(platform_admin, url_prefix="/api/v1/admin")
+    app.cli.add_command(platform_admin_cli)
+
     @app.get("/")
     def index():
         from app.core.response import success
