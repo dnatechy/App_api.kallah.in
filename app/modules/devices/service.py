@@ -144,7 +144,6 @@ def activate(data: dict):
                     raise ApiError(409, "DEVICE_ALREADY_ACTIVATED", "Device already activated")
                 # Same enrolled installation can reauthenticate after session expiry.
                 # Do not re-deliver SQLite key after the first 10-minute retry window.
-            include_key = claimed is None or claimed >= now - timedelta(minutes=10)
             else:
                 # Serialize device claims under the existing license row lock.
                 db.execute(text("SELECT license_id FROM org_licenses "
@@ -167,6 +166,7 @@ def activate(data: dict):
                 actor["activation_claimed_at"] = now
                 actor["installation_instance_id"] = instance_id
 
+            include_key = claimed is None or claimed >= now - timedelta(minutes=10)
             prior = db.execute(text("""
               SELECT wrapped_key,key_fingerprint FROM org_device_sqlite_keys
               WHERE device_id=:did FOR UPDATE
