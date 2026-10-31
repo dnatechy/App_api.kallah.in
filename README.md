@@ -95,7 +95,7 @@ hosting DB and R2 must be done after operator deployment. Existing
 
 ## Troubleshooting: DNS_PROBE_FINISHED_NXDOMAIN on api.kallah.in
 
-**Cause/limit:** This means the browser cannot resolve \`api.kallah.in\` through
+**Cause/limit:** This means the browser cannot resolve `api.kallah.in` through
 DNS. It happens **before** Python, Flask, .htaccess, R2 or MySQL can
 receive any request. GitHub changes or Passenger restart cannot create
 public DNS records. An app folder existing in File Manager does NOT
@@ -105,13 +105,13 @@ prove a DNS entry exists.
 
 From **Windows PowerShell**:
 
-\`\`\`powershell
+```powershell
 nslookup -type=NS kallah.in 1.1.1.1
 nslookup -type=A kallah.in 1.1.1.1
 nslookup -type=A api.kallah.in 1.1.1.1
-\`\`\`
+```
 
-If the root \`kallah.in\` has no working NS/delegation, resolve the domain
+If the root `kallah.in` has no working NS/delegation, resolve the domain
 registration/nameservers first. The registrar, Cloudflare DNS, or
 MilesWeb DNS zone may be authoritative; **make the next change in the
 DNS provider shown by the NS query**, not automatically in cPanel.
@@ -122,34 +122,34 @@ Cloudflare **R2 storage** is not the same as Cloudflare **DNS**.
 Find the **Shared IP Address** (or correct hosting IPv4) in MilesWeb
 cPanel → General Information; do not assume an IP from another domain.
 
-In the DNS provider that actually controls \`kallah.in\`, create/edit:
+In the DNS provider that actually controls `kallah.in`, create/edit:
 
 | Setting | Value |
 |---|---|
-| Type | \`A\` |
-| Host/Name | \`api\` (or \`api.kallah.in.\` if fully qualified) |
+| Type | `A` |
+| Host/Name | `api` (or `api.kallah.in.` if fully qualified) |
 | IPv4 Address | **Actual MilesWeb hosting server IP** |
 | TTL | Default or 300 where supported |
 
 If using Cloudflare DNS, initially use **DNS only** for troubleshooting.
-Do not create conflicting \`api\` CNAME/A records. If an external
+Do not create conflicting `api` CNAME/A records. If an external
 provider hosts the authoritative zone, a duplicate cPanel Zone Editor
 record may have **no public effect**.
 
 ### Step C — Verify DNS first, SSL second, Flask third
 
-\`\`\`powershell
+```powershell
 nslookup api.kallah.in 1.1.1.1
 nslookup api.kallah.in 8.8.8.8
-\`\`\`
+```
 
 Expected: A record resolves to the correct destination (after DNS cache
 expiry). If still NXDOMAIN, troubleshoot authoritative NS and record.
-Then in cPanel → Domains verify \`api.kallah.in\` points to the Python
+Then in cPanel → Domains verify `api.kallah.in` points to the Python
 application's intended hostname/root. Issue/check an SSL certificate
 (AutoSSL/SSL/TLS Status). Next open:
 
-\`https://api.kallah.in/api/v1/health\`
+`https://api.kallah.in/api/v1/health`
 
 If DNS now resolves but an SSL/403/404/500 error appears, investigate
 TLS/domain mapping, Passenger logs and Flask separately. Do not call an
@@ -159,20 +159,20 @@ NXDOMAIN response a Flask error.
 
 On the **hosting Terminal** (in the application root):
 
-\`\`\`bash
+```bash
 cd /home/dnatechy/api.kallah.in
 # Find the REAL cPanel virtualenv python (see Scripts/hosting/install.sh).
 /path/to/actual/cpanel/venv/bin/python Scripts/hosting/verify_api.py
-\`\`\`
+```
 
 Expected:
-\`\`\`text
+```text
 API_IMPORT_OK
 API_HEALTH_OK
 API_PROTECTED_DIAGNOSTICS_OK
 API_NO_SYNC_OR_MEDIA_ROUTES_OK
 API_LOCAL_SMOKE_TEST_OK
-\`\`\`
+```
 
 This checks Flask imports/route/security registration **without internet,
 database connections, R2 calls, login or any writes**. It cannot repair
