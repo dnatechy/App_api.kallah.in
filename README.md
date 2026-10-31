@@ -178,3 +178,24 @@ This checks Flask imports/route/security registration **without internet,
 database connections, R2 calls, login or any writes**. It cannot repair
 public DNS or prove HTTPS routing is configured. Preserve .env, SSL and
 production data; do NOT run SQL reset scripts to fix DNS.
+
+
+## New: Server-validated device activation (Modification 04)
+
+Prerequisites before deploying: Apply and verify SQL/modification/04_device_activation_and_sqlite_key.sql from Dev_v01 manually, back up DB, install updated requirements, and configure two independent 64-hex secrets KALLAH_SQLITE_KEK_HEX and KALLAH_LEASE_PRIVATE_KEY_HEX ONLY in private hosting .env. Back up KEK separately. GitHub has no real keys or DB migration execution. Set KALLAH_DEVICE_TEST_ENABLED=true temporarily.
+
+POST /api/v1/devices/activate JSON:
+
+{"email":"owner@example.com","password":"...","activation_key":"AAAA-BBBB-CCCC-DDDD","installation_key":"K7MP-9XQR-4TBN-6WYZ","platform":"windows","installation_instance_id":"UUID","activation_request_id":"UUID"}
+
+Example keys are placeholders. Owner must provide actual hashed license and installation keys. A successful response includes a fixed, one-time plaintext 32-byte sqlite_key_hex, numeric device_id, license expiry, ≤24-hour signed offline lease, access_token and refresh_token. Save key only in OS-backed secure storage and verify native SQLCipher encryption; never print/log it or send it twice except an exact short retry. Same instance/request id retry permitted for 10 minutes; different install gets 409.
+
+GET /api/v1/devices/status (Bearer) returns current license expiry, plan, signed offline lease; access token renew using POST /api/v1/auth/refresh {refresh_token,device_id}. Old POST /api/v1/auth/login now gives 410 USE_DEVICE_ACTIVATION. 401 invalid credentials; 403 LICENSE_EXPIRED for expiry; 409 DEVICE_ALREADY_ACTIVATED for duplicate claim.
+
+Two buttons, Owner-only: GET /api/v1/diagnostics/database and GET /api/v1/diagnostics/r2. Database and R2 report only connected/unavailable; no writes, sync, media upload or business routes deployed.
+
+Private operator commands from hosting venv: python -m app.tools.device_key_admin --generate-codes; python -m app.tools.device_key_admin --lease-public-key; python -m app.tools.device_key_admin --recover-device-key ID --show-secret (sensitive; never share output). Source and SQL details: Dev_v01 SQL/modification/04_device_activation_README.md.
+
+Native Android/Windows only in this first protected offline step. Web activation returns 403 NATIVE_REQUIRED pending a safe Web session/storage implementation. A device cannot prevent all data access on a compromised OS; expiry gates app operations, not cryptographic erasure of the key.
+
+Apply migration 04 and restart/deploy by operator; this commit alone does not update live hosting. Cleanup scheduler still separate. Do not re-use demo keys on real shops.

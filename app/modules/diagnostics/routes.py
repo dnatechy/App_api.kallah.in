@@ -29,3 +29,25 @@ def connections():
         "uploads_enabled": False,
         "sync_enabled": False,
     })
+
+
+@blueprint.get("/diagnostics/database")
+@require_authentication
+def database():
+    if g.auth_session["role_code"] != "owner":
+        raise ApiError(403, "OWNER_ONLY", "Only the owner can run diagnostics")
+    # Session validation already read the current MySQL database successfully.
+    return success({"database": "connected"})
+
+
+@blueprint.get("/diagnostics/r2")
+@require_authentication
+def r2():
+    if g.auth_session["role_code"] != "owner":
+        raise ApiError(403, "OWNER_ONLY", "Only the owner can run diagnostics")
+    from app.integrations.r2 import check_r2
+    try:
+        connected = check_r2()
+    except Exception:
+        connected = False
+    return success({"r2": "connected" if connected else "unavailable"})

@@ -6,3 +6,4 @@ SQLAlchemy==2.0.55
 PyMySQL==1.2.3
 boto3==1.43.115
 requests==2.32.5
+cryptography>=44,<47

@@ -1,6 +1,5 @@
-"""KALLAH Publish: one-device authentication and DB/R2 smoke test ONLY."""
+"""Publish smoke-test: activation + owner-only MySQL/R2 diagnostics."""
 from __future__ import annotations
-
 import secrets
 from flask import Flask, g
 from app.core.errors import register_error_handlers
@@ -29,17 +28,16 @@ def create_app(test_config: dict | None = None) -> Flask:
         return response
 
     register_error_handlers(app)
-
     from app.modules.health.routes import blueprint as health
     from app.modules.auth.routes import blueprint as auth
+    from app.modules.devices.routes import blueprint as devices
     from app.modules.diagnostics.routes import blueprint as diagnostics
-    for blueprint in (health, auth, diagnostics):
+    for blueprint in (health, auth, devices, diagnostics):
         app.register_blueprint(blueprint, url_prefix="/api/v1")
 
     @app.get("/")
     def index():
         from app.core.response import success
-        return success({"service": "kallah-api", "version": "v1",
-                        "status": "running", "scope": "connection-test"})
-
+        return success({"service":"kallah-api","api_version":"v1",
+                        "status":"running","scope":"device-activation-test"})
     return app

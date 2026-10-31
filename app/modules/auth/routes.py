@@ -18,10 +18,8 @@ def _body() -> dict:
 
 @blueprint.post("/auth/login")
 def login():
-    value = _body()
-    # Database login is email-based; the UI may label it "Username (email)".
-    return success(service.sign_in(value.get("email"), value.get("password"),
-                                   value.get("device_id")))
+    raise ApiError(410, "USE_DEVICE_ACTIVATION",
+                   "Use POST /api/v1/devices/activate for initial setup")
 
 
 @blueprint.post("/auth/refresh")

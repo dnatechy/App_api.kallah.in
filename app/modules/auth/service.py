@@ -36,6 +36,7 @@ WHERE s.session_id=:sid AND s.revoked_at IS NULL
   AND s.session_expires_at>UTC_TIMESTAMP()
   AND s.refresh_expires_at>UTC_TIMESTAMP()
   AND u.status='active' AND d.status='active' AND d.revoked_at IS NULL
+  AND d.activation_claimed_at IS NOT NULL
   AND l.status='active' AND t.tenant_status='active' AND t.branch_status='active'
   AND (l.valid_from IS NULL OR l.valid_from<=UTC_TIMESTAMP())
   AND (l.valid_until IS NULL OR l.valid_until>UTC_TIMESTAMP())
@@ -111,6 +112,8 @@ def authenticate_access_token(token: str):
         raise ApiError(401, "INVALID_TOKEN", "Invalid or expired access token")
     with get_engine().connect() as db:
         actor = db.execute(ACTIVE_SESSION_SQL, {"sid": sid}).mappings().first()
+        if actor is None:
+            raise_if_expired_license(db, sid)
     if actor is None:
         raise ApiError(401, "INVALID_SESSION", "Session is inactive or expired")
     return dict(actor)
@@ -213,6 +216,7 @@ def refresh_session(refresh_token: str, device_id):
                             "WHERE session_id=:sid"), {"sid": sid})
             rejected = True
         elif db.execute(ACTIVE_SESSION_SQL, {"sid": sid}).mappings().first() is None:
+            raise_if_expired_license(db, sid)
             rejected = True
         else:
             expires = min(now + timedelta(days=REFRESH_INACTIVE_DAYS),
@@ -240,3 +244,23 @@ def sign_out(session_id: str) -> None:
             UPDATE org_auth_sessions SET revoked_at=UTC_TIMESTAMP()
             WHERE session_id=:sid AND revoked_at IS NULL
         """), {"sid": session_id})
+
+LICENSE_EXPIRY_SQL = text("""
+SELECT l.valid_until,l.status AS license_status
+FROM org_auth_sessions s
+JOIN org_devices d ON d.device_id=s.device_id
+ AND d.branch_id=s.branch_id AND d.tenant_id=s.tenant_id
+JOIN org_licenses l ON l.license_id=d.license_id
+ AND l.branch_id=d.branch_id AND l.tenant_id=d.tenant_id
+WHERE s.session_id=:sid AND s.revoked_at IS NULL
+  AND s.session_expires_at > UTC_TIMESTAMP()
+  AND s.refresh_expires_at > UTC_TIMESTAMP()
+""")
+
+
+def raise_if_expired_license(db, sid: str):
+    """Differentiate expired licenses from invalid sessions for the UI."""
+    row = db.execute(LICENSE_EXPIRY_SQL, {"sid": sid}).mappings().first()
+    if row and (row["valid_until"] is None
+                or row["valid_until"] <= _now()):
+        raise ApiError(403, "LICENSE_EXPIRED", "License has expired")
