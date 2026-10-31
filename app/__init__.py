@@ -1,0 +1,45 @@
+"""KALLAH Publish: one-device authentication and DB/R2 smoke test ONLY."""
+from __future__ import annotations
+
+import secrets
+from flask import Flask, g
+from app.core.errors import register_error_handlers
+
+
+def create_app(test_config: dict | None = None) -> Flask:
+    from app.core.config import load_settings
+    app = Flask(__name__)
+    app.config.update(load_settings())
+    if test_config:
+        app.config.update(test_config)
+    app.config["DEBUG"] = False
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+
+    @app.before_request
+    def request_id() -> None:
+        g.request_id = secrets.token_hex(12)
+
+    @app.after_request
+    def secure_headers(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Request-ID"] = g.get("request_id", "")
+        return response
+
+    register_error_handlers(app)
+
+    from app.modules.health.routes import blueprint as health
+    from app.modules.auth.routes import blueprint as auth
+    from app.modules.diagnostics.routes import blueprint as diagnostics
+    for blueprint in (health, auth, diagnostics):
+        app.register_blueprint(blueprint, url_prefix="/api/v1")
+
+    @app.get("/")
+    def index():
+        from app.core.response import success
+        return success({"service": "kallah-api", "version": "v1",
+                        "status": "running", "scope": "connection-test"})
+
+    return app

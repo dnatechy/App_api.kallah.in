@@ -1,13 +1,9 @@
+"""MilesWeb Passenger WSGI entry point (and local dev_server.py target)."""
 import os
 import sys
 
-
 sys.path.insert(0, os.path.dirname(__file__))
 
+from app import create_app  # noqa: E402
 
-def application(environ, start_response):
-    start_response('200 OK', [('Content-Type', 'text/plain')])
-    message = 'It works!\n'
-    version = 'Python %s\n' % sys.version.split()[0]
-    response = '\n'.join([message, version])
-    return [response.encode()]
+application = create_app()
