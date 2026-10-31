@@ -1,7 +1,7 @@
 """HTTPS-only, narrow CORS Platform Admin routes; all writes stage or prove approval."""
 from functools import wraps
 from flask import Blueprint, request, current_app, make_response
-from sqlalchemy import select, update
+from sqlalchemy import select, update, func
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from app.core.errors import ApiError
 from app.core.response import success, failure
@@ -239,9 +239,23 @@ def providers(db, actor):
 @authenticated()
 def audit(db, actor):
     page = m.number(request.args.get('page', 1))
+    if page > 10000:
+        c.fail('INVALID_INPUT', 400, 'Page out of range')
     size = min(m.number(request.args.get('page_size', 20)), 50)
-    rows = db.execute(select(t.audit).order_by(t.audit.c.created_at.desc(), t.audit.c.audit_id).limit(size).offset((page-1)*size)).mappings()
-    return {'items': [dict(r) for r in rows], 'page': page, 'page_size': size}
+    query = select(t.audit)
+    count_query = select(func.count()).select_from(t.audit)
+    clauses = []
+    if request.args.get('status'):
+        clauses.append(t.audit.c.outcome == request.args['status'][:16])
+    if request.args.get('q'):
+        from sqlalchemy import or_
+        term = request.args['q'][:100].replace('!', '!!').replace('%','!%').replace('_','!_')
+        clauses.append(or_(*(column.like('%'+term+'%', escape='!') for column in
+            (t.audit.c.event, t.audit.c.target_id, t.audit.c.request_id, t.audit.c.session_id, t.audit.c.installation_id))))
+    rows = db.execute(query.where(*clauses).order_by(t.audit.c.created_at.desc(), t.audit.c.audit_id).limit(size).offset((page-1)*size)).mappings()
+    total = db.execute(count_query.where(*clauses)).scalar_one()
+    return {'items': [dict(r) for r in rows], 'page': page, 'page_size': size, 'total': total}
+
 
 
 @blueprint.post('/approvals')
@@ -341,3 +355,9 @@ def renew(db, actor, target):
 def rotate(db, actor, target):
     name = 'licenses' if '/licenses/' in request.path else 'devices'
     return s.stage(db, actor, {**body(), 'resource': name, 'operation': 'rotate-key', 'target_id': target})
+
+
+@blueprint.get('/permissions/effective')
+@authenticated()
+def effective_permissions(db, actor):
+    return m.effective_permissions(db, request.args)

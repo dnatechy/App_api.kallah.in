@@ -17,7 +17,7 @@ meta = MetaData()
 def table(name, fields, pk):
     cols = []
     for field in fields.split():
-        if field.endswith('_at') or field in ('valid_from', 'valid_until', 'access_from', 'access_until'):
+        if field.endswith('_at') or field in ('valid_from', 'valid_until', 'access_from', 'access_until', 'locked_until'):
             kind = DateTime
         elif field.endswith('_digest'):
             kind = LargeBinary(32)
@@ -29,7 +29,7 @@ def table(name, fields, pk):
     return Table(name, meta, *cols)
 
 branches = table('org_tenants', 'branch_id tenant_id tenant_code tenant_name business_type tenant_status branch_code branch_name branch_status timezone_name created_at updated_at sync_revision', 'branch_id')
-users = table('org_users', 'user_id tenant_id email password_hash status created_at updated_at', 'user_id')
+users = table('org_users', 'user_id tenant_id email password_hash status locked_until created_at updated_at', 'user_id')
 assignments = table('org_user_branches', 'assignment_id user_id tenant_id branch_id role_code status access_from access_until created_at updated_at', 'assignment_id')
 plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_limit_bytes media_storage_limit_bytes media_file_limit status created_at updated_at', 'plan_id')
 features = table('org_features', 'feature_id feature_code feature_name feature_group is_system_owner_only status updated_at', 'feature_id')
@@ -44,7 +44,7 @@ RESOURCES = {
  'branches': (branches, 'branch_id', {'branch_name', 'branch_code', 'branch_status', 'timezone_name'}),
  'users': (users, 'user_id', {'email', 'status'}),
  'assignments': (assignments, 'assignment_id', {'role_code', 'status', 'access_from', 'access_until'}),
- 'plans': (plans, 'plan_id', {'plan_name', 'device_limit', 'db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit', 'status'}),
+ 'plans': (plans, 'plan_id', {'plan_name', 'device_limit', 'db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit', 'status', 'enabled_features'}),
  'features': (features, 'feature_id', set()),
  'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
  'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
@@ -120,7 +120,10 @@ def snapshot(db, name, target):
     ordering = [tbl.c[key] for key in ((pk,) if isinstance(pk, str) else pk)]
     if name == 'tenants':
         ordering.append(tbl.c.branch_id)
-    return [dict(r) for r in db.execute(select(tbl).where(condition(name, target)).order_by(*ordering).with_for_update()).mappings()]
+    rows = [dict(r) for r in db.execute(select(tbl).where(condition(name, target)).order_by(*ordering).with_for_update()).mappings()]
+    if name == 'plans' and rows:
+        rows[0]['enabled_features'] = list(db.execute(select(entitlements.c.feature_id).where(entitlements.c.plan_id == rows[0]['plan_id'], entitlements.c.is_enabled == 1).order_by(entitlements.c.feature_id).with_for_update()).scalars())
+    return rows
 
 
 def revision(db, name, target, rows):
@@ -131,6 +134,9 @@ def revision(db, name, target, rows):
 
 def project(db, name, row, rows=None):
     target = target_id(name, row)
+    if name == 'plans' and rows is None:
+        rows = snapshot(db, name, target)
+        row = rows[0]
     result = {k: wire(v) for k, v in row.items() if k not in HIDDEN}
     if name == 'tenants':
         result = {k: result[k] for k in ('tenant_id', 'tenant_code', 'tenant_name', 'business_type', 'tenant_status', 'created_at', 'updated_at')}
@@ -149,9 +155,11 @@ def listing(db, name, params):
     if page > 10000:
         c.fail('INVALID_INPUT', 400, 'Page out of range')
     clauses = []
-    for key in ('tenant_id', 'branch_id', 'plan_id'):
+    for key in ('tenant_id', 'branch_id', 'plan_id', 'user_id'):
         if params.get(key) and key in tbl.c:
             clauses.append(tbl.c[key] == number(params[key]))
+    if name == 'tenants' and params.get('business_type'):
+        clauses.append(tbl.c.business_type == str(params['business_type'])[:40])
     status_field = 'tenant_status' if name == 'tenants' else 'branch_status' if name == 'branches' else 'status'
     if params.get('status') and status_field in tbl.c:
         clauses.append(tbl.c[status_field] == str(params['status'])[:20])
@@ -161,7 +169,7 @@ def listing(db, name, params):
         if searchable:
             clauses.append(or_(*(col.like('%' + query + '%', escape='!') for col in searchable)))
     order = pk if isinstance(pk, str) else pk[0]
-    allowed_sort = {order, 'created_at', status_field, 'tenant_name', 'branch_name', 'email', 'plan_name', 'device_label'}
+    allowed_sort = {order, 'created_at', status_field, 'tenant_name', 'branch_name', 'email', 'plan_name', 'device_label', 'feature_name'}
     sort = str(params.get('sort', order))
     if sort not in allowed_sort or sort not in tbl.c:
         c.fail('INVALID_INPUT', 400, 'Unsupported sort field')
@@ -196,7 +204,7 @@ def normalize(name, changes, create=False):
         allowed |= {
           'tenants': {'tenant_code', 'branch_code', 'branch_name', 'timezone_name', 'owner_email', 'plan_id'},
           'branches': {'tenant_id'}, 'users': {'tenant_id'},
-          'assignments': {'tenant_id', 'branch_id', 'user_id'},
+          'assignments': {'tenant_id', 'branch_id', 'user_id', 'additional_branch_ids'},
           'licenses': {'tenant_id', 'branch_id'},
           'devices': {'tenant_id', 'branch_id', 'license_id', 'platform'},
           'permissions': {'tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'},
@@ -206,7 +214,11 @@ def normalize(name, changes, create=False):
         c.fail('INVALID_FIELDS', 400, 'Unknown, immutable or empty change fields')
     result = {}
     for key, value in changes.items():
-        if key.endswith('_id') or key.endswith('_bytes') or key in ('device_limit', 'media_file_limit'):
+        if key in ('enabled_features', 'additional_branch_ids'):
+            if not isinstance(value, list) or len(value) > (100 if key == 'enabled_features' else 20):
+                c.fail('INVALID_INPUT', 400, 'Invalid bounded ID list')
+            result[key] = sorted(set(number(item) for item in value))
+        elif key.endswith('_id') or key.endswith('_bytes') or key in ('device_limit', 'media_file_limit'):
             if value is None and key in ('db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit'):
                 result[key] = None
             else:
@@ -215,7 +227,7 @@ def normalize(name, changes, create=False):
             if value not in (True, False, 0, 1, '0', '1'):
                 c.fail('INVALID_INPUT', 400, 'A boolean permission is required')
             result[key] = int(value)
-        elif key in ('valid_from', 'valid_until', 'access_from', 'access_until'):
+        elif key in ('valid_from', 'valid_until', 'access_from', 'access_until', 'locked_until'):
             if value is None and key.endswith('until'):
                 result[key] = None
             else:
@@ -254,7 +266,7 @@ def normalize(name, changes, create=False):
 
 
 def db_values(values):
-    return {k: datetime.fromisoformat(v).replace(tzinfo=None) if k in ('valid_from', 'valid_until', 'access_from', 'access_until') and isinstance(v, str) else v for k, v in values.items()}
+    return {k: datetime.fromisoformat(v).replace(tzinfo=None) if k in ('valid_from', 'valid_until', 'access_from', 'access_until', 'locked_until') and isinstance(v, str) else v for k, v in values.items()}
 
 
 def required(values, *keys):
@@ -318,6 +330,10 @@ def validate(db, name, values, old=None):
             if count > plan['device_limit']:
                 c.fail('DEVICE_LIMIT', 409, 'Plan would exclude existing registered devices')
     if name == 'plans':
+        for fid in values.get('enabled_features', []):
+            feature = locked(db, features, features.c.feature_id == fid)
+            if feature['is_system_owner_only'] or feature['status'] != 'active':
+                c.fail('INVALID_ENTITLEMENT', 400, 'Only active non-owner features can be granted')
         cap = merged.get('device_limit', 1)
         if cap < 1 or cap > 100:
             c.fail('INVALID_LIMIT', 400, 'Device cap must be between 1 and 100')
@@ -395,6 +411,11 @@ def prepare(db, body):
         else:
             prior = snapshot(db, name, target)[0] if before else None
             validate(db, name, changes, prior)
+            if name == 'assignments' and operation == 'create':
+                for bid in changes.get('additional_branch_ids', []):
+                    if bid == changes['branch_id']:
+                        c.fail('DUPLICATE_BRANCH', 400, 'Primary branch is already included')
+                    validate(db, name, {**changes, 'branch_id': bid})
     # Change payload is generated server-side; client cannot supply a false before/diff.
     return dict(resource=name, operation=operation, target_id=target if before else None,
                 expected_revision=expected, reason=reason.strip(), before=before, changes=changes)
@@ -439,6 +460,16 @@ def execute(db, change):
         db.execute(update(tbl).where(condition(name, target)).values(**{field: key_digest, 'updated_at': stamp}))
     elif operation == 'update':
         validate(db, name, values, old)
+        if name == 'plans' and 'enabled_features' in values:
+            enabled = values.pop('enabled_features')
+            prior = db.execute(select(entitlements).where(entitlements.c.plan_id == old['plan_id']).with_for_update()).mappings().all()
+            existing = {r['feature_id'] for r in prior}
+            for fid in existing | set(enabled):
+                entry = dict(is_enabled=int(fid in enabled), updated_at=stamp)
+                if fid in existing:
+                    db.execute(update(entitlements).where(entitlements.c.plan_id == old['plan_id'], entitlements.c.feature_id == fid).values(**entry))
+                else:
+                    db.execute(insert(entitlements).values(plan_id=old['plan_id'], feature_id=fid, **entry))
         if name == 'devices' and values.get('status') == 'revoked':
             values['revoked_at'] = stamp
         db.execute(update(tbl).where(condition(name, target)).values(**values, updated_at=stamp))
@@ -483,7 +514,14 @@ def execute(db, change):
         if 'created_at' in tbl.c:
             values['created_at'] = stamp
         values['updated_at'] = stamp
+        additional = values.pop('additional_branch_ids', [])
+        if name == 'assignments':
+            for bid in additional:
+                validate(db, name, {**values, 'branch_id': bid})
         result = db.execute(insert(tbl).values(**values))
+        if name == 'assignments':
+            for bid in additional:
+                db.execute(insert(tbl).values(**{**values, 'branch_id': bid}))
         target = str(result.inserted_primary_key[0]) if isinstance(pk, str) else target_id(name, values)
     bump(db, name, target)
     result = {'resource': name, 'target_id': target, 'record': detail(db, name, target)}
@@ -501,3 +539,45 @@ def dashboard(db):
             'devices': db.execute(select(func.count()).select_from(devices)).scalar_one(),
             'pending_approvals': db.execute(select(func.count()).select_from(a.approvals).where(a.approvals.c.status.in_(['pending', 'confirmed']), a.approvals.c.expires_at > c.now())).scalar_one(),
             'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
+
+
+def effective_permissions(db, params):
+    bid, user_id = number(params.get('branch_id')), number(params.get('user_id'))
+    branch = locked(db, branches, branches.c.branch_id == bid)
+    user = locked(db, users, and_(users.c.user_id == user_id, users.c.tenant_id == branch['tenant_id']))
+    stamp = utc()
+    roles = list(db.execute(select(assignments.c.role_code).where(assignments.c.branch_id == bid,
+        assignments.c.user_id == user_id, assignments.c.status == 'active',
+        assignments.c.access_from <= stamp, or_(assignments.c.access_until.is_(None), assignments.c.access_until > stamp))).scalars())
+    lic = db.execute(select(licenses).where(licenses.c.branch_id == bid)).mappings().first()
+    scope_active = (branch['tenant_status'] == 'active' and branch['branch_status'] == 'active'
+                    and user['status'] == 'active' and (not user['locked_until'] or user['locked_until'] <= stamp) and bool(roles))
+    enabled = set()
+    if lic and lic['status'] == 'active' and lic['valid_until'] and lic['valid_until'] > stamp and (not lic['valid_from'] or lic['valid_from'] <= stamp):
+        plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+        if plan['status'] == 'active':
+            enabled = set(db.execute(select(entitlements.c.feature_id).where(entitlements.c.plan_id == lic['plan_id'], entitlements.c.is_enabled == 1)).scalars())
+    overrides = list(db.execute(select(permissions).where(permissions.c.tenant_id == branch['tenant_id'],
+        permissions.c.branch_id.in_([0,bid]), permissions.c.user_id.in_([0,user_id]))).mappings())
+    result = []
+    for feature in db.execute(select(features).order_by(features.c.feature_id)).mappings():
+        allowed, reason = False, 'Inactive scope, identity, feature or no current branch role'
+        if scope_active and feature['status'] == 'active':
+            if feature['is_system_owner_only']:
+                allowed, reason = 'owner' in roles, 'Tenant Owner system control'
+            elif feature['feature_id'] not in enabled:
+                reason = 'Missing active license / plan entitlement'
+            elif 'owner' in roles:
+                allowed, reason = True, 'Implicit tenant Owner with plan entitlement'
+            else:
+                matches = [r for r in overrides if r['feature_id'] == feature['feature_id'] and r['role_code'] in roles]
+                matches.sort(key=lambda r: (int(r['branch_id'] != 0)*2 + int(r['user_id'] != 0)), reverse=True)
+                if matches:
+                    top = int(matches[0]['branch_id'] != 0)*2 + int(matches[0]['user_id'] != 0)
+                    allowed = all(r['is_allowed'] == 1 for r in matches if int(r['branch_id'] != 0)*2 + int(r['user_id'] != 0) == top)
+                    reason = 'Authoritative scoped override (deny wins at equal priority)'
+                else:
+                    reason = 'Missing scoped override'
+        result.append({'feature_id':str(feature['feature_id']), 'feature_name':feature['feature_name'],
+                       'feature_group':feature['feature_group'], 'allowed':allowed, 'reason':reason})
+    return {'items':result, 'roles':roles, 'branch_id':str(bid), 'user_id':str(user_id), 'calculated_at':wire(stamp)}

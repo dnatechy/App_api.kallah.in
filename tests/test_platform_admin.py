@@ -191,6 +191,22 @@ class AdminSecurityTests(unittest.TestCase):
             db.execute(update(t.approvals).where(t.approvals.c.approval_id==row['approval_id']).values(payload='{}'))
         self.assertEqual(self.approve(row).status_code,409)
 
+        # Existing plan form changes entitlements in the same reviewed transaction.
+        with self.engine.begin() as db:
+            db.execute(insert(m.features).values(feature_id=1, feature_code='reports.view', feature_name='Reports', feature_group='reports', is_system_owner_only=0, status='active'))
+        row = self.stage(phone=True, changes={'enabled_features':[1]})
+        self.data(self.approve(row))
+        self.assertEqual(self.data(self.call('/plans/1',method='GET',phone=True))['enabled_features'],[1])
+        with self.engine.begin() as db:
+            db.execute(insert(m.users).values(user_id=1,tenant_id=1,email='test@example.test',password_hash='!unusable',status='active'))
+            db.execute(insert(m.branches).values(branch_id=2,tenant_id=1,tenant_code='T1',tenant_name='Test Tenant',branch_code='B2',branch_name='Second',branch_status='active',tenant_status='active'))
+        staged = self.data(self.call('/approvals', {'idempotency_key':c.uid(),'resource':'assignments','operation':'create','changes':{'tenant_id':'1','branch_id':'1','user_id':'1','role_code':'manager','access_from':'2020-01-01T00:00:00+00:00','additional_branch_ids':['2']},'reason':'Two branch assignment'},phone=True))
+        self.data(self.approve(staged))
+        with self.engine.connect() as db:
+            self.assertEqual(len(db.execute(select(m.assignments)).all()),2)
+        effective = self.data(self.call('/permissions/effective?branch_id=1&user_id=1',method='GET',phone=True))
+        self.assertFalse(effective['items'][0]['allowed'])  # Entitlement alone is not a role grant.
+
     def test_08_rotation_digest_commit_once_and_claimed_device_guard(self):
         self.mobile()
         row = self.stage('rotate-key','licenses',changes={},phone=True)
