@@ -62,6 +62,7 @@ JOIN org_licenses l ON l.license_id=d.license_id
 JOIN org_tenants t ON t.branch_id=d.branch_id AND t.tenant_id=d.tenant_id
 JOIN org_plans p ON p.plan_id=l.plan_id
 JOIN org_users u ON u.tenant_id=d.tenant_id AND u.email=:email
+ AND u.status='active'
 JOIN org_user_branches ub ON ub.user_id=u.user_id
  AND ub.tenant_id=d.tenant_id AND ub.branch_id=d.branch_id
 WHERE d.install_key_digest=:install_digest
@@ -139,9 +140,11 @@ def activate(data: dict):
             claimed = actor["activation_claimed_at"]
             if claimed is not None:
                 if (actor["installation_instance_id"] != instance_id
-                    or actor["activation_request_id"] != request_id
-                    or claimed < now - timedelta(minutes=10)):
+                    or actor["activation_request_id"] != request_id):
                     raise ApiError(409, "DEVICE_ALREADY_ACTIVATED", "Device already activated")
+                # Same enrolled installation can reauthenticate after session expiry.
+                # Do not re-deliver SQLite key after the first 10-minute retry window.
+            include_key = claimed is None or claimed >= now - timedelta(minutes=10)
             else:
                 # Serialize device claims under the existing license row lock.
                 db.execute(text("SELECT license_id FROM org_licenses "
@@ -175,6 +178,9 @@ def activate(data: dict):
                 if key_fingerprint(sqlite_key) != prior["key_fingerprint"]:
                     raise RuntimeError("Stored device key integrity mismatch")
             else:
+                if claimed is not None:
+                    raise ApiError(503, "KEY_RECOVERY_REQUIRED",
+                                   "Device key is missing; request administrator recovery")
                 sqlite_key = secrets.token_bytes(32)
                 db.execute(text("""
                  INSERT INTO org_device_sqlite_keys
@@ -210,10 +216,11 @@ def activate(data: dict):
                 "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
                 "access_token":auth._token(sid),"refresh_token":refresh,
                 "token_type":"Bearer","expires_in":auth.ACCESS_TTL_SECONDS,
-                "sqlite_key_hex":sqlite_key.hex(),
                 "sqlite_cipher":"sqlcipher-4",
                 **create_offline_lease(actor),
             }
+            if include_key:
+                result["sqlite_key_hex"] = sqlite_key.hex()
     if outcome is not None:
         raise ApiError(401, "INVALID_ACTIVATION", "Invalid credentials or activation keys")
     return result
