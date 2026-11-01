@@ -483,4 +483,104 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual(self.count(m.plans,m.plans.c.status=='active'),1)
 
 
+    def _transfer_fixture(self, cap=2):
+        now = m.utc()
+        with self.f.engine.begin() as db:
+            db.execute(update(m.plans).where(
+                m.plans.c.plan_id == 1).values(device_limit=cap))
+            db.execute(insert(m.branches).values(
+                branch_id=2,tenant_id=1,tenant_code='T1',tenant_name='Test Tenant',
+                branch_code='B2',branch_name='Destination',
+                branch_status='active',tenant_status='active',
+                timezone_name='Asia/Kolkata'))
+            db.execute(insert(m.licenses).values(
+                license_id=2,tenant_id=1,branch_id=2,
+                plan_id=1,status='active',activation_key_digest=b'z'*32,
+                valid_from=now-timedelta(days=1),
+                valid_until=now+timedelta(days=365)))
+            db.execute(insert(m.users).values(
+                user_id=1,tenant_id=1,email='staff@qa.example.invalid',
+                password_hash='!pending',status='invited'))
+            db.execute(insert(m.assignments).values(
+                assignment_id=1,user_id=1,tenant_id=1,branch_id=1,
+                role_code='employee',status='active',
+                access_from=now-timedelta(days=1),created_at=now,updated_at=now))
+
+    def _transfer_stage(self, mode, end=None):
+        start = (m.utc()-timedelta(seconds=5)).replace(
+            tzinfo=__import__('datetime').timezone.utc).isoformat()
+        old=self.data(self.call('/assignments/1',method='GET'))
+        return self.call('/approvals', {
+            'resource':'assignments','operation':'transfer','target_id':'1',
+            'expected_revision':old['revision'],
+            'changes':{'destination_branch_id':'2','starts_at':start,
+                       'ends_at':end,'mode':mode},
+            'reason':'Synthetic staff transfer',
+            'idempotency_key':c.uid(),
+        })
+
+    def test_18_global_catalog_includes_four_tiers_and_correct_counts(self):
+        data=self.data(self.call('/plans/overview',method='GET'))
+        self.assertEqual([x['code'] for x in data['items']],
+                         ['mini','silver','gold','diamond'])
+        self.assertEqual((data['items'][0]['configured'],
+                          data['items'][0]['branch_count'],
+                          data['items'][0]['active_devices']),(True,1,0))
+        self.assertFalse(data['items'][1]['configured'])
+        self.seed_device(1,'active')
+        self.seed_device(2,'disabled')
+        data=self.data(self.call('/plans/overview',method='GET'))
+        self.assertEqual(data['items'][0]['active_devices'],1)
+        self.assertEqual(data['items'][0]['claimed_devices'],0)
+
+    def test_19_temporary_transfer_is_atomic_and_branch_views_follow_windows(self):
+        self._transfer_fixture()
+        end = (m.utc()+timedelta(days=2)).replace(
+            tzinfo=__import__('datetime').timezone.utc).isoformat()
+        staged=self.data(self._transfer_stage('temporary',end))
+        self.assertEqual(self.count(m.assignments),1)
+        result=self.data(self.f.approve(staged))
+        self.assertEqual(result['status'],'completed')
+        self.assertEqual(self.count(m.assignments),3)
+        a=self.data(self.call('/users?branch_id=1&tenant_id=1',method='GET'))
+        b=self.data(self.call('/users?branch_id=2&tenant_id=1',method='GET'))
+        self.assertEqual(a['total'],0)
+        self.assertEqual(b['total'],1)
+        self.assertEqual(self.data(self.call(
+            '/assignments?branch_id=1&effective_only=1',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call(
+            '/assignments?branch_id=2&effective_only=1',method='GET'))['total'],1)
+        with self.f.engine.connect() as db:
+            rows=db.execute(select(m.assignments).order_by(
+                m.assignments.c.assignment_id)).mappings().all()
+        self.assertEqual([x['branch_id'] for x in rows],[1,2,1])
+        self.assertEqual(rows[0]['access_until'],rows[1]['access_from'])
+        self.assertEqual(rows[1]['access_until'],rows[2]['access_from'])
+        self.assertEqual(self.count(t.audit,t.audit.c.event=='change.committed'),1)
+
+    def test_20_permanent_transfer_keeps_user_out_of_source(self):
+        self._transfer_fixture()
+        staged=self.data(self._transfer_stage('permanent',None))
+        self.data(self.f.approve(staged))
+        self.assertEqual(self.count(m.assignments),2)
+        self.assertEqual(self.data(self.call('/users?branch_id=1',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/users?branch_id=2',method='GET'))['total'],1)
+        with self.f.engine.connect() as db:
+            self.assertEqual(m.active_branch_user_count(db,1),0)
+            self.assertEqual(m.active_branch_user_count(db,2),1)
+
+    def test_21_transfer_cannot_bypass_target_branch_plan_capacity(self):
+        self._transfer_fixture(cap=1)
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=2,tenant_id=1,email='other@qa.example.invalid',
+                password_hash='!pending',status='invited'))
+            db.execute(insert(m.assignments).values(
+                assignment_id=2,user_id=2,tenant_id=1,branch_id=2,
+                role_code='owner',status='active',
+                access_from=m.utc()-timedelta(days=1)))
+        self.error(self._transfer_stage('permanent',None),409,'USER_LIMIT')
+        self.assertEqual(self.count(m.assignments),2)
+
+
 if __name__=='__main__': unittest.main()
