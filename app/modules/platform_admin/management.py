@@ -459,7 +459,7 @@ def validate(db, name, values, old=None):
             count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == old['license_id'], devices.c.status == 'active')).scalar_one()
             if count > plan['device_limit']:
                 device_limit_error(plan, old, count)
-            if old['plan_id'] != merged['plan_id']:
+            if old['plan_id'] != plan['plan_id']:
                 branch_users = active_branch_user_count(db, old['branch_id'])
                 if branch_users > plan['device_limit']:
                     user_limit_error(plan['device_limit'], branch_users, [plan['plan_name']], scope='branch')
