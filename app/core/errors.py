@@ -8,17 +8,18 @@ from app.core.response import failure
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, *, details: dict | None = None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.message = message
+        self.details = details
 
 
 def register_error_handlers(app):
     @app.errorhandler(ApiError)
     def known_error(error):
-        return failure(error.code, error.message, error.status)
+        return failure(error.code, error.message, error.status, details=error.details)
 
     @app.errorhandler(HTTPException)
     def http_error(error):

@@ -165,9 +165,15 @@ def listing(db, name, params):
         clauses.append(tbl.c[status_field] == str(params['status'])[:20])
     if params.get('q'):
         query = str(params['q'])[:100].replace('!', '!!').replace('%', '!%').replace('_', '!_')
-        searchable = [col for col in tbl.c if col.name.endswith('_name') or col.name in ('email', 'device_label', 'feature_code', 'role_code')]
-        if searchable:
-            clauses.append(or_(*(col.like('%' + query + '%', escape='!') for col in searchable)))
+        searchable = [col for col in tbl.c if col.name.endswith(('_name', '_code'))
+                      or col.name in ('email', 'device_label', 'role_code', 'feature_group', 'timezone_name', 'platform')]
+        matches = [col.like('%' + query + '%', escape='!') for col in searchable]
+        # Exact numeric matches retain BIGINT precision and never interpolate SQL.
+        raw_query = str(params['q'])[:100].strip()
+        if re.fullmatch(r'[0-9]{1,19}', raw_query) and 0 <= int(raw_query) <= 2 ** 63 - 1:
+            matches.extend(col == int(raw_query) for col in tbl.c if col.name.endswith('_id'))
+        if matches:
+            clauses.append(or_(*matches))
     order = pk if isinstance(pk, str) else pk[0]
     allowed_sort = {order, 'created_at', status_field, 'tenant_name', 'branch_name', 'email', 'plan_name', 'device_label', 'feature_name'}
     sort = str(params.get('sort', order))
@@ -218,7 +224,12 @@ def normalize(name, changes, create=False):
             if not isinstance(value, list) or len(value) > (100 if key == 'enabled_features' else 20):
                 c.fail('INVALID_INPUT', 400, 'Invalid bounded ID list')
             result[key] = sorted(set(number(item) for item in value))
-        elif key.endswith('_id') or key.endswith('_bytes') or key in ('device_limit', 'media_file_limit'):
+        elif key == 'device_limit':
+            if (isinstance(value, bool) or not re.fullmatch(r'[0-9]{1,19}', str(value))
+                    or not 1 <= int(value) <= 100):
+                c.fail('INVALID_LIMIT', 400, 'Active registered POS device cap must be a whole number from 1 to 100')
+            result[key] = int(value)
+        elif key.endswith('_id') or key.endswith('_bytes') or key == 'media_file_limit':
             if value is None and key in ('db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit'):
                 result[key] = None
             else:
@@ -281,6 +292,22 @@ def locked(db, tbl, clause):
     return dict(row)
 
 
+def device_limit_error(plan, license_row, active_count, proposed=None):
+    # Only authorized, transactionally read business values. No SQL/provider text.
+    name = str(plan.get('plan_name') or plan.get('plan_code') or 'Selected plan')[:40]
+    limit = int(plan['device_limit'])
+    details = {'plan_id': str(plan['plan_id']), 'plan_name': name,
+               'device_limit': limit, 'active_registered': str(active_count),
+               'license_id': str(license_row['license_id']), 'branch_id': str(license_row['branch_id'])}
+    message = (f'Plan {name} allows {limit} active registered POS devices; '
+               f'this license currently has {active_count}. ')
+    if proposed is not None:
+        details['proposed_device_limit'] = int(proposed)
+        message += f'The proposed cap {proposed} would exclude existing registrations. '
+    message += 'Disable/revoke an active POS registration or select an active plan with a sufficient device cap.'
+    c.fail('DEVICE_LIMIT', 409, message, details=details)
+
+
 def validate(db, name, values, old=None):
     old = old or {}
     merged = {**old, **db_values(values)}
@@ -328,7 +355,7 @@ def validate(db, name, values, old=None):
         if old:
             count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == old['license_id'], devices.c.status == 'active')).scalar_one()
             if count > plan['device_limit']:
-                c.fail('DEVICE_LIMIT', 409, 'Plan would exclude existing registered devices')
+                device_limit_error(plan, old, count)
     if name == 'plans':
         for fid in values.get('enabled_features', []):
             feature = locked(db, features, features.c.feature_id == fid)
@@ -341,7 +368,7 @@ def validate(db, name, values, old=None):
             for lic in db.execute(select(licenses.c.license_id, licenses.c.branch_id).where(licenses.c.plan_id == old['plan_id']).with_for_update()).mappings():
                 count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == lic['license_id'], devices.c.status == 'active')).scalar_one()
                 if count > cap:
-                    c.fail('DEVICE_LIMIT', 409, 'Current registrations exceed the proposed cap')
+                    device_limit_error(old, lic, count, proposed=cap)
                 measured = db.execute(select(usage).where(usage.c.branch_id == lic['branch_id'])).mappings().first()
                 for limit, used in [('db_storage_limit_bytes','db_used_bytes'), ('media_storage_limit_bytes','media_used_bytes'), ('media_file_limit','media_file_count')]:
                     if measured and merged.get(limit) is not None and measured[used] > merged[limit]:
@@ -351,11 +378,13 @@ def validate(db, name, values, old=None):
         lic = locked(db, licenses, and_(licenses.c.license_id == merged['license_id'], licenses.c.tenant_id == merged['tenant_id'], licenses.c.branch_id == merged['branch_id']))
         plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
         if not old or merged.get('status') == 'active':
+            if plan['status'] != 'active':
+                c.fail('PLAN_DISABLED', 409, 'Select an active plan before registering or enabling a POS device')
             if lic['status'] != 'active' or not lic['valid_until'] or lic['valid_until'] <= utc() or (lic['valid_from'] and lic['valid_from'] > utc()):
                 c.fail('LICENSE_INACTIVE', 409, 'Active current license required')
             count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == lic['license_id'], devices.c.status == 'active', devices.c.device_id != old.get('device_id', 0))).scalar_one()
             if count >= plan['device_limit']:
-                c.fail('DEVICE_LIMIT', 409, 'Plan device registration limit reached')
+                device_limit_error(plan, lic, count + int(old.get('status') == 'active'))
         if old.get('revoked_at') and merged.get('status') != 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked device needs a separately reviewed recovery procedure')
     if name in ('permissions', 'entitlements'):

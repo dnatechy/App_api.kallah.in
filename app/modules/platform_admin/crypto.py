@@ -13,8 +13,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from app.core.errors import ApiError
 
 
-def fail(code='ADMIN_DENIED', status=403, message='Admin authorization denied'):
-    raise ApiError(status, code, message)
+def fail(code='ADMIN_DENIED', status=403, message='Admin authorization denied', *, details=None):
+    raise ApiError(status, code, message, details=details)
 
 
 def now():

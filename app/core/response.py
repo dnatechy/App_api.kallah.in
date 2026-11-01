@@ -10,9 +10,9 @@ def success(data: dict | list, status: int = 200):
     }), status
 
 
-def failure(code: str, message: str, status: int):
+def failure(code: str, message: str, status: int, *, details: dict | None = None):
     return jsonify({
         "success": False,
-        "error": {"code": code, "message": message},
+        "error": {"code": code, "message": message, **({"details": details} if details is not None else {})},
         "request_id": g.get("request_id"),
     }), status
