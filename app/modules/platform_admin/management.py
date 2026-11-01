@@ -7,7 +7,7 @@ also locked to coordinate with POS activation. Revisions include full row state.
 import hashlib
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, String,
                         DateTime, LargeBinary, select, update, insert, func, and_, or_)
 from . import crypto as c, tables as a
@@ -420,9 +420,13 @@ def device_limit_error(plan, license_row, active_count, proposed=None):
 
 def active_branch_user_count(db, branch_id):
     # Active assignments reserve a user seat, including future access windows.
+    # Expired access is no longer a reserved seat. Future active assignments
+    # still reserve capacity so an upcoming shift cannot overbook a branch.
     return db.execute(select(func.count(func.distinct(assignments.c.user_id)))
         .where(assignments.c.branch_id == branch_id,
-               assignments.c.status == 'active')).scalar_one()
+               assignments.c.status == 'active',
+               or_(assignments.c.access_until.is_(None),
+                   assignments.c.access_until > utc()))).scalar_one()
 
 
 def tenant_user_count(db, tenant_id):
@@ -672,10 +676,72 @@ def validate(db, name, values, old=None):
     return merged
 
 
+
+def normalize_transfer(changes):
+    if not isinstance(changes, dict) or set(changes) != {
+        'destination_branch_id', 'starts_at', 'ends_at', 'mode'
+    }:
+        c.fail('INVALID_FIELDS', 400, 'Transfer needs destination, start, end and mode')
+    mode = changes['mode']
+    if mode not in ('permanent', 'temporary'):
+        c.fail('INVALID_INPUT', 400, 'Choose full-time or temporary transfer')
+    branch_id = number(changes['destination_branch_id'])
+    def instant(value, allow_none=False):
+        if allow_none and value is None:
+            return None
+        if not isinstance(value, str) or len(value) > 45:
+            c.fail('INVALID_DATE', 400, 'Choose a valid date and time')
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                raise ValueError('Missing timezone')
+            return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        except (ValueError, TypeError, OverflowError):
+            c.fail('INVALID_DATE', 400, 'Transfer dates must include a timezone')
+    start = instant(changes['starts_at'])
+    end = instant(changes['ends_at'], allow_none=True)
+    if (mode == 'temporary') != (end is not None):
+        c.fail('INVALID_WINDOW', 400, 'Temporary transfers need an end; full-time transfers do not')
+    if end and end <= start:
+        c.fail('INVALID_WINDOW', 400, 'Return must be after transfer start')
+    return dict(destination_branch_id=branch_id, starts_at=wire(start),
+                ends_at=wire(end) if end else None, mode=mode)
+
+
+def validate_transfer(db, source, values):
+    if source['status'] != 'active' or source['role_code'] == 'owner':
+        c.fail('TRANSFER_NOT_ALLOWED', 409,
+               'Only non-owner active branch roles can transfer. Assign a replacement owner separately.')
+    start = datetime.fromisoformat(values['starts_at']).replace(tzinfo=None)
+    end = (datetime.fromisoformat(values['ends_at']).replace(tzinfo=None)
+           if values['ends_at'] else None)
+    if start < utc() - timedelta(minutes=5):
+        c.fail('INVALID_WINDOW', 409, 'Select a current or future transfer start')
+    if start <= source['access_from'] or (source['access_until'] and
+            (start >= source['access_until'] or
+             (end and end > source['access_until']))):
+        c.fail('INVALID_WINDOW', 409, 'Transfer must fit inside current source access window')
+    bid = values['destination_branch_id']
+    if bid == source['branch_id']:
+        c.fail('INVALID_BRANCH', 400, 'Select a different destination branch')
+    destination = locked(db, branches, and_(
+        branches.c.branch_id == bid, branches.c.tenant_id == source['tenant_id']))
+    if destination['branch_status'] != 'active' or destination['tenant_status'] != 'active':
+        c.fail('BRANCH_INACTIVE', 409, 'Destination branch must be active')
+    candidate = dict(tenant_id=source['tenant_id'], branch_id=bid,
+                     user_id=source['user_id'], role_code=source['role_code'],
+                     status='active', access_from=start, access_until=end)
+    validate(db, 'assignments', candidate)
+    return candidate
+
+
+
 def prepare(db, body):
     name, operation = body.get('resource'), body.get('operation')
     resource(name)
-    if operation not in ('create', 'update', 'rotate-key') or name in ('features', 'usage'):
+    if operation not in ('create', 'update', 'rotate-key', 'transfer') or name in ('features', 'usage'):
+        c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
+    if operation == 'transfer' and name != 'assignments':
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
     target = str(body.get('target_id', ''))
     reason = body.get('reason', '')
@@ -687,7 +753,10 @@ def prepare(db, body):
         expected = body.get('expected_revision')
         if expected != before['revision']:
             c.fail('STALE_REVISION', 409, 'Refresh this record before staging a change')
-    if operation == 'rotate-key':
+    if operation == 'transfer':
+        changes = normalize_transfer(body.get('changes'))
+        validate_transfer(db, snapshot(db, name, target)[0], changes)
+    elif operation == 'rotate-key':
         if name not in ('licenses', 'devices') or body.get('changes') not in (None, {}):
             c.fail('INVALID_ROTATION', 400, 'Select a license or unclaimed device key')
         if name == 'devices' and (before['activation_claimed_at'] or before['installation_instance_id'] or before['revoked_at']):
@@ -742,7 +811,30 @@ def execute(db, change):
             c.fail('STALE_REVISION', 409, 'Record changed after approval was staged')
         old = rows[0]
     one_time = None
-    if operation == 'rotate-key':
+    if operation == 'transfer':
+        # One signed approval, one ACID transaction. Source A is shortened,
+        # destination B receives the transfer, and temporary A resumes later.
+        candidate = validate_transfer(db, old, change['changes'])
+        start = candidate['access_from']
+        end = candidate['access_until']
+        db.execute(update(assignments).where(
+            assignments.c.assignment_id == old['assignment_id']).values(
+                access_until=start, updated_at=stamp))
+        # Re-check destination inside the committing transaction.
+        validate(db, 'assignments', candidate)
+        new_id = db.execute(insert(assignments).values(
+            **candidate, created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+        bump(db, 'assignments', str(new_id))
+        if end is not None:
+            resume = dict(tenant_id=old['tenant_id'],
+                          branch_id=old['branch_id'], user_id=old['user_id'],
+                          role_code=old['role_code'], status='active',
+                          access_from=end, access_until=old['access_until'])
+            validate(db, 'assignments', resume)
+            resumed_id = db.execute(insert(assignments).values(
+                **resume, created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+            bump(db, 'assignments', str(resumed_id))
+    elif operation == 'rotate-key':
         if name == 'devices' and (old['activation_claimed_at'] or old['installation_instance_id'] or old['revoked_at']):
             c.fail('RECOVERY_REQUIRED', 409, 'Claimed or revoked device cannot rotate installation key')
         if old.get('status') == 'revoked':
