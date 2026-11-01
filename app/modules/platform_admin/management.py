@@ -14,6 +14,16 @@ from . import crypto as c, tables as a
 
 meta = MetaData()
 
+# Built-in commercial tiers; live rows remain authoritative if they already exist.
+# Missing tiers may be provisioned only as part of an explicitly signed license
+# plan change; the selected code is preserved in the immutable approval payload.
+BUILTIN_PLAN_TIERS = {
+    'mini': ('Mini', 1),
+    'silver': ('Silver', 2),
+    'gold': ('Gold', 4),
+    'diamond': ('Diamond', 6),
+}
+
 def table(name, fields, pk):
     cols = []
     for field in fields.split():
@@ -48,7 +58,7 @@ RESOURCES = {
  'features': (features, 'feature_id', set()),
  'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
  'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
- 'licenses': (licenses, 'license_id', {'plan_id', 'status', 'valid_from', 'valid_until'}),
+ 'licenses': (licenses, 'license_id', {'plan_id', 'plan_code', 'status', 'valid_from', 'valid_until'}),
  'devices': (devices, 'device_id', {'device_label', 'status'}),
  'usage': (usage, 'branch_id', set()),
 }
@@ -225,6 +235,12 @@ def normalize(name, changes, create=False):
             if not isinstance(value, list) or len(value) > (100 if key == 'enabled_features' else 20):
                 c.fail('INVALID_INPUT', 400, 'Invalid bounded ID list')
             result[key] = sorted(set(number(item) for item in value))
+        elif key == 'plan_code' and name == 'licenses':
+            if not isinstance(value, str) or value not in BUILTIN_PLAN_TIERS:
+                c.fail('INVALID_INPUT', 400, 'Select Mini, Silver, Gold or Diamond')
+            if 'plan_id' in changes:
+                c.fail('INVALID_FIELDS', 400, 'Choose a plan code or an existing plan ID, not both')
+            result[key] = value
         elif key == 'device_limit':
             if (isinstance(value, bool) or not re.fullmatch(r'[0-9]{1,19}', str(value))
                     or not 1 <= int(value) <= 100):
@@ -416,7 +432,19 @@ def validate(db, name, values, old=None):
                     user_limit_error(plan['device_limit'], current, [plan['plan_name']], scope='branch')
     if name in ('licenses', 'entitlements'):
         required(merged, 'plan_id')
-        plan = locked(db, plans, plans.c.plan_id == merged['plan_id'])
+        if name == 'licenses' and 'plan_code' in values:
+            code = values['plan_code']
+            found = db.execute(select(plans).where(
+                plans.c.plan_code == code).with_for_update()).mappings().first()
+            if found:
+                plan = dict(found)
+            else:
+                label, cap = BUILTIN_PLAN_TIERS[code]
+                # Synthetic for staging/commit validation; insertion only at commit.
+                plan = {'plan_id': -1, 'plan_code': code,
+                        'plan_name': label, 'device_limit': cap, 'status': 'active'}
+        else:
+            plan = locked(db, plans, plans.c.plan_id == merged['plan_id'])
         if plan['status'] != 'active':
             c.fail('PLAN_DISABLED', 409, 'Plan is inactive')
     if name == 'licenses':
@@ -602,6 +630,27 @@ def execute(db, change):
                     db.execute(update(entitlements).where(entitlements.c.plan_id == old['plan_id'], entitlements.c.feature_id == fid).values(**entry))
                 else:
                     db.execute(insert(entitlements).values(plan_id=old['plan_id'], feature_id=fid, **entry))
+        if name == 'licenses' and 'plan_code' in values:
+            code = values.pop('plan_code')
+            found = db.execute(select(plans.c.plan_id).where(
+                plans.c.plan_code == code).with_for_update()).scalar_one_or_none()
+            if found is None:
+                label, cap = BUILTIN_PLAN_TIERS[code]
+                found = db.execute(insert(plans).values(
+                    plan_code=code, plan_name=label, device_limit=cap,
+                    status='active', created_at=stamp, updated_at=stamp,
+                )).inserted_primary_key[0]
+                # Preserve current feature access. A missing tier must not
+                # silently strip existing POS permissions on upgrade.
+                prior_features = db.execute(select(
+                    entitlements.c.feature_id, entitlements.c.is_enabled
+                ).where(entitlements.c.plan_id == old['plan_id'])).all()
+                for feature_id, enabled in prior_features:
+                    db.execute(insert(entitlements).values(
+                        plan_id=found, feature_id=feature_id,
+                        is_enabled=enabled, updated_at=stamp))
+                bump(db, 'plans', str(found))
+            values['plan_id'] = found
         if name == 'devices' and values.get('status') == 'revoked':
             values['revoked_at'] = stamp
         db.execute(update(tbl).where(condition(name, target)).values(**values, updated_at=stamp))
