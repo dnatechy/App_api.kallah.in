@@ -311,6 +311,12 @@ def tenant_branches(db, actor, tid):
     return m.listing(db, 'branches', {**request.args, 'tenant_id': tid})
 
 
+@blueprint.get('/plans/overview')
+@authenticated()
+def plan_overview(db, actor):
+    return m.commercial_plan_overview(db)
+
+
 @blueprint.route('/plans/<pid>/entitlements', methods=['GET', 'PATCH'])
 @authenticated()
 def plan_entitlements(db, actor, pid):
