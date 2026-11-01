@@ -782,10 +782,22 @@ def execute(db, change):
 
 
 def dashboard(db):
-    return {'tenants': db.execute(select(func.count(func.distinct(branches.c.tenant_id)))).scalar_one(),
-            'branches': db.execute(select(func.count()).select_from(branches)).scalar_one(),
-            'users': db.execute(select(func.count()).select_from(users)).scalar_one(),
-            'devices': db.execute(select(func.count()).select_from(devices)).scalar_one(),
+    visible_tenants = select(branches.c.tenant_id).where(
+        branches.c.tenant_status != 'deleted').distinct()
+    visible_branches = select(branches.c.branch_id).where(
+        branches.c.tenant_status != 'deleted',
+        branches.c.branch_status != 'deleted')
+    return {'tenants': db.execute(select(func.count(func.distinct(branches.c.tenant_id))).where(
+                branches.c.tenant_status != 'deleted')).scalar_one(),
+            'branches': db.execute(select(func.count()).select_from(branches).where(
+                branches.c.tenant_status != 'deleted',
+                branches.c.branch_status != 'deleted')).scalar_one(),
+            'users': db.execute(select(func.count()).select_from(users).where(
+                users.c.status != 'deleted',
+                users.c.tenant_id.in_(visible_tenants))).scalar_one(),
+            'devices': db.execute(select(func.count()).select_from(devices).where(
+                devices.c.status != 'deleted',
+                devices.c.branch_id.in_(visible_branches))).scalar_one(),
             'pending_approvals': db.execute(select(func.count()).select_from(a.approvals).where(a.approvals.c.status.in_(['pending', 'confirmed']), a.approvals.c.expires_at > c.now())).scalar_one(),
             'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
 
