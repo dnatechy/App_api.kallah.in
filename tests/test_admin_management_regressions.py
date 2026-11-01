@@ -458,5 +458,29 @@ class ManagementRegressionTests(unittest.TestCase):
             headers={'Origin':'http://localhost:57950'})
         self.error(rejected,403,'ORIGIN_DENIED')
 
+    def test_24_archived_branch_hides_linked_license_and_device(self):
+        self.seed_device(2, 'disabled')
+        self.data(self.f.approve(self.data(self.stage(
+            'branches', {'branch_status':'deleted'}, '1'))))
+        self.assertEqual(self.count(m.branches, m.branches.c.branch_status=='deleted'),1)
+        self.assertEqual(self.count(m.licenses),1)
+        self.assertEqual(self.count(m.devices),1)
+        self.assertEqual(self.data(self.call('/branches',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/licenses',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/devices',method='GET'))['total'],0)
+        self.error(self.call('/branches/1',method='GET'),404,'NOT_FOUND')
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=2,tenant_id=1,email='staff@qa.example.invalid',
+                password_hash='!unusable',status='disabled'))
+        self.error(self.stage('assignments',{'tenant_id':'1',
+            'branch_id':'1','user_id':'2','role_code':'employee',
+            'access_from':'2020-01-01T00:00:00Z'}),409,'BRANCH_DELETED')
+
+    def test_25_deleted_status_requires_a_status_only_change(self):
+        self.error(self.stage('plans',{'status':'deleted',
+            'plan_name':'Changed during archive'},'1'),400,'INVALID_FIELDS')
+        self.assertEqual(self.count(m.plans,m.plans.c.status=='active'),1)
+
 
 if __name__=='__main__': unittest.main()
