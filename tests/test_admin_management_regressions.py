@@ -45,6 +45,7 @@ class ManagementRegressionTests(unittest.TestCase):
 
     def test_01_six_creation_contracts_and_strict_server_allowlist(self):
         with self.f.engine.begin() as db:
+            db.execute(update(m.plans).where(m.plans.c.plan_id==1).values(device_limit=4))
             db.execute(insert(m.users).values(user_id=1,tenant_id=1,email='owner@qa.example.invalid',
                 password_hash='!synthetic-unusable',status='active'))
             db.execute(insert(m.features).values(feature_id=1,feature_code='qa.feature',feature_name='Synthetic',
@@ -140,6 +141,114 @@ class ManagementRegressionTests(unittest.TestCase):
                 self.assertNotIn('password_hash',json.dumps(rows))
         for query in ('%25','%27%20OR%201%3D1--','99999999999999999999999999999'):
             self.assertEqual(self.data(self.call('/users?q='+query,method='GET'))['total'],0)
+
+
+    def test_09_mini_one_registered_user_and_one_branch_member(self):
+        # An invited Owner created during initial tenant setup also occupies a seat.
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(user_id=1, tenant_id=1,
+                email='owner@qa.example.invalid', password_hash='!pending', status='invited'))
+            db.execute(insert(m.assignments).values(assignment_id=1, tenant_id=1,
+                branch_id=1, user_id=1, role_code='owner', status='active',
+                access_from=m.utc()))
+            db.execute(insert(m.users).values(user_id=2, tenant_id=1,
+                email='old-extra@qa.example.invalid', password_hash='!pending', status='disabled'))
+        error=self.error(self.stage('users',{'tenant_id':'1',
+            'email':'new@qa.example.invalid','status':'invited'}),409,'USER_LIMIT')
+        self.assertEqual((error['details']['user_limit'],
+                          error['details']['registered_users'],
+                          error['details']['plan_name']),(1,'1','Mini'))
+        self.error(self.stage('users',{'status':'active'},'2'),409,'USER_LIMIT')
+        self.error(self.stage('assignments',{'tenant_id':'1','branch_id':'1',
+            'user_id':'2','role_code':'employee','status':'active',
+            'access_from':'2020-01-01T00:00:00Z'}),409,'USER_LIMIT')
+        self.assertEqual(self.count(m.assignments),1)
+        self.assertEqual(self.count(m.users),2)
+
+    def test_10_upgrade_license_plan_allows_more_users_and_roles(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(user_id=1,tenant_id=1,
+                email='owner@qa.example.invalid',password_hash='!pending',status='invited'))
+            db.execute(insert(m.assignments).values(assignment_id=1,tenant_id=1,
+                branch_id=1,user_id=1,role_code='owner',status='active',access_from=m.utc()))
+            db.execute(insert(m.plans).values(plan_id=2,plan_code='silver',
+                plan_name='Silver',device_limit=2,status='active'))
+        # Correct upgrade path: edit existing branch license plan_id.
+        upgrade=self.data(self.stage('licenses',{'plan_id':'2'},'1'))
+        self.data(self.f.approve(upgrade))
+        lic=self.data(self.call('/licenses/1',method='GET'))
+        self.assertEqual(lic['plan_id'],'2')
+        user=self.data(self.f.approve(self.data(self.stage('users',
+            {'tenant_id':'1','email':'new@qa.example.invalid','status':'invited'}))))
+        self.assertEqual(user['record']['status'],'invited')
+        added=self.data(self.stage('assignments',{'tenant_id':'1','branch_id':'1',
+            'user_id':user['target_id'],'role_code':'employee',
+            'access_from':'2020-01-01T00:00:00Z'}))
+        self.data(self.f.approve(added))
+        self.assertEqual(self.count(m.assignments),2)
+        # Downgrade must be denied while two identities and roles occupy seats.
+        result=self.error(self.stage('licenses',{'plan_id':'1'},'1'),409,'USER_LIMIT')
+        self.assertEqual(result['details']['user_limit'],1)
+        self.assertEqual(self.data(self.call('/licenses/1',method='GET'))['plan_id'],'2')
+
+    def test_11_downgrade_after_user_and_role_disable(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.plans).values(plan_id=2,plan_code='silver',
+                plan_name='Silver',device_limit=2,status='active'))
+            db.execute(update(m.licenses).values(plan_id=2))
+            for uid in (1,2):
+                db.execute(insert(m.users).values(user_id=uid,tenant_id=1,
+                    email=f'user{uid}@qa.example.invalid',password_hash='!pending',status='invited'))
+                db.execute(insert(m.assignments).values(assignment_id=uid,
+                    tenant_id=1,branch_id=1,user_id=uid,role_code='employee',
+                    status='active',access_from=m.utc()))
+        self.error(self.stage('licenses',{'plan_id':'1'},'1'),409,'USER_LIMIT')
+        self.data(self.f.approve(self.data(self.stage('assignments',{'status':'disabled'},'2'))))
+        self.data(self.f.approve(self.data(self.stage('users',{'status':'disabled'},'2'))))
+        self.data(self.f.approve(self.data(self.stage('licenses',{'plan_id':'1'},'1'))))
+        self.assertEqual(self.data(self.call('/licenses/1',method='GET'))['plan_id'],'1')
+        self.assertEqual(self.count(m.users,m.users.c.status != 'disabled'),1)
+
+    def test_12_staged_new_user_revalidated_at_commit(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.plans).values(plan_id=2,plan_code='silver',
+                plan_name='Silver',device_limit=2,status='active'))
+            db.execute(update(m.licenses).values(plan_id=2))
+            db.execute(insert(m.users).values(user_id=1,tenant_id=1,
+                email='owner@qa.example.invalid',password_hash='!pending',status='invited'))
+        staged=self.data(self.stage('users',{'tenant_id':'1',
+            'email':'new@qa.example.invalid','status':'invited'}))
+        self.data(self.f.approve(self.data(self.stage('licenses',{'plan_id':'1'},'1'))))
+        self.error(self.f.approve(staged),409,'USER_LIMIT')
+        self.assertEqual(self.count(m.users),1)
+        self.assertEqual(self.count(t.audit,t.audit.c.event=='change.failed'),1)
+
+    def test_13_two_mini_branches_have_two_total_user_seats(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.branches).values(branch_id=2,tenant_id=1,
+                tenant_code='T1',tenant_name='Test Tenant',
+                branch_code='B2',branch_name='Second',branch_status='active',
+                tenant_status='active',timezone_name='UTC'))
+            db.execute(insert(m.licenses).values(license_id=2,tenant_id=1,
+                branch_id=2,plan_id=1,status='active',
+                activation_key_digest=b'z'*32,valid_from=m.utc(),
+                valid_until=m.utc()+__import__('datetime').timedelta(days=30)))
+            db.execute(insert(m.users).values(user_id=1,tenant_id=1,
+                email='owner@qa.example.invalid',password_hash='!pending',status='invited'))
+            db.execute(insert(m.assignments).values(assignment_id=1,tenant_id=1,
+                branch_id=1,user_id=1,role_code='owner',status='active',access_from=m.utc()))
+        user=self.data(self.f.approve(self.data(self.stage('users',
+            {'tenant_id':'1','email':'second@qa.example.invalid','status':'invited'}))))
+        uid=user['target_id']
+        self.error(self.stage('users',{'tenant_id':'1',
+            'email':'third@qa.example.invalid','status':'invited'}),409,'USER_LIMIT')
+        self.error(self.stage('assignments',{'tenant_id':'1','branch_id':'1',
+            'user_id':uid,'role_code':'employee','access_from':'2020-01-01T00:00:00Z'}),409,'USER_LIMIT')
+        self.data(self.f.approve(self.data(self.stage('assignments',{
+            'tenant_id':'1','branch_id':'2','user_id':uid,'role_code':'employee',
+            'access_from':'2020-01-01T00:00:00Z'}))))
+        self.assertEqual(self.count(m.assignments),2)
+
 
 
 if __name__=='__main__': unittest.main()
