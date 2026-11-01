@@ -308,6 +308,58 @@ def device_limit_error(plan, license_row, active_count, proposed=None):
     c.fail('DEVICE_LIMIT', 409, message, details=details)
 
 
+
+def active_branch_user_count(db, branch_id):
+    # Active assignments reserve a user seat, including future access windows.
+    return db.execute(select(func.count(func.distinct(assignments.c.user_id)))
+        .where(assignments.c.branch_id == branch_id,
+               assignments.c.status == 'active')).scalar_one()
+
+
+def tenant_user_count(db, tenant_id):
+    # Invited identities reserve a seat; disabling an identity releases it.
+    return db.execute(select(func.count()).select_from(users).where(
+        users.c.tenant_id == tenant_id, users.c.status != 'disabled')).scalar_one()
+
+
+def licensed_user_capacity(db, tenant_id, *, license_override=None, plan_override=None):
+    # Licensing is branch-scoped; for multi-branch tenants, total identity seats
+    # equal the sum of licensed branch capacities. Never use a global seed limit.
+    rows = db.execute(select(licenses.c.license_id, licenses.c.plan_id,
+        licenses.c.status.label('license_status'), plans.c.plan_name,
+        plans.c.device_limit, plans.c.status.label('plan_status'))
+        .select_from(licenses.join(plans, licenses.c.plan_id == plans.c.plan_id))
+        .where(licenses.c.tenant_id == tenant_id).with_for_update()).mappings()
+    limit = 0
+    names = []
+    for row in rows:
+        if row['license_status'] == 'revoked':
+            continue
+        target_plan = (license_override
+                       if license_override and row['license_id'] == license_override['license_id']
+                       else None)
+        plan_status = target_plan['status'] if target_plan else row['plan_status']
+        if plan_status != 'active':
+            continue
+        cap = (target_plan['device_limit'] if target_plan else
+               plan_override['device_limit'] if plan_override and row['plan_id'] == plan_override['plan_id']
+               else row['device_limit'])
+        limit += int(cap)
+        names.append(str(target_plan['plan_name'] if target_plan else row['plan_name'])[:40])
+    return limit, names
+
+
+def user_limit_error(limit, registered, names, *, scope='tenant'):
+    label = ', '.join(dict.fromkeys(names))[:100] or 'current licensed plan'
+    details = {'plan_name': label, 'user_limit': int(limit),
+               'registered_users': str(registered), 'scope': scope}
+    c.fail('USER_LIMIT', 409,
+           f'{label} allows {limit} registered user(s) for this {scope}; '
+           f'{registered} already occupy seats. Disable an unused identity or '
+           'upgrade the affected branch license plan before adding another user/role.',
+           details=details)
+
+
 def validate(db, name, values, old=None):
     old = old or {}
     merged = {**old, **db_values(values)}
@@ -323,6 +375,11 @@ def validate(db, name, values, old=None):
         clash = db.execute(select(users.c.user_id).where(users.c.tenant_id == merged['tenant_id'], users.c.email == merged['email'], users.c.user_id != old.get('user_id', 0))).first()
         if clash:
             c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
+        if (not old or old.get('status') == 'disabled') and merged.get('status', 'invited') != 'disabled':
+            limit, names = licensed_user_capacity(db, merged['tenant_id'])
+            registered = tenant_user_count(db, merged['tenant_id'])
+            if registered >= limit:
+                user_limit_error(limit, registered, names)
     if name == 'branches' and not old:
         required(merged, 'branch_code', 'branch_name')
     if name == 'assignments':
@@ -339,6 +396,20 @@ def validate(db, name, values, old=None):
                 assignments.c.access_from < (end or datetime.max)).with_for_update()).first()
             if overlap:
                 c.fail('ROLE_OVERLAP', 409, 'Role access windows overlap')
+            if not old or old.get('status') != 'active':
+                # One user can have multiple non-overlapping assignments, but
+                # each different active user consumes one branch seat.
+                already = db.execute(select(assignments.c.assignment_id).where(
+                    assignments.c.branch_id == merged['branch_id'],
+                    assignments.c.user_id == merged['user_id'],
+                    assignments.c.status == 'active').with_for_update()).first()
+                lic = locked(db, licenses, licenses.c.branch_id == merged['branch_id'])
+                plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+                current = active_branch_user_count(db, merged['branch_id'])
+                if (plan['status'] != 'active' or lic['status'] == 'revoked'):
+                    c.fail('PLAN_DISABLED', 409, 'An active branch plan is required for role access')
+                if not already and current >= plan['device_limit']:
+                    user_limit_error(plan['device_limit'], current, [plan['plan_name']], scope='branch')
     if name in ('licenses', 'entitlements'):
         required(merged, 'plan_id')
         plan = locked(db, plans, plans.c.plan_id == merged['plan_id'])
@@ -356,6 +427,15 @@ def validate(db, name, values, old=None):
             count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == old['license_id'], devices.c.status == 'active')).scalar_one()
             if count > plan['device_limit']:
                 device_limit_error(plan, old, count)
+            if old['plan_id'] != merged['plan_id']:
+                branch_users = active_branch_user_count(db, old['branch_id'])
+                if branch_users > plan['device_limit']:
+                    user_limit_error(plan['device_limit'], branch_users, [plan['plan_name']], scope='branch')
+                capacity, names = licensed_user_capacity(db, old['tenant_id'],
+                    license_override={'license_id': old['license_id'], **plan})
+                registered = tenant_user_count(db, old['tenant_id'])
+                if registered > capacity:
+                    user_limit_error(capacity, registered, names)
     if name == 'plans':
         for fid in values.get('enabled_features', []):
             feature = locked(db, features, features.c.feature_id == fid)
@@ -369,10 +449,23 @@ def validate(db, name, values, old=None):
                 count = db.execute(select(func.count()).select_from(devices).where(devices.c.license_id == lic['license_id'], devices.c.status == 'active')).scalar_one()
                 if count > cap:
                     device_limit_error(old, lic, count, proposed=cap)
+                if cap < old['device_limit']:
+                    branch_users = active_branch_user_count(db, lic['branch_id'])
+                    if branch_users > cap:
+                        user_limit_error(cap, branch_users, [old['plan_name']], scope='branch')
                 measured = db.execute(select(usage).where(usage.c.branch_id == lic['branch_id'])).mappings().first()
                 for limit, used in [('db_storage_limit_bytes','db_used_bytes'), ('media_storage_limit_bytes','media_used_bytes'), ('media_file_limit','media_file_count')]:
                     if measured and merged.get(limit) is not None and measured[used] > merged[limit]:
                         c.fail('QUOTA_BELOW_USAGE', 409, 'Proposed quota is below measured usage')
+            if cap < old['device_limit']:
+                tenant_ids = db.execute(select(licenses.c.tenant_id)
+                    .where(licenses.c.plan_id == old['plan_id']).distinct()).scalars()
+                for tid in tenant_ids:
+                    capacity, names = licensed_user_capacity(db, tid,
+                        plan_override={'plan_id': old['plan_id'], 'device_limit': cap})
+                    registered = tenant_user_count(db, tid)
+                    if registered > capacity:
+                        user_limit_error(capacity, registered, names)
     if name == 'devices':
         required(merged, 'license_id')
         lic = locked(db, licenses, and_(licenses.c.license_id == merged['license_id'], licenses.c.tenant_id == merged['tenant_id'], licenses.c.branch_id == merged['branch_id']))
