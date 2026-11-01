@@ -64,12 +64,12 @@ RESOURCES = {
 }
 HIDDEN = {'password_hash', 'activation_key_digest', 'install_key_digest'}
 STATUSES = {
- 'tenant_status': {'pending', 'active', 'disabled', 'suspended'},
- 'branch_status': {'active', 'disabled'},
- 'users': {'invited', 'active', 'suspended', 'disabled'},
- 'assignments': {'active', 'disabled'}, 'plans': {'active', 'disabled'},
- 'licenses': {'draft', 'active', 'suspended', 'expired', 'revoked'},
- 'devices': {'active', 'disabled', 'revoked'},
+ 'tenant_status': {'pending', 'active', 'disabled', 'suspended', 'deleted'},
+ 'branch_status': {'active', 'disabled', 'deleted'},
+ 'users': {'invited', 'active', 'suspended', 'disabled', 'deleted'},
+ 'assignments': {'active', 'disabled', 'deleted'}, 'plans': {'active', 'disabled', 'deleted'},
+ 'licenses': {'draft', 'active', 'suspended', 'expired', 'revoked', 'deleted'},
+ 'devices': {'active', 'disabled', 'revoked', 'deleted'},
 }
 
 
@@ -165,6 +165,18 @@ def listing(db, name, params):
     if page > 10000:
         c.fail('INVALID_INPUT', 400, 'Page out of range')
     clauses = []
+    # Soft-deleted records are kept in SQL for audit/recovery but never returned
+    # by the normal Admin directory (even if the client supplies status=deleted).
+    if name == 'tenants':
+        clauses.append(tbl.c.tenant_status != 'deleted')
+    elif name == 'branches':
+        clauses.extend((tbl.c.branch_status != 'deleted',
+                        tbl.c.tenant_status != 'deleted'))
+    elif 'status' in tbl.c and name not in ('audit',):
+        clauses.append(tbl.c.status != 'deleted')
+    if name == 'assignments':
+        clauses.append(tbl.c.user_id.in_(select(users.c.user_id).where(
+            users.c.status != 'deleted')))
     for key in ('tenant_id', 'branch_id', 'plan_id', 'user_id'):
         if params.get(key) and key in tbl.c:
             clauses.append(tbl.c[key] == number(params[key]))
@@ -337,7 +349,7 @@ def active_branch_user_count(db, branch_id):
 def tenant_user_count(db, tenant_id):
     # Invited identities reserve a seat; disabling an identity releases it.
     return db.execute(select(func.count()).select_from(users).where(
-        users.c.tenant_id == tenant_id, users.c.status != 'disabled')).scalar_one()
+        users.c.tenant_id == tenant_id, users.c.status.notin_(['disabled', 'deleted']))).scalar_one()
 
 
 def licensed_user_capacity(db, tenant_id, *, license_override=None, plan_override=None):
@@ -381,6 +393,41 @@ def user_limit_error(limit, registered, names, *, scope='tenant'):
 def validate(db, name, values, old=None):
     old = old or {}
     merged = {**old, **db_values(values)}
+    status_key = ('tenant_status' if name == 'tenants' else
+                  'branch_status' if name == 'branches' else 'status')
+    if old and old.get(status_key) == 'deleted':
+        c.fail('RECORD_DELETED', 409,
+               'This record is archived. Restoration requires an authorized database recovery procedure.')
+    if status_key in values and values[status_key] == 'deleted':
+        if not old or set(values) != {status_key}:
+            c.fail('INVALID_FIELDS', 400, 'Archive only an existing record; change no other fields')
+        if name == 'plans':
+            active_links = db.execute(select(licenses.c.license_id).where(
+                licenses.c.plan_id == old['plan_id'],
+                licenses.c.status != 'deleted').with_for_update()).first()
+            if active_links:
+                c.fail('PLAN_IN_USE', 409,
+                       'This plan is linked to branch licenses. Move those licenses before archiving the plan.')
+        if name == 'users':
+            # Do not leave an active shop without its only branch owner.
+            owner_branches = db.execute(select(assignments.c.branch_id).where(
+                assignments.c.user_id == old['user_id'],
+                assignments.c.status == 'active',
+                assignments.c.role_code == 'owner').with_for_update()).scalars().all()
+            for bid in owner_branches:
+                replacement_owner = db.execute(select(assignments.c.user_id)
+                    .select_from(assignments.join(users,
+                        assignments.c.user_id == users.c.user_id))
+                    .where(assignments.c.branch_id == bid,
+                           assignments.c.user_id != old['user_id'],
+                           assignments.c.role_code == 'owner',
+                           assignments.c.status == 'active',
+                           users.c.status.notin_(['disabled', 'deleted']))
+                    .with_for_update()).first()
+                if replacement_owner is None:
+                    c.fail('LAST_OWNER', 409,
+                           'Assign a different branch owner before archiving this user.')
+        return merged
     if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions'):
         required(merged, 'tenant_id')
         tenant = locked(db, branches, branches.c.tenant_id == merged['tenant_id'])
