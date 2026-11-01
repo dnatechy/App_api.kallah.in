@@ -226,6 +226,46 @@ def listing(db, name, params):
     return {'items': items, 'page': page, 'page_size': size, 'total': count, 'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
 
 
+
+def commercial_plan_overview(db):
+    """Authenticated global plan catalog, including tiers not yet in SQL.
+
+    Counts are computed server-side from the FULL licensed/device tables, not
+    from paginated Flutter lists. No monetary price is invented.
+    """
+    result = []
+    for code, (label, default_cap) in BUILTIN_PLAN_TIERS.items():
+        row = db.execute(select(plans).where(
+            plans.c.plan_code == code)).mappings().first()
+        if row is None:
+            result.append(dict(code=code, name=label, configured=False,
+                               status='not_created', device_limit=default_cap,
+                               plan_id=None, branch_count=0, active_devices=0,
+                               claimed_devices=0, price=None))
+            continue
+        pid = row['plan_id']
+        licensed = db.execute(select(func.count()).select_from(licenses).where(
+            licenses.c.plan_id == pid, licenses.c.status != 'deleted')).scalar_one()
+        live_devices = db.execute(select(func.count()).select_from(
+            devices.join(licenses, devices.c.license_id == licenses.c.license_id)
+        ).where(licenses.c.plan_id == pid,
+                licenses.c.status != 'deleted',
+                devices.c.status == 'active')).scalar_one()
+        claimed = db.execute(select(func.count()).select_from(
+            devices.join(licenses, devices.c.license_id == licenses.c.license_id)
+        ).where(licenses.c.plan_id == pid, licenses.c.status != 'deleted',
+                devices.c.status == 'active',
+                devices.c.activation_claimed_at.is_not(None))).scalar_one()
+        result.append(dict(code=code, name=row['plan_name'], configured=True,
+                           plan_id=str(pid), status=row['status'],
+                           device_limit=int(row['device_limit']),
+                           branch_count=int(licensed),
+                           active_devices=int(live_devices),
+                           claimed_devices=int(claimed), price=None))
+    return {'items': result, 'total': len(result)}
+
+
+
 def detail(db, name, target):
     rows = snapshot(db, name, target)
     if not rows:
