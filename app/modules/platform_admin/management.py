@@ -463,7 +463,9 @@ def validate(db, name, values, old=None):
         required(merged, 'branch_code', 'branch_name')
     if name == 'assignments':
         required(merged, 'user_id', 'branch_id', 'role_code', 'access_from')
-        locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
+        target_user = locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
+        if target_user['status'] == 'deleted':
+            c.fail('USER_DELETED', 409, 'Archived people cannot receive branch roles')
         start, end = merged['access_from'], merged.get('access_until')
         if end and end <= start:
             c.fail('INVALID_WINDOW', 400, 'Access end must follow start')
