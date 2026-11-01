@@ -1,6 +1,7 @@
 """Focused Task 03 regressions: real Flask/signatures, isolated SQL doubles only."""
 import json
 import unittest
+from datetime import timedelta
 import test_platform_admin as security
 from sqlalchemy import insert, update, select, func
 from app.modules.platform_admin import management as m, tables as t, crypto as c
@@ -158,6 +159,9 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual((error['details']['user_limit'],
                           error['details']['registered_users'],
                           error['details']['plan_name']),(1,'1','Mini'))
+        # The API always creates invited users; a supplied disabled status cannot bypass the cap.
+        self.error(self.stage('users',{'tenant_id':'1',
+            'email':'bypass@qa.example.invalid','status':'disabled'}),409,'USER_LIMIT')
         self.error(self.stage('users',{'status':'active'},'2'),409,'USER_LIMIT')
         self.error(self.stage('assignments',{'tenant_id':'1','branch_id':'1',
             'user_id':'2','role_code':'employee','status':'active',
@@ -232,7 +236,7 @@ class ManagementRegressionTests(unittest.TestCase):
             db.execute(insert(m.licenses).values(license_id=2,tenant_id=1,
                 branch_id=2,plan_id=1,status='active',
                 activation_key_digest=b'z'*32,valid_from=m.utc(),
-                valid_until=m.utc()+__import__('datetime').timedelta(days=30)))
+                valid_until=m.utc()+timedelta(days=30)))
             db.execute(insert(m.users).values(user_id=1,tenant_id=1,
                 email='owner@qa.example.invalid',password_hash='!pending',status='invited'))
             db.execute(insert(m.assignments).values(assignment_id=1,tenant_id=1,
