@@ -177,6 +177,14 @@ def listing(db, name, params):
     if name == 'assignments':
         clauses.append(tbl.c.user_id.in_(select(users.c.user_id).where(
             users.c.status != 'deleted')))
+    if name not in ('tenants', 'branches') and 'tenant_id' in tbl.c:
+        clauses.append(tbl.c.tenant_id.in_(
+            select(branches.c.tenant_id).where(
+                branches.c.tenant_status != 'deleted')))
+    if name in ('licenses', 'devices', 'assignments', 'usage'):
+        clauses.append(tbl.c.branch_id.in_(select(branches.c.branch_id).where(
+            branches.c.branch_status != 'deleted',
+            branches.c.tenant_status != 'deleted')))
     for key in ('tenant_id', 'branch_id', 'plan_id', 'user_id'):
         if params.get(key) and key in tbl.c:
             clauses.append(tbl.c[key] == number(params[key]))
