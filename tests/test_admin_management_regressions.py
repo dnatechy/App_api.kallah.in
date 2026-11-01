@@ -299,5 +299,51 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual(self.count(t.audit,t.audit.c.event=='change.committed'),2)
 
 
+    def test_15_one_approval_upgrades_mini_to_missing_silver(self):
+        # Source plan is the only existing tier: no operator SQL needed.
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.features).values(
+                feature_id=13, feature_code='qa.sale', feature_name='Sales',
+                feature_group='sales', is_system_owner_only=0, status='active'))
+            db.execute(insert(m.entitlements).values(
+                plan_id=1, feature_id=13, is_enabled=1, updated_at=m.utc()))
+        self.assertEqual(self.count(m.plans), 1)
+        stage=self.data(self.stage('licenses', {'plan_code':'silver'}, '1'))
+        self.assertEqual(self.count(m.plans), 1)
+        self.assertEqual(stage['change']['changes'], {'plan_code':'silver'})
+        result=self.data(self.f.approve(stage))
+        self.assertEqual(result['resource'], 'licenses')
+        self.assertEqual(self.count(m.plans), 2)
+        with self.f.engine.connect() as db:
+            created=db.execute(select(m.plans).where(
+                m.plans.c.plan_code == 'silver')).mappings().one()
+            self.assertEqual(created['device_limit'], 2)
+            self.assertEqual(created['plan_name'], 'Silver')
+            self.assertEqual(db.execute(select(m.entitlements.c.is_enabled).where(
+                m.entitlements.c.plan_id == created['plan_id'],
+                m.entitlements.c.feature_id == 13)).scalar_one(), 1)
+        self.assertEqual(self.data(self.call('/licenses/1', method='GET'))['plan_id'],
+                         str(created['plan_id']))
+        self.assertEqual(self.data(self.call('/plans/1', method='GET'))['plan_code'], 'mini')
+        self.assertEqual(self.count(t.audit,t.audit.c.event=='change.committed'),1)
+
+    def test_16_selected_plan_code_is_strict_and_commit_revalidates(self):
+        # Invalid or code+ID plan override must never change data.
+        self.error(self.stage('licenses', {'plan_code':'platinum'}, '1'),
+                   400, 'INVALID_INPUT')
+        self.error(self.stage('licenses', {'plan_code':'silver','plan_id':'1'}, '1'),
+                   400, 'INVALID_FIELDS')
+        staged=self.data(self.stage('licenses', {'plan_code':'silver'}, '1'))
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.plans).values(
+                plan_id=2, plan_code='silver', plan_name='Silver',
+                device_limit=2, status='disabled', created_at=m.utc(),
+                updated_at=m.utc()))
+        self.error(self.f.approve(staged), 409, 'PLAN_DISABLED')
+        self.assertEqual(self.data(self.call('/licenses/1', method='GET'))['plan_id'], '1')
+        self.assertEqual(self.count(m.plans), 2)
+        self.assertEqual(self.count(t.audit,t.audit.c.event=='change.failed'),1)
+
+
 
 if __name__=='__main__': unittest.main()
