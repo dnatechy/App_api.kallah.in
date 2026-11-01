@@ -375,7 +375,9 @@ def validate(db, name, values, old=None):
         clash = db.execute(select(users.c.user_id).where(users.c.tenant_id == merged['tenant_id'], users.c.email == merged['email'], users.c.user_id != old.get('user_id', 0))).first()
         if clash:
             c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
-        if (not old or old.get('status') == 'disabled') and merged.get('status', 'invited') != 'disabled':
+        # Newly created identities are always invited, even if the draft supplied
+        # status=disabled. Never allow that input to bypass the seat cap.
+        if not old or (old.get('status') == 'disabled' and merged.get('status') != 'disabled'):
             limit, names = licensed_user_capacity(db, merged['tenant_id'])
             registered = tenant_user_count(db, merged['tenant_id'])
             if registered >= limit:
