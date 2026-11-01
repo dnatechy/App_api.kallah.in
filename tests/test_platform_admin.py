@@ -200,6 +200,7 @@ class AdminSecurityTests(unittest.TestCase):
         with self.engine.begin() as db:
             db.execute(insert(m.users).values(user_id=1,tenant_id=1,email='test@example.test',password_hash='!unusable',status='active'))
             db.execute(insert(m.branches).values(branch_id=2,tenant_id=1,tenant_code='T1',tenant_name='Test Tenant',branch_code='B2',branch_name='Second',branch_status='active',tenant_status='active'))
+            db.execute(insert(m.licenses).values(license_id=2,tenant_id=1,branch_id=2,plan_id=1,status='active',activation_key_digest=b'z'*32,valid_from=m.utc()-timedelta(days=1),valid_until=m.utc()+timedelta(days=30)))
         staged = self.data(self.call('/approvals', {'idempotency_key':c.uid(),'resource':'assignments','operation':'create','changes':{'tenant_id':'1','branch_id':'1','user_id':'1','role_code':'manager','access_from':'2020-01-01T00:00:00+00:00','additional_branch_ids':['2']},'reason':'Two branch assignment'},phone=True))
         self.data(self.approve(staged))
         with self.engine.connect() as db:
