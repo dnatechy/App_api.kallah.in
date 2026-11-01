@@ -255,4 +255,49 @@ class ManagementRegressionTests(unittest.TestCase):
 
 
 
+    def test_14_create_new_plan_with_approval_and_upgrade_license(self):
+        # A platform admin must never need raw SQL just to add an unavailable plan.
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=1, tenant_id=1, email='owner@qa.example.invalid',
+                password_hash='!pending', status='invited'))
+            db.execute(insert(m.assignments).values(
+                assignment_id=1, tenant_id=1, branch_id=1, user_id=1,
+                role_code='owner', status='active', access_from=m.utc()))
+            db.execute(insert(m.features).values(
+                feature_id=1, feature_code='qa.purchases',
+                feature_name='Purchases', feature_group='qa',
+                is_system_owner_only=0, status='active'))
+        # Existing Mini is immutable until an approved update; duplicate code denied.
+        self.error(self.stage('plans', {
+            'plan_code':'mini', 'plan_name':'Duplicate Mini',
+            'device_limit':1, 'status':'active',
+        }), 409, 'DUPLICATE_PLAN')
+        self.error(self.stage('plans', {
+            'plan_code':'silver', 'plan_name':'Silver', 'device_limit':0,
+            'status':'active',
+        }), 400, 'INVALID_LIMIT')
+        staged=self.data(self.stage('plans', {
+            'plan_code':'silver', 'plan_name':'Silver',
+            'device_limit':2, 'status':'active',
+            'enabled_features':[1],
+        }))
+        self.assertEqual(self.count(m.plans),1)
+        result=self.data(self.f.approve(staged))
+        created_id=result['target_id']
+        created=self.data(self.call('/plans/'+created_id, method='GET'))
+        self.assertEqual(created['plan_code'],'silver')
+        self.assertEqual(created['device_limit'],'2')
+        self.assertEqual(created['enabled_features'],[1])
+        self.assertEqual(self.count(m.plans),2)
+        # Upgrade only this branch's license; global Mini record is unchanged.
+        upgrade=self.data(self.stage('licenses',{'plan_id':created_id},'1'))
+        self.data(self.f.approve(upgrade))
+        self.assertEqual(self.data(self.call('/licenses/1',method='GET'))['plan_id'],created_id)
+        self.assertEqual(self.data(self.call('/plans/1',method='GET'))['plan_code'],'mini')
+        self.assertEqual(self.data(self.call('/plans/1',method='GET'))['device_limit'],'1')
+        self.assertEqual(self.count(t.audit,t.audit.c.event=='change.committed'),2)
+
+
+
 if __name__=='__main__': unittest.main()
