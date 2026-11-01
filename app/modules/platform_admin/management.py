@@ -210,6 +210,7 @@ def normalize(name, changes, create=False):
         allowed |= {
           'tenants': {'tenant_code', 'branch_code', 'branch_name', 'timezone_name', 'owner_email', 'plan_id'},
           'branches': {'tenant_id'}, 'users': {'tenant_id'},
+          'plans': {'plan_code'},
           'assignments': {'tenant_id', 'branch_id', 'user_id', 'additional_branch_ids'},
           'licenses': {'tenant_id', 'branch_id'},
           'devices': {'tenant_id', 'branch_id', 'license_id', 'platform'},
@@ -251,7 +252,8 @@ def normalize(name, changes, create=False):
                     c.fail('INVALID_INPUT', 400, 'Use an ISO 8601 timestamp with timezone')
         else:
             maximum = {'tenant_name':120, 'branch_name':120, 'device_label':80, 'email':191,
-                       'owner_email':191, 'timezone_name':64, 'plan_name':40}.get(key, 40)
+                       'owner_email':191, 'timezone_name':64, 'plan_name':40,
+                       'plan_code':20}.get(key, 40)
             if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum or any(ord(ch) < 32 for ch in value):
                 c.fail('INVALID_INPUT', 400, 'Invalid ' + key)
             value = value.strip()
@@ -439,6 +441,14 @@ def validate(db, name, values, old=None):
                 if registered > capacity:
                     user_limit_error(capacity, registered, names)
     if name == 'plans':
+        if not old:
+            required(merged, 'plan_code', 'plan_name', 'device_limit', 'status')
+            duplicate = db.execute(select(plans.c.plan_id)
+                .where(plans.c.plan_code == merged['plan_code'])
+                .with_for_update()).first()
+            if duplicate:
+                c.fail('DUPLICATE_PLAN', 409,
+                       'Plan code already exists. Edit the existing plan instead.')
         for fid in values.get('enabled_features', []):
             feature = locked(db, features, features.c.feature_id == fid)
             if feature['is_system_owner_only'] or feature['status'] != 'active':
@@ -507,8 +517,6 @@ def prepare(db, body):
     resource(name)
     if operation not in ('create', 'update', 'rotate-key') or name in ('features', 'usage'):
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
-    if operation == 'create' and name == 'plans':
-        c.fail('OPERATION_UNSUPPORTED', 400, 'Edit the existing commercial plans')
     target = str(body.get('target_id', ''))
     reason = body.get('reason', '')
     if not isinstance(reason, str) or not reason.strip() or len(reason) > 300:
@@ -635,6 +643,9 @@ def execute(db, change):
                 values['activated_at'] = stamp  # Historical registration timestamp, NOT a claim.
         if name == 'assignments':
             values.setdefault('status', 'active')
+        if name == 'plans':
+            values.setdefault('status', 'active')
+            selected_features = values.pop('enabled_features', [])
         if 'created_at' in tbl.c:
             values['created_at'] = stamp
         values['updated_at'] = stamp
@@ -643,6 +654,12 @@ def execute(db, change):
             for bid in additional:
                 validate(db, name, {**values, 'branch_id': bid})
         result = db.execute(insert(tbl).values(**values))
+        if name == 'plans':
+            created_plan_id = result.inserted_primary_key[0]
+            for fid in selected_features:
+                db.execute(insert(entitlements).values(
+                    plan_id=created_plan_id, feature_id=fid,
+                    is_enabled=1, updated_at=stamp))
         if name == 'assignments':
             for bid in additional:
                 db.execute(insert(tbl).values(**{**values, 'branch_id': bid}))
