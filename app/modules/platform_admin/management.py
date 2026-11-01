@@ -431,8 +431,12 @@ def validate(db, name, values, old=None):
     if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions'):
         required(merged, 'tenant_id')
         tenant = locked(db, branches, branches.c.tenant_id == merged['tenant_id'])
+        if tenant['tenant_status'] == 'deleted':
+            c.fail('TENANT_DELETED', 409, 'Archived tenants cannot receive new records or changes')
         if merged.get('branch_id'):
-            locked(db, branches, and_(branches.c.tenant_id == merged['tenant_id'], branches.c.branch_id == merged['branch_id']))
+            branch = locked(db, branches, and_(branches.c.tenant_id == merged['tenant_id'], branches.c.branch_id == merged['branch_id']))
+            if branch['branch_status'] == 'deleted':
+                c.fail('BRANCH_DELETED', 409, 'Archived branches cannot receive new records or changes')
     if name == 'users':
         required(merged, 'email')
         if merged.get('status') == 'active' and (not old or old.get('status') == 'invited'):
