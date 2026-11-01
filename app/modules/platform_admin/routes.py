@@ -333,7 +333,12 @@ def collection(db, actor, name):
 @authenticated()
 def record(db, actor, name, target):
     if request.method == 'GET':
-        return m.detail(db, name, target)
+        record = m.detail(db, name, target)
+        status_key = ('tenant_status' if name == 'tenants' else
+                      'branch_status' if name == 'branches' else 'status')
+        if record.get(status_key) == 'deleted':
+            c.fail('NOT_FOUND', 404, 'Record not found')
+        return record
     return s.stage(db, actor, {**body(), 'resource': name, 'operation': 'update', 'target_id': target})
 
 
