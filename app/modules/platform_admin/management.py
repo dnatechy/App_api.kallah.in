@@ -371,7 +371,7 @@ def licensed_user_capacity(db, tenant_id, *, license_override=None, plan_overrid
     limit = 0
     names = []
     for row in rows:
-        if row['license_status'] == 'revoked':
+        if row['license_status'] in ('revoked', 'deleted'):
             continue
         target_plan = (license_override
                        if license_override and row['license_id'] == license_override['license_id']
