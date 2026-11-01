@@ -345,5 +345,27 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual(self.count(t.audit,t.audit.c.event=='change.failed'),1)
 
 
+    def test_17_plan_code_downgrade_rejects_over_limit_users(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.plans).values(
+                plan_id=2, plan_code='silver', plan_name='Silver',
+                device_limit=2, status='active',
+                created_at=m.utc(), updated_at=m.utc()))
+            db.execute(update(m.licenses).values(plan_id=2))
+            for uid in (1,2):
+                db.execute(insert(m.users).values(
+                    user_id=uid, tenant_id=1,
+                    email=f'user{uid}@qa.example.invalid',
+                    password_hash='!pending', status='invited'))
+                db.execute(insert(m.assignments).values(
+                    assignment_id=uid, tenant_id=1, branch_id=1,
+                    user_id=uid, role_code='employee', status='active',
+                    access_from=m.utc()))
+        error=self.error(
+            self.stage('licenses', {'plan_code':'mini'}, '1'),
+            409, 'USER_LIMIT')
+        self.assertEqual(error['details']['user_limit'], 1)
+        self.assertEqual(self.data(self.call('/licenses/1', method='GET'))['plan_id'], '2')
+
 
 if __name__=='__main__': unittest.main()
