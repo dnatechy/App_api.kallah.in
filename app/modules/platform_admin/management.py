@@ -721,6 +721,11 @@ def validate_transfer(db, source, values):
             (start >= source['access_until'] or
              (end and end > source['access_until']))):
         c.fail('INVALID_WINDOW', 409, 'Transfer must fit inside current source access window')
+    member = locked(db, users, and_(
+        users.c.user_id == source['user_id'],
+        users.c.tenant_id == source['tenant_id']))
+    if member['status'] in ('disabled', 'suspended', 'deleted'):
+        c.fail('USER_INACTIVE', 409, 'Staff identity must be enabled before transfer')
     bid = values['destination_branch_id']
     if bid == source['branch_id']:
         c.fail('INVALID_BRANCH', 400, 'Select a different destination branch')
@@ -728,6 +733,15 @@ def validate_transfer(db, source, values):
         branches.c.branch_id == bid, branches.c.tenant_id == source['tenant_id']))
     if destination['branch_status'] != 'active' or destination['tenant_status'] != 'active':
         c.fail('BRANCH_INACTIVE', 409, 'Destination branch must be active')
+    license_row = locked(db, licenses, and_(
+        licenses.c.branch_id == bid,
+        licenses.c.tenant_id == source['tenant_id']))
+    if license_row['status'] != 'active' or (
+        license_row['valid_from'] and license_row['valid_from'] > start
+    ) or (not license_row['valid_until']) or (
+        license_row['valid_until'] <= (end or start)):
+        c.fail('LICENSE_INACTIVE', 409,
+               'Destination license must be active for the full transfer window')
     candidate = dict(tenant_id=source['tenant_id'], branch_id=bid,
                      user_id=source['user_id'], role_code=source['role_code'],
                      status='active', access_from=start, access_until=end)
