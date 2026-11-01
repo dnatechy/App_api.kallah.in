@@ -151,6 +151,20 @@ def project(db, name, row, rows=None):
     if name == 'tenants':
         result = {k: result[k] for k in ('tenant_id', 'tenant_code', 'tenant_name', 'business_type', 'tenant_status', 'created_at', 'updated_at')}
         result['branch_count'] = len(rows or [])
+        # Tenant contact comes from a currently assigned owner (not a made-up
+        # phone/contact field). Only authenticated Platform Admin can see this.
+        now_at = utc()
+        result['contact_email'] = db.execute(
+            select(users.c.email).select_from(
+                users.join(assignments, assignments.c.user_id == users.c.user_id)
+            ).where(users.c.tenant_id == row['tenant_id'],
+                    users.c.status.notin_(['disabled', 'deleted']),
+                    assignments.c.role_code == 'owner',
+                    assignments.c.status == 'active',
+                    assignments.c.access_from <= now_at,
+                    or_(assignments.c.access_until.is_(None),
+                        assignments.c.access_until > now_at))
+            .order_by(users.c.user_id).limit(1)).scalar_one_or_none()
     result['id'] = target
     result['revision'] = revision(db, name, target, rows or [row])
     if name in ('licenses', 'devices'):
