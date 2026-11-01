@@ -367,5 +367,96 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual(error['details']['user_limit'], 1)
         self.assertEqual(self.data(self.call('/licenses/1', method='GET'))['plan_id'], '2')
 
+    def test_18_soft_delete_user_preserves_sql_but_hides_every_default_list(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=2, tenant_id=1, email='accidental@qa.example.invalid',
+                password_hash='!unusable', status='disabled'))
+            db.execute(insert(m.assignments).values(
+                assignment_id=2, user_id=2, tenant_id=1, branch_id=1,
+                role_code='employee', status='disabled', access_from=m.utc()))
+        pending=self.data(self.stage('users', {'status':'deleted'}, '2'))
+        self.assertEqual(self.count(m.users), 1)
+        result=self.data(self.f.approve(pending))
+        self.assertEqual(result['record']['status'], 'deleted')
+        self.assertEqual(self.count(m.users,m.users.c.status=='deleted'),1)
+        self.assertEqual(self.count(m.assignments),1)
+        self.assertEqual(self.data(self.call('/users',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/assignments',method='GET'))['total'],0)
+        self.error(self.call('/users/2',method='GET'),404,'NOT_FOUND')
+        # Even query filters cannot reveal an archived record.
+        self.assertEqual(self.data(self.call('/users?status=deleted',method='GET'))['total'],0)
+        # Existing archived records cannot be restored via the Admin API.
+        with self.f.engine.connect() as db:
+            revision=m.detail(db,'users','2')['revision']
+        self.error(self.call('/approvals',{
+            'resource':'users','operation':'update','target_id':'2',
+            'expected_revision':revision,'reason':'Attempt restoration',
+            'changes':{'status':'active'},'idempotency_key':c.uid(),
+        }),409,'RECORD_DELETED')
+        # A trusted operator may restore through a separate reviewed DB recovery.
+        with self.f.engine.begin() as db:
+            db.execute(update(m.users).where(m.users.c.user_id==2)
+                       .values(status='disabled'))
+        self.assertEqual(self.data(self.call('/users',method='GET'))['total'],1)
+        self.assertEqual(self.count(t.audit,t.audit.c.event=='change.committed'),1)
+
+    def test_19_archived_assignment_is_hidden_and_no_longer_active(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=2,tenant_id=1,email='staff@qa.example.invalid',
+                password_hash='!unusable',status='active'))
+            db.execute(insert(m.assignments).values(
+                assignment_id=2,user_id=2,tenant_id=1,branch_id=1,
+                role_code='employee',status='active',access_from=m.utc()))
+        self.data(self.f.approve(self.data(self.stage('assignments',
+            {'status':'deleted'},'2'))))
+        self.assertEqual(self.count(m.assignments,m.assignments.c.status=='deleted'),1)
+        self.assertEqual(self.data(self.call('/assignments',method='GET'))['total'],0)
+        self.error(self.call('/assignments/2',method='GET'),404,'NOT_FOUND')
+
+    def test_20_archiving_only_owner_is_blocked(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=1,tenant_id=1,email='owner@qa.example.invalid',
+                password_hash='!unusable',status='active'))
+            db.execute(insert(m.assignments).values(
+                assignment_id=1,user_id=1,tenant_id=1,branch_id=1,
+                role_code='owner',status='active',access_from=m.utc()))
+        self.error(self.stage('users',{'status':'deleted'},'1'),409,'LAST_OWNER')
+        self.assertEqual(self.count(m.users,m.users.c.status=='active'),1)
+
+    def test_21_archived_tenant_hides_branch_scope_and_denies_new_users(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=2,tenant_id=1,email='existing@qa.example.invalid',
+                password_hash='!unusable',status='disabled'))
+        self.data(self.f.approve(self.data(self.stage('tenants',
+            {'tenant_status':'deleted'},'1'))))
+        self.assertEqual(self.data(self.call('/tenants',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/branches',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/users',method='GET'))['total'],0)
+        self.assertEqual(self.data(self.call('/licenses',method='GET'))['total'],0)
+        self.error(self.call('/tenants/1',method='GET'),404,'NOT_FOUND')
+        self.assertEqual(self.count(m.branches,m.branches.c.tenant_status=='deleted'),1)
+        self.error(self.stage('users',{'tenant_id':'1',
+            'email':'new@qa.example.invalid'}),409,'TENANT_DELETED')
+
+    def test_22_in_use_plan_cannot_be_archived(self):
+        self.error(self.stage('plans', {'status':'deleted'},'1'),
+                   409,'PLAN_IN_USE')
+        self.assertEqual(self.count(m.plans),1)
+        self.assertEqual(self.count(m.plans,m.plans.c.status=='active'),1)
+
+    def test_23_localhost_browser_origin_denied_without_bypassing_phone(self):
+        self.f.mobile()
+        result=self.call('/browser-login/start',{},method='POST',
+                         )
+        self.data(result)
+        rejected=self.f.web.post('/api/v1/admin/browser-login/start',
+            json={},base_url='https://api.kallah.in',
+            headers={'Origin':'http://localhost:57950'})
+        self.error(rejected,403,'ORIGIN_DENIED')
+
 
 if __name__=='__main__': unittest.main()
