@@ -185,6 +185,23 @@ def listing(db, name, params):
         clauses.append(tbl.c.branch_id.in_(select(branches.c.branch_id).where(
             branches.c.branch_status != 'deleted',
             branches.c.tenant_status != 'deleted')))
+    # Branch People are determined by the CURRENT access window, not tenant
+    # membership. Moving staff out of A must immediately hide them from A.
+    if name == 'users' and params.get('branch_id'):
+        bid = number(params['branch_id'])
+        at = utc()
+        clauses.append(users.c.user_id.in_(select(assignments.c.user_id).where(
+            assignments.c.branch_id == bid,
+            assignments.c.status == 'active',
+            assignments.c.access_from <= at,
+            or_(assignments.c.access_until.is_(None),
+                assignments.c.access_until > at))))
+    if name == 'assignments' and params.get('effective_only') == '1':
+        at = utc()
+        clauses.extend((assignments.c.status == 'active',
+                        assignments.c.access_from <= at,
+                        or_(assignments.c.access_until.is_(None),
+                            assignments.c.access_until > at)))
     for key in ('tenant_id', 'branch_id', 'plan_id', 'user_id'):
         if params.get(key) and key in tbl.c:
             clauses.append(tbl.c[key] == number(params[key]))
