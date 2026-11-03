@@ -96,7 +96,8 @@ class LicenseAndBranchInviteTests(unittest.TestCase):
         changes = {
             'tenant_id': '1', 'branch_id': '1',
             'email': 'new-staff@qa.example.invalid',
-            'status': 'invited', 'role_code': 'employee',
+            'password': 'SyntheticStaffPassword123!',
+            'status': 'active', 'role_code': 'employee',
             'access_from': '2026-10-01T00:00:00+00:00',
         }
         request = self.stage_create('users', changes)
@@ -105,7 +106,10 @@ class LicenseAndBranchInviteTests(unittest.TestCase):
             self.assertEqual(db.execute(select(func.count()).select_from(m.assignments)).scalar_one(), 1)
         approved = self.data(self.f.approve(request))
         uid = int(approved['target_id'])
-        self.assertEqual(approved['record']['status'], 'invited')
+        self.assertEqual(approved['record']['status'], 'active')
+        self.assertNotIn('password_hash', approved['record'])
+        self.assertNotIn('password', str(request))
+        self.assertNotIn('_password_hash', str(request))
         with self.f.engine.connect() as db:
             row = db.execute(select(m.assignments).where(m.assignments.c.user_id == uid)).mappings().one()
             self.assertEqual(row['branch_id'], 1)
@@ -133,7 +137,8 @@ class LicenseAndBranchInviteTests(unittest.TestCase):
             'reason': 'No space', 'changes': {
                 'tenant_id': '1', 'branch_id': '1',
                 'email': 'denied@qa.example.invalid',
-                'status': 'invited', 'role_code': 'employee',
+                'password': 'SyntheticStaffPassword123!',
+                'status': 'active', 'role_code': 'employee',
                 'access_from': '2026-10-01T00:00:00+00:00',
             },
         })
