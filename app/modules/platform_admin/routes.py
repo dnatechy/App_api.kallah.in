@@ -261,7 +261,6 @@ def audit(db, actor):
 
 def _license_reveal_binding(row):
     # Bind proof to this exact key digest; rotation invalidates older challenges.
-    from . import license_key_vault as vault
     if row.get('status') in ('revoked', 'deleted'):
         c.fail('LICENSE_INACTIVE', 409, 'Archived/revoked license cannot reveal a key')
     return {'license_id': str(row['license_id']),
