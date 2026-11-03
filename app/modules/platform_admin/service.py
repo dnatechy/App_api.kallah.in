@@ -357,4 +357,12 @@ def commit_browser(db, actor, aid, body):
     if error:
         return error
     device(db, row['phone_id'])
-    return execute_change(db, row, actor)
+    result = execute_change(db, row, actor)
+    # Browser approval commits may return a one-time device installation key
+    # for the existing device flow. LICENSE activation keys, however, must
+    # never be disclosed to browsers: they are recoverable only on a freshly
+    # biometric-signed enrolled Admin phone.
+    if isinstance(result, dict) and isinstance(result.get('one_time_key'), dict):
+        if result['one_time_key'].get('type') == 'license_activation':
+            result.pop('one_time_key', None)
+    return result
