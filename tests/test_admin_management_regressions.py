@@ -32,6 +32,8 @@ class ManagementRegressionTests(unittest.TestCase):
         return result['error']
 
     def stage(self,name,changes,target=None):
+        if name == 'users' and target is None:
+            changes = {**changes, 'password': 'SyntheticTestPassword123!'}
         body={'resource':name,'operation':'update' if target else 'create',
             'changes':changes,'reason':'Synthetic regression','idempotency_key':c.uid()}
         if target:
@@ -71,9 +73,9 @@ class ManagementRegressionTests(unittest.TestCase):
                 record=self.data(self.call('/'+name+'/'+result['target_id'],method='GET'))
                 self.assertEqual(self.count(t.audit,t.audit.c.event=='change.committed',t.audit.c.target_id==row['approval_id']),1)
                 if name=='users':
-                    self.assertEqual(record['status'],'invited')
+                    self.assertEqual(record['status'],'active')
                     self.assertNotIn('password_hash',record)
-                    self.assertEqual(result['credential_setup'],'pending_private_operator_workflow_no_email_sent')
+                    self.assertEqual(result['credential_setup'],'password_configured_active_no_email_sent')
                 if name=='permissions': self.assertEqual(record['branch_id'],'0')
 
     def test_02_disabled_plan_denies_create_and_enable_but_allows_revoke(self):
@@ -159,7 +161,7 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual((error['details']['user_limit'],
                           error['details']['registered_users'],
                           error['details']['plan_name']),(1,'1','Mini'))
-        # The API always creates invited users; a supplied disabled status cannot bypass the cap.
+        # Every newly provisioned user is active; a supplied disabled status cannot bypass the cap.
         self.error(self.stage('users',{'tenant_id':'1',
             'email':'bypass@qa.example.invalid','status':'disabled'}),409,'USER_LIMIT')
         self.error(self.stage('users',{'status':'active'},'2'),409,'USER_LIMIT')
@@ -184,7 +186,7 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual(lic['plan_id'],'2')
         user=self.data(self.f.approve(self.data(self.stage('users',
             {'tenant_id':'1','email':'new@qa.example.invalid','status':'invited'}))))
-        self.assertEqual(user['record']['status'],'invited')
+        self.assertEqual(user['record']['status'],'active')
         added=self.data(self.stage('assignments',{'tenant_id':'1','branch_id':'1',
             'user_id':user['target_id'],'role_code':'employee',
             'access_from':'2020-01-01T00:00:00Z'}))
