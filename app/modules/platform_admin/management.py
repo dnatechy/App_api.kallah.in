@@ -7,6 +7,7 @@ also locked to coordinate with POS activation. Revisions include full row state.
 import hashlib
 import re
 import secrets
+from werkzeug.security import generate_password_hash
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, String,
                         DateTime, LargeBinary, select, update, insert, func, and_, or_)
@@ -261,6 +262,50 @@ def listing(db, name, params):
 
 
 
+def next_tenant_code(db):
+    """Server-only monotonic human-readable tenant reference, never the numeric tenant_id.
+
+    Only tenant creation commits allocate the value; preview is informational.
+    The platform-admin singleton row serializes all approved writes.
+    """
+    numbers = []
+    for value in db.execute(select(branches.c.tenant_code).where(
+            branches.c.tenant_code.like('KAL-%')).distinct()).scalars():
+        match = re.fullmatch(r'KAL-([0-9]{1,12})', value or '')
+        if match:
+            numbers.append(int(match.group(1)))
+    return 'KAL-' + str(max([2000, *numbers]) + 1).zfill(6)
+
+
+def ensure_commercial_plan(db, code, stamp):
+    """Resolve or provision a selected standard tier within the approved transaction."""
+    found = db.execute(select(plans).where(
+        plans.c.plan_code == code).with_for_update()).mappings().first()
+    if found:
+        if found['status'] != 'active':
+            c.fail('PLAN_DISABLED', 409, 'Selected plan is inactive')
+        return found['plan_id']
+    if code not in BUILTIN_PLAN_TIERS:
+        c.fail('INVALID_PLAN', 400, 'Choose Mini, Silver, Gold or Diamond')
+    label, cap = BUILTIN_PLAN_TIERS[code]
+    new_id = db.execute(insert(plans).values(
+        plan_code=code, plan_name=label, device_limit=cap,
+        status='active', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+    # Copy Mini entitlements as current defaults for newly configured tiers;
+    # if Mini has not yet been configured, the new plan is DENY by default.
+    mini_id = db.execute(select(plans.c.plan_id).where(
+        plans.c.plan_code == 'mini')).scalar_one_or_none()
+    if mini_id and mini_id != new_id:
+        for feature_id, enabled in db.execute(select(
+                entitlements.c.feature_id, entitlements.c.is_enabled).where(
+                entitlements.c.plan_id == mini_id)).all():
+            db.execute(insert(entitlements).values(
+                plan_id=new_id, feature_id=feature_id,
+                is_enabled=enabled, updated_at=stamp))
+    bump(db, 'plans', str(new_id))
+    return new_id
+
+
 def commercial_plan_overview(db):
     """Authenticated global plan catalog, including tiers not yet in SQL.
 
@@ -312,7 +357,7 @@ def normalize(name, changes, create=False):
     allowed = set(editable)
     if create:
         allowed |= {
-          'tenants': {'tenant_code', 'branch_code', 'branch_name', 'timezone_name', 'owner_email', 'plan_id'},
+          'tenants': {'branch_code', 'branch_name', 'timezone_name', 'owner_email', 'plan_id', 'plan_code'},
           'branches': {'tenant_id'}, 'users': {'tenant_id', 'branch_id', 'role_code', 'access_from'},
           'plans': {'plan_code'},
           'assignments': {'tenant_id', 'branch_id', 'user_id', 'additional_branch_ids'},
@@ -329,7 +374,7 @@ def normalize(name, changes, create=False):
             if not isinstance(value, list) or len(value) > (100 if key == 'enabled_features' else 20):
                 c.fail('INVALID_INPUT', 400, 'Invalid bounded ID list')
             result[key] = sorted(set(number(item) for item in value))
-        elif key == 'plan_code' and name == 'licenses':
+        elif key == 'plan_code' and name in ('licenses', 'tenants'):
             if not isinstance(value, str) or value not in BUILTIN_PLAN_TIERS:
                 c.fail('INVALID_INPUT', 400, 'Select Mini, Silver, Gold or Diamond')
             if 'plan_id' in changes:
@@ -556,8 +601,10 @@ def validate(db, name, values, old=None):
                 c.fail('BRANCH_DELETED', 409, 'Archived branches cannot receive new records or changes')
     if name == 'users':
         required(merged, 'email')
-        if merged.get('status') == 'active' and (not old or old.get('status') == 'invited'):
-            c.fail('INVITATION_PENDING', 409, 'Complete the separate trusted tenant credential setup first')
+        if not old and not merged.get('_password_hash'):
+            c.fail('PASSWORD_REQUIRED', 400, 'Set a password before activating this user')
+        if old and old.get('status') == 'invited' and merged.get('status') == 'active':
+            c.fail('INVITATION_PENDING', 409, 'Use a separately approved credential reset for legacy invited users')
         clash = db.execute(select(users.c.user_id).where(users.c.tenant_id == merged['tenant_id'], users.c.email == merged['email'], users.c.user_id != old.get('user_id', 0))).first()
         if clash:
             c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
@@ -813,12 +860,37 @@ def prepare(db, body):
             c.fail('RECOVERY_REQUIRED', 409, 'Claimed or revoked device keys cannot be rotated here')
         changes = {}
     else:
-        changes = normalize(name, body.get('changes'), operation == 'create')
+        submitted = body.get('changes')
+        password_hash = None
+        if operation == 'create' and name in ('tenants', 'users'):
+            if not isinstance(submitted, dict):
+                c.fail('INVALID_INPUT', 400, 'Change fields are required')
+            password = submitted.get('password')
+            if (not isinstance(password, str) or not 10 <= len(password) <= 128
+                    or not password.strip() or any(ord(ch) < 32 for ch in password)):
+                c.fail('PASSWORD_REQUIRED', 400, 'Enter a password of 10–128 characters')
+            password_hash = generate_password_hash(password, method='scrypt')
+            submitted = {k: v for k, v in submitted.items() if k != 'password'}
+        changes = normalize(name, submitted, operation == 'create')
+        if password_hash is not None:
+            changes['_password_hash'] = password_hash
+            if name == 'users':
+                changes['status'] = 'active'
         if name == 'devices' and operation == 'create':
             required(changes, 'platform', 'branch_id', 'license_id', 'tenant_id')
         if name == 'tenants' and operation == 'create':
-            required(changes, 'tenant_code', 'tenant_name', 'branch_code', 'branch_name', 'owner_email', 'plan_id')
-            locked(db, plans, plans.c.plan_id == changes['plan_id'])
+            required(changes, 'tenant_name', 'branch_code', 'branch_name', 'owner_email', '_password_hash')
+            if ('plan_code' in changes) == ('plan_id' in changes):
+                c.fail('INVALID_PLAN', 400, 'Choose exactly one commercial plan')
+            if 'plan_id' in changes:
+                plan = locked(db, plans, plans.c.plan_id == changes['plan_id'])
+                if plan['status'] != 'active':
+                    c.fail('PLAN_DISABLED', 409, 'Selected plan is inactive')
+            elif changes['plan_code'] in BUILTIN_PLAN_TIERS:
+                existing = db.execute(select(plans).where(
+                    plans.c.plan_code == changes['plan_code'])).mappings().first()
+                if existing and existing['status'] != 'active':
+                    c.fail('PLAN_DISABLED', 409, 'Selected plan is inactive')
         else:
             prior = snapshot(db, name, target)[0] if before else None
             validate(db, name, changes, prior)
@@ -910,32 +982,17 @@ def execute(db, change):
                     db.execute(insert(entitlements).values(plan_id=old['plan_id'], feature_id=fid, **entry))
         if name == 'licenses' and 'plan_code' in values:
             code = values.pop('plan_code')
-            found = db.execute(select(plans.c.plan_id).where(
-                plans.c.plan_code == code).with_for_update()).scalar_one_or_none()
-            if found is None:
-                label, cap = BUILTIN_PLAN_TIERS[code]
-                found = db.execute(insert(plans).values(
-                    plan_code=code, plan_name=label, device_limit=cap,
-                    status='active', created_at=stamp, updated_at=stamp,
-                )).inserted_primary_key[0]
-                # Preserve current feature access. A missing tier must not
-                # silently strip existing POS permissions on upgrade.
-                prior_features = db.execute(select(
-                    entitlements.c.feature_id, entitlements.c.is_enabled
-                ).where(entitlements.c.plan_id == old['plan_id'])).all()
-                for feature_id, enabled in prior_features:
-                    db.execute(insert(entitlements).values(
-                        plan_id=found, feature_id=feature_id,
-                        is_enabled=enabled, updated_at=stamp))
-                bump(db, 'plans', str(found))
-            values['plan_id'] = found
+            values['plan_id'] = ensure_commercial_plan(db, code, stamp)
         if name == 'devices' and values.get('status') == 'revoked':
             values['revoked_at'] = stamp
         db.execute(update(tbl).where(condition(name, target)).values(**values, updated_at=stamp))
     elif name == 'tenants':
-        required(values, 'tenant_code', 'tenant_name', 'branch_code', 'branch_name', 'owner_email', 'plan_id')
-        if db.execute(select(branches.c.tenant_id).where(branches.c.tenant_code == values['tenant_code']).with_for_update()).first():
-            c.fail('DUPLICATE_TENANT', 409, 'Tenant code already exists')
+        required(values, 'tenant_name', 'branch_code', 'branch_name', 'owner_email', '_password_hash')
+        if 'plan_code' in values:
+            values['plan_id'] = ensure_commercial_plan(db, values.pop('plan_code'), stamp)
+        required(values, 'plan_id')
+        values['tenant_code'] = next_tenant_code(db)
+        owner_password_hash = values.pop('_password_hash')
         tid = secrets.randbelow(2 ** 63 - 1) + 1
         if db.execute(select(branches.c.tenant_id).where(branches.c.tenant_id == tid)).first():
             c.fail('ID_CONFLICT', 409, 'Retry with a new reviewed request')
@@ -945,7 +1002,7 @@ def execute(db, change):
         branch = {k: v for k, v in values.items() if k in branches.c}
         branch.update(tenant_id=tid, tenant_status=values.get('tenant_status', 'pending'), branch_status='active', timezone_name=values.get('timezone_name','Asia/Kolkata'), created_at=stamp, updated_at=stamp, sync_revision=0)
         bid = db.execute(insert(branches).values(**branch)).inserted_primary_key[0]
-        user = db.execute(insert(users).values(tenant_id=tid, email=values['owner_email'], password_hash='!invitation-pending:' + c.token(), status='invited', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+        user = db.execute(insert(users).values(tenant_id=tid, email=values['owner_email'], password_hash=owner_password_hash, status='active', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
         db.execute(insert(assignments).values(tenant_id=tid, branch_id=bid, user_id=user, role_code='owner', status='active', access_from=stamp, created_at=stamp, updated_at=stamp))
         initial_key, key_digest = new_key()
         new_lic_id = db.execute(insert(licenses).values(
@@ -972,7 +1029,7 @@ def execute(db, change):
                     'role_code': values.pop('role_code'),
                     'access_from': values.pop('access_from'),
                 }
-            values.update(status='invited', password_hash='!invitation-pending:' + c.token())
+            values.update(status='active', password_hash=values.pop('_password_hash'))
         if name in ('devices', 'licenses'):
             one_time, key_digest = new_key()
             values['install_key_digest' if name == 'devices' else 'activation_key_digest'] = key_digest
@@ -1019,9 +1076,16 @@ def execute(db, change):
     bump(db, name, target)
     result = {'resource': name, 'target_id': target, 'record': detail(db, name, target)}
     if name in ('users', 'tenants') and operation == 'create':
-        result['credential_setup'] = 'pending_private_operator_workflow_no_email_sent'
+        result['credential_setup'] = 'password_configured_active_no_email_sent'
     if one_time:
         result['one_time_key'] = {'type': 'license_activation' if name == 'licenses' else 'device_installation', 'value': one_time, 'display_seconds': 60}
+        if name == 'devices':
+            context = db.execute(select(branches).where(
+                branches.c.branch_id == values.get('branch_id', old['branch_id'] if old else None))).mappings().first()
+            result['share_context'] = {
+                'tenant_name': context['tenant_name'] if context else 'Tenant',
+                'branch_name': context['branch_name'] if context else 'Branch',
+                'device_label': values.get('device_label', old['device_label'] if old else 'POS device')}
     return result
 
 
