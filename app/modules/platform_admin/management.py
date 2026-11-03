@@ -603,8 +603,8 @@ def validate(db, name, values, old=None):
         required(merged, 'email')
         if not old and not merged.get('_password_hash'):
             c.fail('PASSWORD_REQUIRED', 400, 'Set a password before activating this user')
-        if old and old.get('status') == 'invited' and merged.get('status') == 'active':
-            c.fail('INVITATION_PENDING', 409, 'Use a separately approved credential reset for legacy invited users')
+        if old and old.get('status') == 'invited' and merged.get('status') == 'active' and not merged.get('_password_hash'):
+            c.fail('PASSWORD_REQUIRED', 409, 'Set an Admin-approved password before activating this invited user')
         clash = db.execute(select(users.c.user_id).where(users.c.tenant_id == merged['tenant_id'], users.c.email == merged['email'], users.c.user_id != old.get('user_id', 0))).first()
         if clash:
             c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
@@ -862,7 +862,10 @@ def prepare(db, body):
     else:
         submitted = body.get('changes')
         password_hash = None
-        if operation == 'create' and name in ('tenants', 'users'):
+        if name in ('tenants', 'users') and (
+                operation == 'create' or (name == 'users' and
+                operation == 'update' and isinstance(submitted, dict) and
+                'password' in submitted)):
             if not isinstance(submitted, dict):
                 c.fail('INVALID_INPUT', 400, 'Change fields are required')
             password = submitted.get('password')
@@ -980,6 +983,8 @@ def execute(db, change):
                     db.execute(update(entitlements).where(entitlements.c.plan_id == old['plan_id'], entitlements.c.feature_id == fid).values(**entry))
                 else:
                     db.execute(insert(entitlements).values(plan_id=old['plan_id'], feature_id=fid, **entry))
+        if name == 'users' and '_password_hash' in values:
+            values['password_hash'] = values.pop('_password_hash')
         if name == 'licenses' and 'plan_code' in values:
             code = values.pop('plan_code')
             values['plan_id'] = ensure_commercial_plan(db, code, stamp)
