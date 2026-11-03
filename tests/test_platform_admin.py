@@ -18,6 +18,8 @@ from app.modules.platform_admin import tables as t, management as m, crypto as c
 
 class AdminSecurityTests(unittest.TestCase):
     def setUp(self):
+        self.vault_env = patch.dict('os.environ', {'KALLAH_LICENSE_KEY_KEK_HEX': 'cd' * 32})
+        self.vault_env.start()
         self.engine = create_engine('sqlite://')
         t.metadata.create_all(self.engine)
         m.meta.create_all(self.engine)
@@ -41,6 +43,7 @@ class AdminSecurityTests(unittest.TestCase):
         self.csrf = ''
 
     def tearDown(self):
+        self.vault_env.stop()
         self.clock.stop()
         self.engine.dispose()
 
