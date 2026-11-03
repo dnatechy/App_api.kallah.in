@@ -277,7 +277,7 @@ def next_tenant_code(db):
     return 'KAL-' + str(max([2000, *numbers]) + 1).zfill(6)
 
 
-def ensure_commercial_plan(db, code, stamp):
+def ensure_commercial_plan(db, code, stamp, source_plan_id=None):
     """Resolve or provision a selected standard tier within the approved transaction."""
     found = db.execute(select(plans).where(
         plans.c.plan_code == code).with_for_update()).mappings().first()
@@ -293,7 +293,7 @@ def ensure_commercial_plan(db, code, stamp):
         status='active', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
     # Copy Mini entitlements as current defaults for newly configured tiers;
     # if Mini has not yet been configured, the new plan is DENY by default.
-    mini_id = db.execute(select(plans.c.plan_id).where(
+    mini_id = source_plan_id or db.execute(select(plans.c.plan_id).where(
         plans.c.plan_code == 'mini')).scalar_one_or_none()
     if mini_id and mini_id != new_id:
         for feature_id, enabled in db.execute(select(
@@ -987,7 +987,8 @@ def execute(db, change):
             values['password_hash'] = values.pop('_password_hash')
         if name == 'licenses' and 'plan_code' in values:
             code = values.pop('plan_code')
-            values['plan_id'] = ensure_commercial_plan(db, code, stamp)
+            values['plan_id'] = ensure_commercial_plan(
+                db, code, stamp, source_plan_id=old['plan_id'])
         if name == 'devices' and values.get('status') == 'revoked':
             values['revoked_at'] = stamp
         db.execute(update(tbl).where(condition(name, target)).values(**values, updated_at=stamp))
