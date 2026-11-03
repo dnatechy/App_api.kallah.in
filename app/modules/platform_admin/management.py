@@ -877,7 +877,7 @@ def prepare(db, body):
         changes = normalize(name, submitted, operation == 'create')
         if password_hash is not None:
             changes['_password_hash'] = password_hash
-            if name == 'users':
+            if name == 'users' and operation == 'create':
                 changes['status'] = 'active'
         if name == 'devices' and operation == 'create':
             required(changes, 'platform', 'branch_id', 'license_id', 'tenant_id')
