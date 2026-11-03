@@ -895,7 +895,7 @@ def execute(db, change):
         if name == 'licenses':
             new_values['activation_key_wrapped'] = vault.wrap_license_key(
                 one_time, old['license_id'], old['tenant_id'], old['branch_id'])
-        db.execute(update(tbl).where(condition(name, target)).values(**new_values)
+        db.execute(update(tbl).where(condition(name, target)).values(**new_values))
     elif operation == 'update':
         validate(db, name, values, old)
         if name == 'plans' and 'enabled_features' in values:
