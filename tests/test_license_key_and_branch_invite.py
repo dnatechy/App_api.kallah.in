@@ -66,6 +66,24 @@ class LicenseAndBranchInviteTests(unittest.TestCase):
                          issued)
         self.assertEqual(self.call('/licenses/1/reveal', proof).status_code, 409)
 
+    def test_browser_commit_never_returns_license_plaintext(self):
+        self.f.browser()
+        staged = self.f.stage(operation='rotate-key', resource='licenses',
+                              target='1', changes={}, phone=False)
+        confirm_code = self.data(self.f.approve(staged))['code']
+        outcome = self.f.call('/approvals/' + staged['approval_id'] + '/commit',
+                              {'code': confirm_code})
+        committed = self.data(outcome)
+        self.assertNotIn('one_time_key', committed)
+        self.assertNotIn('activation_key', committed)
+        with self.f.engine.connect() as db:
+            self.assertIsNotNone(
+                db.execute(select(m.licenses.c.activation_key_wrapped)).scalar_one())
+        # The original browser session cannot reach the mobile-only reveal.
+        self.assertEqual(
+            self.f.call('/licenses/1/reveal-challenge', {}, phone=False).status_code,
+            403)
+
     def test_branch_user_create_and_assignment_share_one_commit(self):
         with self.f.engine.begin() as db:
             db.execute(update(m.plans).values(device_limit=2))
