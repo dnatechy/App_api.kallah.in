@@ -243,9 +243,19 @@ def verify_login(db, body):
     return result
 
 
+def public_change(payload):
+    """Never expose password hashes or password material in approval listings/signatures."""
+    change = json.loads(payload) if isinstance(payload, str) else dict(payload)
+    fields = dict(change.get('changes') or {})
+    if '_password_hash' in fields:
+        fields.pop('_password_hash')
+        fields['password_configured'] = True
+    return {**change, 'changes': fields}
+
+
 def visible_approval(row):
     return {'approval_id': row['approval_id'], 'session_id': row['session_id'],
-            'digest': row['digest'], 'change': json.loads(row['payload']),
+            'digest': row['digest'], 'change': public_change(row['payload']),
             'status': 'expired' if row['expires_at'] <= c.now() and row['status'] in ('pending', 'confirmed') else row['status'],
             'expires_at': row['expires_at'], 'created_at': row['created_at'],
             'result': json.loads(row['result']) if row['result'] else None}
@@ -276,7 +286,7 @@ def stage(db, actor, body):
 
 def approval_binding(row, decision, reason):
     return {'approval_id': row['approval_id'], 'digest': row['digest'],
-            'change': json.loads(row['payload']), 'initiating_session': row['session_id'],
+            'change': public_change(row['payload']), 'initiating_session': row['session_id'],
             'expires_at': row['expires_at'], 'decision': decision, 'reason': reason}
 
 
