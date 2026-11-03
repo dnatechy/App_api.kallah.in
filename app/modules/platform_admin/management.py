@@ -11,6 +11,7 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, String,
                         DateTime, LargeBinary, select, update, insert, func, and_, or_)
 from . import crypto as c, tables as a
+from . import license_key_vault as vault
 
 meta = MetaData()
 
@@ -31,6 +32,8 @@ def table(name, fields, pk):
             kind = DateTime
         elif field.endswith('_digest'):
             kind = LargeBinary(32)
+        elif field.endswith('_wrapped'):
+            kind = LargeBinary(128)
         elif field.endswith('_id') or field.endswith('_bytes') or field in ('device_limit', 'media_file_limit', 'media_file_count', 'is_allowed', 'is_enabled', 'is_system_owner_only', 'sync_revision'):
             kind = BigInteger if field != pk else Integer
         else:
@@ -45,7 +48,7 @@ plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_
 features = table('org_features', 'feature_id feature_code feature_name feature_group is_system_owner_only status updated_at', 'feature_id')
 entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
 permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
-licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest status valid_from valid_until created_at updated_at', 'license_id')
+licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest activation_key_wrapped status valid_from valid_until created_at updated_at', 'license_id')
 devices = table('org_devices', 'device_id tenant_id branch_id license_id install_key_digest platform device_label status activated_at last_verified_at revoked_at activation_claimed_at installation_instance_id updated_at', 'device_id')
 usage = table('org_branch_usage', 'branch_id tenant_id db_used_bytes media_used_bytes media_file_count measured_at updated_at', 'branch_id')
 
@@ -62,7 +65,7 @@ RESOURCES = {
  'devices': (devices, 'device_id', {'device_label', 'status'}),
  'usage': (usage, 'branch_id', set()),
 }
-HIDDEN = {'password_hash', 'activation_key_digest', 'install_key_digest'}
+HIDDEN = {'password_hash', 'activation_key_digest', 'activation_key_wrapped', 'install_key_digest'}
 STATUSES = {
  'tenant_status': {'pending', 'active', 'disabled', 'suspended', 'deleted'},
  'branch_status': {'active', 'disabled', 'deleted'},
@@ -310,7 +313,7 @@ def normalize(name, changes, create=False):
     if create:
         allowed |= {
           'tenants': {'tenant_code', 'branch_code', 'branch_name', 'timezone_name', 'owner_email', 'plan_id'},
-          'branches': {'tenant_id'}, 'users': {'tenant_id'},
+          'branches': {'tenant_id'}, 'users': {'tenant_id', 'branch_id', 'role_code', 'access_from'},
           'plans': {'plan_code'},
           'assignments': {'tenant_id', 'branch_id', 'user_id', 'additional_branch_ids'},
           'licenses': {'tenant_id', 'branch_id'},
@@ -473,6 +476,37 @@ def user_limit_error(limit, registered, names, *, scope='tenant'):
            details=details)
 
 
+
+def validate_new_user_branch(db, values):
+    """Validate a branch-scoped identity invitation before the user row exists.
+
+    The actual role insert is independently validated inside the commit transaction.
+    """
+    if not values.get('branch_id'):
+        if 'role_code' in values or 'access_from' in values:
+            c.fail('INVALID_FIELDS', 400, 'Branch role requires a branch')
+        return
+    required(values, 'tenant_id', 'branch_id', 'role_code', 'access_from')
+    if values['role_code'] not in ('employee', 'senior_employee', 'manager', 'owner'):
+        c.fail('INVALID_INPUT', 400, 'Unsupported branch role')
+    branch = locked(db, branches, and_(
+        branches.c.branch_id == values['branch_id'],
+        branches.c.tenant_id == values['tenant_id']))
+    if branch['branch_status'] != 'active' or branch['tenant_status'] != 'active':
+        c.fail('BRANCH_INACTIVE', 409, 'An active tenant and branch are required')
+    lic = locked(db, licenses, and_(
+        licenses.c.branch_id == values['branch_id'],
+        licenses.c.tenant_id == values['tenant_id']))
+    plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+    if lic['status'] != 'active' or plan['status'] != 'active' or (
+            lic['valid_until'] is None or lic['valid_until'] <= utc() or
+            (lic['valid_from'] is not None and lic['valid_from'] > utc())):
+        c.fail('LICENSE_INACTIVE', 409, 'An active branch license is required')
+    count = active_branch_user_count(db, values['branch_id'])
+    if count >= plan['device_limit']:
+        user_limit_error(plan['device_limit'], count, [plan['plan_name']], scope='branch')
+
+
 def validate(db, name, values, old=None):
     old = old or {}
     merged = {**old, **db_values(values)}
@@ -527,6 +561,8 @@ def validate(db, name, values, old=None):
         clash = db.execute(select(users.c.user_id).where(users.c.tenant_id == merged['tenant_id'], users.c.email == merged['email'], users.c.user_id != old.get('user_id', 0))).first()
         if clash:
             c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
+        if not old:
+            validate_new_user_branch(db, merged)
         # Newly created identities are always invited, even if the draft supplied
         # status=disabled. Never allow that input to bypass the seat cap.
         if not old or (old.get('status') == 'disabled' and merged.get('status') != 'disabled'):
@@ -855,7 +891,11 @@ def execute(db, change):
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked records cannot rotate keys')
         one_time, key_digest = new_key()
         field = 'activation_key_digest' if name == 'licenses' else 'install_key_digest'
-        db.execute(update(tbl).where(condition(name, target)).values(**{field: key_digest, 'updated_at': stamp}))
+        new_values = {field: key_digest, 'updated_at': stamp}
+        if name == 'licenses':
+            new_values['activation_key_wrapped'] = vault.wrap_license_key(
+                one_time, old['license_id'], old['tenant_id'], old['branch_id'])
+        db.execute(update(tbl).where(condition(name, target)).values(**new_values)
     elif operation == 'update':
         validate(db, name, values, old)
         if name == 'plans' and 'enabled_features' in values:
@@ -907,8 +947,13 @@ def execute(db, change):
         bid = db.execute(insert(branches).values(**branch)).inserted_primary_key[0]
         user = db.execute(insert(users).values(tenant_id=tid, email=values['owner_email'], password_hash='!invitation-pending:' + c.token(), status='invited', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
         db.execute(insert(assignments).values(tenant_id=tid, branch_id=bid, user_id=user, role_code='owner', status='active', access_from=stamp, created_at=stamp, updated_at=stamp))
-        _, key_digest = new_key()
-        db.execute(insert(licenses).values(tenant_id=tid, branch_id=bid, plan_id=values['plan_id'], status='draft', activation_key_digest=key_digest, created_at=stamp, updated_at=stamp))
+        initial_key, key_digest = new_key()
+        new_lic_id = db.execute(insert(licenses).values(
+            tenant_id=tid, branch_id=bid, plan_id=values['plan_id'],
+            status='draft', activation_key_digest=key_digest,
+            created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+        db.execute(update(licenses).where(licenses.c.license_id == new_lic_id).values(
+            activation_key_wrapped=vault.wrap_license_key(initial_key, new_lic_id, tid, bid)))
         target = str(tid)
     else:
         validate(db, name, values)
@@ -919,7 +964,14 @@ def execute(db, change):
             values.setdefault('branch_status', 'active')
             values.setdefault('timezone_name', 'Asia/Kolkata')
             values['sync_revision'] = 0
+        branch_invite = None
         if name == 'users':
+            if values.get('branch_id'):
+                branch_invite = {
+                    'tenant_id': values['tenant_id'], 'branch_id': values.pop('branch_id'),
+                    'role_code': values.pop('role_code'),
+                    'access_from': values.pop('access_from'),
+                }
             values.update(status='invited', password_hash='!invitation-pending:' + c.token())
         if name in ('devices', 'licenses'):
             one_time, key_digest = new_key()
@@ -941,6 +993,19 @@ def execute(db, change):
             for bid in additional:
                 validate(db, name, {**values, 'branch_id': bid})
         result = db.execute(insert(tbl).values(**values))
+        if name == 'users' and branch_invite:
+            assignment = {**branch_invite, 'user_id': result.inserted_primary_key[0],
+                          'status': 'active'}
+            validate(db, 'assignments', assignment)
+            db.execute(insert(assignments).values(
+                **assignment, created_at=stamp, updated_at=stamp))
+        if name == 'licenses':
+            created_license_id = result.inserted_primary_key[0]
+            db.execute(update(licenses).where(
+                licenses.c.license_id == created_license_id).values(
+                activation_key_wrapped=vault.wrap_license_key(
+                    one_time, created_license_id, values['tenant_id'],
+                    values['branch_id'])))
         if name == 'plans':
             created_plan_id = result.inserted_primary_key[0]
             for fid in selected_features:
