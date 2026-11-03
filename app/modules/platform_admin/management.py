@@ -610,8 +610,8 @@ def validate(db, name, values, old=None):
             c.fail('DUPLICATE_EMAIL', 409, 'Email already belongs to this tenant')
         if not old:
             validate_new_user_branch(db, merged)
-        # Newly created identities are always invited, even if the draft supplied
-        # status=disabled. Never allow that input to bypass the seat cap.
+        # New identities are active after an approved password setup. Never
+        # let a disabled-status draft bypass licensed tenant seat limits.
         if not old or (old.get('status') == 'disabled' and merged.get('status') != 'disabled'):
             limit, names = licensed_user_capacity(db, merged['tenant_id'])
             registered = tenant_user_count(db, merged['tenant_id'])
