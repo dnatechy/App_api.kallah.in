@@ -258,6 +258,50 @@ def audit(db, actor):
 
 
 
+
+def _license_reveal_binding(row):
+    # Bind proof to this exact key digest; rotation invalidates older challenges.
+    from . import license_key_vault as vault
+    if row.get('status') in ('revoked', 'deleted'):
+        c.fail('LICENSE_INACTIVE', 409, 'Archived/revoked license cannot reveal a key')
+    return {'license_id': str(row['license_id']),
+            'key_revision': c.mac(s.secret(), 'license-reveal',
+                                  str(row['license_id']),
+                                  bytes(row['activation_key_digest']).hex())}
+
+
+@blueprint.post('/licenses/<int:license_id>/reveal-challenge')
+@authenticated(mobile=True)
+def license_reveal_challenge(db, actor, license_id):
+    row = s.one(db, m.licenses, m.licenses.c.license_id == license_id)
+    if row['activation_key_wrapped'] is None:
+        c.fail('LEGACY_KEY_NOT_RECOVERABLE', 409,
+               'This key was previously stored as a one-way digest. '
+               'Use approved license key rotation before attempting reveal.')
+    return s.challenge(db, actor['installation_id'], actor['session_id'],
+                       'license.reveal', str(license_id),
+                       _license_reveal_binding(row),
+                       '/licenses/' + str(license_id) + '/reveal')
+
+
+@blueprint.post('/licenses/<int:license_id>/reveal')
+@authenticated(mobile=True)
+def license_reveal(db, actor, license_id):
+    from .license_key_vault import unwrap_license_key
+    row = s.one(db, m.licenses, m.licenses.c.license_id == license_id)
+    if row['activation_key_wrapped'] is None:
+        c.fail('LEGACY_KEY_NOT_RECOVERABLE', 409,
+               'Legacy key unavailable; use a separately approved rotation.')
+    s.proof(db, body(), actor['installation_id'], actor['session_id'],
+            'license.reveal', str(license_id), _license_reveal_binding(row))
+    value = unwrap_license_key(row['activation_key_wrapped'],
+                               row['activation_key_digest'],
+                               row['license_id'], row['tenant_id'], row['branch_id'])
+    s.audit(db, 'license.key.revealed', str(license_id), actor=actor)
+    return {'license_id': str(license_id), 'activation_key': value,
+            'display_seconds': 30}
+
+
 @blueprint.post('/approvals')
 @authenticated()
 def stage(db, actor):
