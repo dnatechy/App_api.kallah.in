@@ -348,6 +348,13 @@ def commit(db, actor, aid):
     return s.commit_browser(db, actor, aid, body())
 
 
+@blueprint.get('/tenants/next-code')
+@authenticated()
+def tenant_next_code(db, actor):
+    return {'tenant_code': m.next_tenant_code(db),
+            'note': 'Preview only; code is allocated atomically by the server on approval commit'}
+
+
 @blueprint.get('/tenants/<tid>/branches')
 @authenticated()
 def tenant_branches(db, actor, tid):
