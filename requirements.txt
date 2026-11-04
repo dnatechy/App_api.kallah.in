@@ -10,3 +10,6 @@ cryptography>=44,<47
 
 # Cross-platform IANA timezone database for zoneinfo (Windows has no system TZ database).
 tzdata==2026.6
+
+# Existing cPanel wheel 0.48 requires packaging>=24; keep pip check fail-fast.
+packaging==26.0
