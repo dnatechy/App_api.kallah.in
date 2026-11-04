@@ -23,6 +23,7 @@ def bootstrap():
         after_product_id=request.args.get("after_product_id", "0"),
         limit=request.args.get("limit", "50"),
         expected_revision=request.args.get("expected_revision"),
+        expected_catalog_snapshot=request.args.get("expected_catalog_snapshot"),
     ))
 
 
