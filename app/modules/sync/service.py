@@ -94,12 +94,36 @@ INSERT INTO ops_sync_changes
 VALUES (:tid,:bid,:seq,'sync_probe',:entity_key,1,'upsert',:opid)
 """)
 
-def _enabled():
-    if not current_app.config.get("KALLAH_SYNC_PHASE0_ENABLED", False):
-        raise ApiError(503, "SYNC_DISABLED", "Phase-0 sync is disabled")
+def _active():
+    """Explicit staging/test consent; no sync mutations on production."""
+    return (
+        bool(current_app.config.get("KALLAH_SYNC_PHASE0_ENABLED", False))
+        and (bool(current_app.config.get("TESTING", False)) or
+             current_app.config.get("APP_ENV") in ("development", "staging"))
+    )
 
-def _actor(session: dict, *, write: bool = False) -> dict:
-    _enabled()
+def _enabled():
+    if not _active():
+        raise ApiError(503, "SYNC_DISABLED", "Phase-0 sync is not enabled in this environment")
+
+def capabilities(session: dict) -> dict:
+    """Authenticated owner-only configuration visibility, no DB secrets."""
+    _actor(session, require_enabled=False)
+    return {
+        "api_feature": "phase0_sync_probe",
+        "contract_version": 1,
+        "feature_enabled": _active(),
+        "required_environment": "staging",
+        "sync_operations": ["sync_probe"] if _active() else [],
+        "catalog_scope": "branch",
+        "catalog_snapshot": "branch_revision_only",
+        "business_writes": False,
+        "ready_for_production": False,
+    }
+
+def _actor(session: dict, *, write: bool = False, require_enabled: bool = True) -> dict:
+    if require_enabled:
+        _enabled()
     if not isinstance(session, dict):
         raise ApiError(401, "AUTH_REQUIRED", "Authentication required")
     for key in ("tenant_id", "branch_id", "device_id", "user_id"):

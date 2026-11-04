@@ -80,3 +80,9 @@ consistency under concurrent global product edits.
 two branches + a dedicated staging MySQL schema and full negative/auth
 checks, concurrency stress with lock order, packet drop/retry, SQLCipher
 native integration, and operator approval. Keep default gate off until then.
+
+## Authenticated capability discovery and production guard (2026-11-04)
+
+Added `GET /api/v1/sync/capabilities`: bearer-authenticated **owner-only** non-secret status reporting contract version, feature flag state, permitted diagnostic operation, and the explicit `ready_for_production=false` marker. This endpoint responds even when Phase-0 writes are disabled so the mobile debug screen can distinguish an older API deployment (404) from gate disabled (200 with `feature_enabled=false`). It contains no DB rows, tokens, keys or raw secrets. A missing/expired session still rejects the request.
+
+`_enabled()` now requires both `KALLAH_SYNC_PHASE0_ENABLED=true` and (`APP_ENV=staging` or `APP_ENV=development`), except explicitly isolated `TESTING=true` fixtures. `APP_ENV=production` returns 503 for bootstrap/push/pull regardless of an accidentally set feature flag. Operator must still verify actual staging MySQL schema (read-only) and deploy a staging Passenger instance manually; GitHub commits do not configure a running MilesWeb site.

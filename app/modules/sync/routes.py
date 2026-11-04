@@ -9,6 +9,12 @@ from app.modules.sync import service
 blueprint = Blueprint("sync", __name__)
 
 
+@blueprint.get("/sync/capabilities")
+@require_authentication
+def capabilities():
+    return success(service.capabilities(g.auth_session))
+
+
 @blueprint.get("/sync/bootstrap")
 @require_authentication
 def bootstrap():

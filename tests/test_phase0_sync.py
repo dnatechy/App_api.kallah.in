@@ -148,6 +148,24 @@ class Phase0SyncTests(unittest.TestCase):
         self.actor["role_code"] = "employee"
         self.assertEqual(self.get("bootstrap").status_code, 403)
 
+    def test_01b_authenticated_capabilities_and_production_guard(self):
+        response = self.get("capabilities")
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()["data"]
+        self.assertEqual(data["api_feature"], "phase0_sync_probe")
+        self.assertFalse(data["business_writes"])
+        self.assertTrue(data["feature_enabled"])
+        self.app.config["APP_ENV"] = "production"
+        self.app.config["TESTING"] = False
+        disabled = self.get("capabilities")
+        self.assertEqual(disabled.status_code, 200)
+        self.assertFalse(disabled.get_json()["data"]["feature_enabled"])
+        self.assertEqual(self.get("pull").status_code, 503)
+        self.assertEqual(self.post([self.op()]).status_code, 503)
+        self.app.config["TESTING"] = True
+        self.actor["role_code"] = "employee"
+        self.assertEqual(self.get("capabilities").status_code, 403)
+
     def test_02_bootstrap_scoped_and_paginated(self):
         response = self.get("bootstrap?limit=1")
         self.assertEqual(response.status_code, 200, response.get_json())
