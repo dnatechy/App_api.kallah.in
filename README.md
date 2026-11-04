@@ -1,6 +1,6 @@
-# KALLAH API — Publish (Device Activation + DB/R2 Smoke Tests)
+# KALLAH API — Safe Publish (Activation + Gated Phase-0/Phase-1 Endpoints)
 
-Current scope: verified first-time native device activation and two owner-only **read-only** connectivity checks. Sync, Media Upload, POS, Analytics and AI endpoints are NOT published. A GitHub push is NOT a MilesWeb deployment.
+Current scope: native device activation, Admin, owner-only DB/R2 diagnostics, plus an authenticated **readiness** route and opt-in experimental Phase-0 sync-probe / Phase-1 read-only Inventory routes. On `APP_ENV=production`, experimental sync and Inventory functions are **hard disabled** even if their flags are accidentally set. No business payments/stock/sales writes have been published. Pushing GitHub code does not deploy to MilesWeb. See [Publish deployment and verification](docs/implementation/08_Publish_Rollout_Gates.md).
 
 ## Mandatory hosting prerequisites
 
@@ -20,6 +20,14 @@ Current scope: verified first-time native device activation and two owner-only *
 - GET /api/v1/diagnostics/r2 — Bearer owner. Cloudflare R2 connected/unavailable (read-only object listing, never upload).
 - POST /api/v1/auth/logout — Bearer. Revoke current session.
 - POST /api/v1/auth/login — HTTP 410 USE_DEVICE_ACTIVATION (old numeric-device-ID-only login removed).
+
+## Phase-0/Phase-1 API routes (readiness safe, business operations blocked)
+
+- `GET /api/v1/sync/capabilities` — authenticated **owner only**, returns safe feature-flag status without DB secrets or mutation. On production it reports `feature_enabled=false`, `ready_for_production=false`. This is the mobile Debug → Check sync API handshake.
+- `GET /api/v1/sync/bootstrap`, `POST /api/v1/sync/push`, `GET /api/v1/sync/pull` — **disabled in production**, even if `KALLAH_SYNC_PHASE0_ENABLED=true`; allowed only with an isolated staging/development environment plus explicit feature flag. Only nonfinancial `sync_probe` is accepted (no sales/stock writes).
+- `GET /api/v1/inventory/products` — **disabled in production**; staging-only branch-scoped read after `KALLAH_PHASE1_INVENTORY_READ_ENABLED=true`. No create/edit/stock transactions.
+- **No schema auto-migrations** run when these routes are registered. The read-only `python -m app.tools.check_phase0_readiness` reports missing prerequisite tables/indexes. Do not enable experimental operations without schema/backup verification.
+- Existing `KALLAH_DEVICE_TEST_ENABLED` gate applies to authenticated routes; it is independent of experimental feature flags.
 
 ## Expected failure codes
 
