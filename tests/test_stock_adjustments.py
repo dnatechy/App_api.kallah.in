@@ -4,7 +4,8 @@ from uuid import uuid4
 from sqlalchemy import text, event
 from app.core.errors import ApiError
 from app.modules.inventory import stock
-from test_phase0_sync import Phase0SyncTests, ACTOR
+import test_phase0_sync as fixtures
+ACTOR = fixtures.ACTOR
 
 POLICY = {"approved": True, "roles": ["owner"], "plans": ["diamond"],
           "conflict": "reject_stale", "allow_negative": False}
@@ -28,7 +29,7 @@ SCHEMA = [
 
 class StockAdjustmentTests(unittest.TestCase):
     def setUp(self):
-        self.base = Phase0SyncTests()
+        self.base = fixtures.Phase0SyncTests()
         self.base.setUp()
         self.engine, self.app = self.base.engine, self.base.app
         self.app.config.update(APP_ENV="staging", KALLAH_PHASE1_STOCK_ENABLED=True,
