@@ -177,7 +177,8 @@ class Phase0SyncTests(unittest.TestCase):
         self.assertTrue(data["has_more"])
         self.assertEqual(data["server_cursor"], 0)
         next_page = self.get(
-            "bootstrap?limit=1&after_product_id=10&expected_revision=0")
+            "bootstrap?limit=1&after_product_id=10&expected_revision=0"
+            "&expected_catalog_snapshot=" + data["catalog_snapshot"])
         self.assertEqual(next_page.status_code, 200, next_page.get_json())
         products = next_page.get_json()["data"]["products"]
         self.assertEqual([p["product_id"] for p in products], [20])
@@ -255,7 +256,8 @@ class Phase0SyncTests(unittest.TestCase):
         self.assertEqual([v["product_id"] for v in data["products"]], [10])
         self.assertTrue(data["has_more"])
         next_page = self.client.get(
-            "/api/v1/inventory/products?limit=1&after_product_id=10",
+            "/api/v1/inventory/products?limit=1&after_product_id=10&expected_revision=0"
+            "&expected_catalog_snapshot=" + data["catalog_snapshot"],
             headers={"Authorization": "Bearer fake-unit-test"})
         self.assertEqual([v["product_id"] for v in
             next_page.get_json()["data"]["products"]], [20])
@@ -293,6 +295,37 @@ class Phase0SyncTests(unittest.TestCase):
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_sync_operations")).scalar(), 0)
 
+
+    def test_catalog_snapshot_rejects_global_edits_without_branch_revision(self):
+        first = self.get("bootstrap?limit=1").get_json()["data"]
+        self.assertIn("catalog_snapshot", first)
+        snapshot = first["catalog_snapshot"]
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE mst_products SET product_name='Updated' WHERE product_id=20"))
+        result = self.get("bootstrap?limit=1&after_product_id=10&expected_revision=0"
+                          "&expected_catalog_snapshot=" + snapshot)
+        self.assertEqual(result.status_code, 409, result.get_json())
+        self.assertEqual(result.get_json()["error"]["code"], "REBOOTSTRAP_REQUIRED")
+
+    def test_catalog_snapshot_includes_category_unit_price_and_removals(self):
+        for sql in (
+            "UPDATE mst_categories SET category_name='New category' WHERE category_id=1",
+            "UPDATE mst_units SET unit_symbol='unit' WHERE unit_id=1",
+            "UPDATE mst_branch_products SET selling_price='19.00' WHERE product_id=20",
+            "UPDATE mst_products SET status='inactive' WHERE product_id=20",
+            "DELETE FROM mst_branch_products WHERE product_id=10",
+        ):
+            with self.subTest(sql=sql):
+                first = self.get("bootstrap?limit=1").get_json()["data"]
+                with self.engine.begin() as db:
+                    db.execute(text(sql))
+                result = self.get("bootstrap?limit=1&after_product_id=10&expected_revision=0"
+                                "&expected_catalog_snapshot=" + first["catalog_snapshot"])
+                self.assertEqual(result.status_code, 409, result.get_json())
+
+    def test_catalog_continuation_requires_snapshot(self):
+        result = self.get("bootstrap?limit=1&after_product_id=10&expected_revision=0")
+        self.assertEqual(result.status_code, 400, result.get_json())
 
 if __name__ == "__main__":
     unittest.main()

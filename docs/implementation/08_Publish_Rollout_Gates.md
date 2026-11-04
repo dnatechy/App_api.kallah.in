@@ -79,3 +79,22 @@ If the new deployment unexpectedly breaks API health or activation, the operator
 
 ## 7. Next staging gate
 Set up **separate** staging API instance and cloned MySQL schema; review backups, migrations, role/scope, catalog snapshot consistency, and two-device native SQLCipher tests. There set `APP_ENV=staging` plus explicit flags after successful preflight. Production has an intentional hard lock; enabling `sync_probe` or Inventory reads for real shops requires reviewed next-phase production policy and acceptance.
+
+
+## Local catalog consistency fix (2026-11-04)
+
+Catalog changes below are local and excluded from the approved diagnostic release
+`bc8a4b4fd138778e589cd507b8e0bbc77063cbab` (readiness CLI/tests and Windows tzdata).
+That diagnostic release was pushed with explicit user approval; hosting is waiting
+for the operator. Catalog bootstrap and Inventory continuation now require
+`expected_revision` plus `expected_catalog_snapshot` from page one. The snapshot
+is a SHA256 of the complete ordered branch projection read under MySQL REPEATABLE
+READ, including product/category/unit/mapping fields and identity metadata.
+Changing global masters without a branch revision now rejects continuation.
+The staging implementation is bounded to 10,000 branch products and rejects
+larger snapshots; per-page hashing is not a production performance certification.
+The Flutter client and server must be deployed together before staging catalog
+acceptance. All existing production-disable gates remain intact. No SQL DDL,
+production flags, Admin authorization rules or hosting environment changed.
+
+Validation: current local API tree ran `python -m unittest discover -s tests -q`: 69 tests, 68 passed and one disposable-MySQL fixture class skipped. This is not hosted MariaDB or concurrency certification. No catalog push/deployment performed.

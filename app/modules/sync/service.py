@@ -116,7 +116,7 @@ def capabilities(session: dict) -> dict:
         "required_environment": "staging",
         "sync_operations": ["sync_probe"] if _active() else [],
         "catalog_scope": "branch",
-        "catalog_snapshot": "branch_revision_only",
+        "catalog_snapshot": "bounded_branch_content_v1",
         "business_writes": False,
         "ready_for_production": False,
     }
@@ -180,56 +180,79 @@ def _branch(conn, scope, *, lock=False, engine=None):
         raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
     return row
 
+
+MAX_SNAPSHOT_PRODUCTS = 10000
+
+
 def bootstrap(session, after_product_id=0, limit=DEFAULT_LIMIT, expected_revision=None,
-              *, require_enabled=True):
-    """Bounded branch-product read projection; no other customer/tenant rows."""
+              *, require_enabled=True, expected_catalog_snapshot=None):
+    """Bounded content-consistent branch projection, including global masters.
+
+    Every page hashes the same ordered scoped projection. Global edits,
+    removals and category/unit changes invalidate continuation even when the
+    branch revision does not change. This staging-only bounded approach is
+    deliberately not a claim of production-scale snapshot performance.
+    """
     scope = _actor(session, require_enabled=require_enabled)
     after = _positive(after_product_id, "after_product_id", allow_zero=True)
     page_size = _positive(limit, "limit", maximum=MAX_LIMIT)
     revision = None if expected_revision is None else _positive(
         expected_revision, "expected_revision", allow_zero=True)
+    snapshot = expected_catalog_snapshot
+    if snapshot is not None and (not isinstance(snapshot, str) or
+                                not re.fullmatch(r"[0-9a-f]{64}", snapshot)):
+        raise ApiError(400, "INVALID_INPUT", "Invalid catalog snapshot")
+    if after and (snapshot is None or revision is None):
+        raise ApiError(400, "CATALOG_SNAPSHOT_REQUIRED", "Restart catalog from its first page")
     engine = get_engine()
     with engine.connect() as db:
-        branch = _row(db, SCOPE_SQL, scope)
-        if branch is None:
-            raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
-        branch_rev = int(branch["sync_revision"])
-        if revision is not None and revision != branch_rev:
-            raise ApiError(409, "REBOOTSTRAP_REQUIRED", "Branch changed during bootstrap")
-        raw = db.execute(CATALOG_SQL, {
-            **scope, "after_id": after, "limit": page_size + 1,
-        }).mappings().all()
-    more = len(raw) > page_size
-    rows = raw[:page_size]
+        if engine.dialect.name in ("mysql", "mariadb"):
+            db = db.execution_options(isolation_level="REPEATABLE READ")
+        with db.begin():
+            branch = _row(db, SCOPE_SQL, scope)
+            if branch is None:
+                raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
+            branch_rev = int(branch["sync_revision"])
+            if revision is not None and revision != branch_rev:
+                raise ApiError(409, "REBOOTSTRAP_REQUIRED", "Branch changed during bootstrap")
+            raw = db.execute(CATALOG_SQL, {
+                **scope, "after_id": 0, "limit": MAX_SNAPSHOT_PRODUCTS + 1,
+            }).mappings().all()
+    if len(raw) > MAX_SNAPSHOT_PRODUCTS:
+        raise ApiError(503, "CATALOG_SNAPSHOT_LIMIT", "Catalog requires the scalable snapshot service")
     products = []
-    for row in rows:
+    for row in raw:
         products.append({
             "product_id": int(row["product_id"]),
-            "product_code": row["product_code"],
-            "product_name": row["product_name"],
-            "product_type": row["product_type"],
-            "track_stock": bool(row["track_stock"]),
-            "barcode": row["barcode"],
-            "category_id": int(row["category_id"]),
-            "category_name": row["category_name"],
-            "unit_id": int(row["unit_id"]),
-            "unit_symbol": row["unit_symbol"],
-            "quantity_decimals": int(row["quantity_decimals"]),
+            "product_code": row["product_code"], "product_name": row["product_name"],
+            "product_type": row["product_type"], "track_stock": bool(row["track_stock"]),
+            "barcode": row["barcode"], "category_id": int(row["category_id"]),
+            "category_name": row["category_name"], "unit_id": int(row["unit_id"]),
+            "unit_symbol": row["unit_symbol"], "quantity_decimals": int(row["quantity_decimals"]),
             "selling_price": str(row["selling_price"]) if row["selling_price"] is not None else None,
-            "is_available": bool(row["is_available"]),
-            "is_visible_online": bool(row["is_visible_online"]),
+            "is_available": bool(row["is_available"]), "is_visible_online": bool(row["is_visible_online"]),
             "record_version": int(row["record_version"]),
         })
-    return {
-        "schema_version": 1, "entity_type": "branch_products",
+    identity = {
         "tenant_id": scope["tid"], "branch_id": scope["bid"],
         "tenant_name": branch["tenant_name"], "branch_name": branch["branch_name"],
         "plan": branch["plan_code"], "server_cursor": branch_rev,
-        "products": products,
-        "has_more": more,
-        "next_after_product_id": products[-1]["product_id"] if more else None,
-        "consistency": "phase0_branch_revision_only",
     }
+    digest = hashlib.sha256(json.dumps(
+        {**identity, "products": products}, sort_keys=True,
+        separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    if snapshot is not None and snapshot != digest:
+        raise ApiError(409, "REBOOTSTRAP_REQUIRED", "Catalog changed during bootstrap")
+    remaining = [product for product in products if product["product_id"] > after]
+    page = remaining[:page_size]
+    more = len(remaining) > page_size
+    return {
+        **identity, "schema_version": 1, "entity_type": "branch_products",
+        "catalog_snapshot": digest, "products": page,
+        "has_more": more, "next_after_product_id": page[-1]["product_id"] if more else None,
+        "consistency": "bounded_branch_content_v1",
+    }
+
 
 def _validate_op(operation):
     if not isinstance(operation, dict):
