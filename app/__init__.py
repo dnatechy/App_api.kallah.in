@@ -33,7 +33,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.modules.devices.routes import blueprint as devices
     from app.modules.diagnostics.routes import blueprint as diagnostics
     from app.modules.sync.routes import blueprint as sync
-    for blueprint in (health, auth, devices, diagnostics, sync):
+    from app.modules.inventory.routes import blueprint as inventory
+    for blueprint in (health, auth, devices, diagnostics, sync, inventory):
         app.register_blueprint(blueprint, url_prefix="/api/v1")
 
     from app.modules.platform_admin.routes import blueprint as platform_admin

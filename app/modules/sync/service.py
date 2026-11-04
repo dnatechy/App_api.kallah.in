@@ -180,9 +180,10 @@ def _branch(conn, scope, *, lock=False, engine=None):
         raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
     return row
 
-def bootstrap(session, after_product_id=0, limit=DEFAULT_LIMIT, expected_revision=None):
+def bootstrap(session, after_product_id=0, limit=DEFAULT_LIMIT, expected_revision=None,
+              *, require_enabled=True):
     """Bounded branch-product read projection; no other customer/tenant rows."""
-    scope = _actor(session)
+    scope = _actor(session, require_enabled=require_enabled)
     after = _positive(after_product_id, "after_product_id", allow_zero=True)
     page_size = _positive(limit, "limit", maximum=MAX_LIMIT)
     revision = None if expected_revision is None else _positive(

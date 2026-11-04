@@ -1,7 +1,7 @@
 name: Phase 0 API unit tests
 on:
   push:
-    branches: [phase0-sync-api]
+    branches: [phase0-sync-api, phase1-inventory-api, Publish]
   pull_request:
     branches: [Publish]
   workflow_dispatch:
