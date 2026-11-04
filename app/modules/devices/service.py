@@ -52,7 +52,7 @@ SELECT d.device_id,d.tenant_id,d.branch_id,d.license_id,d.platform,
        d.status AS device_status,d.revoked_at,d.activation_claimed_at,
        d.installation_instance_id,d.activation_request_id,
        l.status AS license_status,l.valid_from,l.valid_until,
-       t.tenant_status,t.branch_status,
+       t.tenant_status,t.branch_status,t.tenant_name,t.branch_name,
        p.plan_code,p.device_limit,
        u.user_id,u.password_hash,u.locked_until,
        ub.role_code
@@ -213,6 +213,7 @@ def activate(data: dict):
             result = {
                 "activated": True,"device_id":actor["device_id"],
                 "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
+                "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],
                 "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
                 "access_token":auth._token(sid),"refresh_token":refresh,
                 "token_type":"Bearer","expires_in":auth.ACCESS_TTL_SECONDS,
@@ -230,7 +231,7 @@ STATUS_SQL = text("""
 SELECT d.device_id,d.tenant_id,d.branch_id,d.installation_instance_id,
        d.activation_claimed_at,d.revoked_at,d.status AS device_status,
        l.status AS license_status,l.valid_from,l.valid_until,
-       t.tenant_status,t.branch_status,p.plan_code
+       t.tenant_status,t.branch_status,t.tenant_name,t.branch_name,p.plan_code
 FROM org_devices d
 JOIN org_licenses l ON l.license_id=d.license_id
  AND l.tenant_id=d.tenant_id AND l.branch_id=d.branch_id
@@ -260,6 +261,8 @@ def get_status(session: dict):
         raise ApiError(403, "DEVICE_DISABLED", "Device or license inactive")
     return {
         "activated":True,"device_id":actor["device_id"],
+        "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
+        "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],
         "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
         **create_offline_lease(actor),
     }
