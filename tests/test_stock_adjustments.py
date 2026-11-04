@@ -90,7 +90,9 @@ class StockAdjustmentTests(unittest.TestCase):
         self.code("STOCK_RECONCILIATION_REQUIRED", lambda: self.post(self.op(local_sequence=2)))
 
     def test_scope_role_policy_and_production_gates(self):
-        self.code("NOT_ALLOWED", lambda: self.post(self.op(), {**ACTOR, "role_code": "employee"}))
+        for role in ("employee", "senior_employee", "manager"):
+            with self.subTest(role=role):
+                self.code("NOT_ALLOWED", lambda r=role: self.post(self.op(), {**ACTOR, "role_code": r}))
         self.code("PRODUCT_UNAVAILABLE", lambda: self.post(self.op(), {**ACTOR, "tenant_id": 8, "branch_id": 12}))
         with self.engine.begin() as db:
             db.execute(text("INSERT INTO org_plans VALUES(3,'silver')"))
@@ -105,6 +107,20 @@ class StockAdjustmentTests(unittest.TestCase):
         self.app.config["APP_ENV"] = "production"
         self.app.config["KALLAH_STOCK_ADJUSTMENT_POLICY"] = POLICY
         self.code("STOCK_DISABLED", lambda: self.post(self.op()))
+
+    def test_unapproved_pin_grant_and_actor_fields_cannot_authorize_or_mutate(self):
+        # Future employee grant design is not accepted by the owner-only endpoint.
+        for extra in ({"local_pin": "000000"}, {"offline_grant": "authz1.fixture.invalid"},
+                      {"actor_user_id": 99}, {"role_code": "owner"},
+                      {"grant_expires_at": 9999999999}):
+            with self.subTest(field=next(iter(extra))):
+                self.code("INVALID_OPERATION", lambda e=extra: self.post(self.op(**e)))
+        with self.engine.connect() as db:
+            for table in ("ops_documents", "ops_document_items", "inv_stock_movements",
+                          "ops_sync_operations", "ops_sync_changes"):
+                self.assertEqual(db.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar(), 0)
+            self.assertEqual(db.execute(text("SELECT balance_version FROM inv_stock_balances")).scalar(), 0)
+            self.assertEqual(db.execute(text("SELECT sync_revision FROM org_tenants WHERE branch_id=11")).scalar(), 0)
 
     def test_failure_before_receipt_rolls_back_document_ledger_balance_and_cursor(self):
         def fault(conn, clause, multiparams, params, execution_options):
