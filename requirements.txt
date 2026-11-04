@@ -7,3 +7,6 @@ PyMySQL==1.2.3
 boto3==1.43.115
 requests==2.32.5
 cryptography>=44,<47
+
+# Cross-platform IANA timezone database for zoneinfo (Windows has no system TZ database).
+tzdata==2026.6
