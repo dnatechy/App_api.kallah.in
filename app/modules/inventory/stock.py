@@ -54,7 +54,8 @@ def _product(db, scope, product_id):
         JOIN mst_products p ON p.product_id=bp.product_id
         JOIN mst_units u ON u.unit_id=p.unit_id
         JOIN org_tenants t ON t.branch_id=bp.branch_id AND t.tenant_id=bp.tenant_id
-        JOIN org_licenses l ON l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
+        JOIN org_devices d ON d.device_id=:did AND d.branch_id=t.branch_id AND d.tenant_id=t.tenant_id
+        JOIN org_licenses l ON l.license_id=d.license_id AND l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
         JOIN org_plans pl ON pl.plan_id=l.plan_id
         WHERE bp.tenant_id=:tid AND bp.branch_id=:bid AND bp.product_id=:pid
           AND p.status='active' AND u.status='active' AND l.status='active'

@@ -35,6 +35,8 @@ class StockAdjustmentTests(unittest.TestCase):
         self.app.config.update(APP_ENV="staging", KALLAH_PHASE1_STOCK_ENABLED=True,
                                KALLAH_STOCK_ADJUSTMENT_POLICY=POLICY)
         with self.engine.begin() as db:
+            db.execute(text("CREATE TABLE org_devices(device_id INTEGER PRIMARY KEY,tenant_id INTEGER,branch_id INTEGER,license_id INTEGER)"))
+            db.execute(text("INSERT INTO org_devices VALUES(21,7,11,1)"))
             for ddl in SCHEMA:
                 db.execute(text(ddl))
             db.execute(text("UPDATE mst_units SET quantity_decimals=3"))
@@ -92,6 +94,11 @@ class StockAdjustmentTests(unittest.TestCase):
     def test_scope_role_policy_and_production_gates(self):
         self.code("NOT_ALLOWED", lambda: self.post(self.op(), {**ACTOR, "role_code": "employee"}))
         self.code("PRODUCT_UNAVAILABLE", lambda: self.post(self.op(), {**ACTOR, "tenant_id": 8, "branch_id": 12}))
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_plans VALUES(3,'silver')"))
+            db.execute(text("INSERT INTO org_licenses VALUES(3,7,11,3,'active')"))
+            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,3)"))
+        self.code("STOCK_NOT_ALLOWED", lambda: self.post(self.op(), {**ACTOR, "device_id": 22}))
         self.app.config["KALLAH_STOCK_ADJUSTMENT_POLICY"] = None
         self.code("STOCK_POLICY_REQUIRED", lambda: self.post(self.op()))
         self.app.config["APP_ENV"] = "production"

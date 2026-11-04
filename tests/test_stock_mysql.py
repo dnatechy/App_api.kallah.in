@@ -24,6 +24,7 @@ class StockMysqlTests(unittest.TestCase):
             for ddl in ("CREATE TABLE org_plans" + masters).split(";"):
                 if ddl.strip():
                     db.execute(text(ddl.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")))
+            db.execute(text("CREATE TABLE IF NOT EXISTS org_devices(device_id BIGINT PRIMARY KEY,tenant_id BIGINT,branch_id BIGINT,license_id BIGINT)"))
             for ddl in [
                 """CREATE TABLE IF NOT EXISTS ops_documents(document_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
                 tenant_id BIGINT UNSIGNED,branch_id BIGINT UNSIGNED,doc_type VARCHAR(24),doc_number VARCHAR(50),
@@ -50,13 +51,14 @@ class StockMysqlTests(unittest.TestCase):
     def setUp(self):
         with self.engine.begin() as db:
             for table in ("inv_stock_movements","inv_stock_balances","ops_document_items","ops_documents",
-                          "mst_branch_products","mst_products","mst_units","mst_categories","org_licenses","org_plans"):
+                          "org_devices","mst_branch_products","mst_products","mst_units","mst_categories","org_licenses","org_plans"):
                 db.execute(text(f"DELETE FROM {table}"))
         self.base = mysql_fixture.Phase0MysqlConcurrencyTests()
         self.base.setUp()
         with self.engine.begin() as db:
             db.execute(text("INSERT INTO org_plans VALUES(2,'diamond')"))
             db.execute(text("INSERT INTO org_licenses VALUES(1,7,11,2,'active')"))
+            db.execute(text("INSERT INTO org_devices VALUES(101,7,11,1),(102,7,11,1)"))
             db.execute(text("INSERT INTO mst_categories VALUES(1,'Fixture','active')"))
             db.execute(text("INSERT INTO mst_units VALUES(1,'kg',3,'active')"))
             db.execute(text("INSERT INTO mst_products VALUES(10,'P10','Product','goods',1,'123',1,1,'active'),(20,'P20','Other','goods',1,'234',1,1,'active')"))
