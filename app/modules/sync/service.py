@@ -33,7 +33,8 @@ SCOPE_SQL = text("""
 SELECT t.tenant_id,t.branch_id,t.tenant_name,t.branch_name,t.sync_revision,
        p.plan_code
 FROM org_tenants t
-JOIN org_licenses l ON l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
+JOIN org_devices d ON d.device_id=:did AND d.branch_id=t.branch_id AND d.tenant_id=t.tenant_id
+JOIN org_licenses l ON l.license_id=d.license_id AND l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
 JOIN org_plans p ON p.plan_id=l.plan_id
 WHERE t.tenant_id=:tid AND t.branch_id=:bid
   AND t.tenant_status='active' AND t.branch_status='active'
