@@ -108,7 +108,11 @@ class LicenseAndBranchInviteTests(unittest.TestCase):
         uid = int(approved['target_id'])
         self.assertEqual(approved['record']['status'], 'active')
         self.assertNotIn('password_hash', approved['record'])
-        self.assertNotIn('password', str(request))
+        # password_configured=True is non-secret metadata. Assert neither
+        # the actual credential nor an unredacted raw password field appears
+        # in any persisted approval/audit request.
+        self.assertNotIn(changes['password'], str(request))
+        self.assertNotIn("'password':", str(request))
         self.assertNotIn('_password_hash', str(request))
         with self.f.engine.connect() as db:
             row = db.execute(select(m.assignments).where(m.assignments.c.user_id == uid)).mappings().one()
