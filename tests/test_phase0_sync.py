@@ -244,6 +244,42 @@ class Phase0SyncTests(unittest.TestCase):
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_sync_operations")).scalar(), 0)
 
+    def test_07b_phase1_inventory_read_only_and_flag(self):
+        self.app.config["KALLAH_PHASE1_INVENTORY_READ_ENABLED"] = True
+        response = self.client.get(
+            "/api/v1/inventory/products?limit=1",
+            headers={"Authorization": "Bearer fake-unit-test"})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        data = response.get_json()["data"]
+        self.assertEqual(data["entity_type"], "branch_products")
+        self.assertEqual([v["product_id"] for v in data["products"]], [10])
+        self.assertTrue(data["has_more"])
+        next_page = self.client.get(
+            "/api/v1/inventory/products?limit=1&after_product_id=10",
+            headers={"Authorization": "Bearer fake-unit-test"})
+        self.assertEqual([v["product_id"] for v in
+            next_page.get_json()["data"]["products"]], [20])
+        self.assertNotIn("Other Shop", str(next_page.get_json()))
+        self.assertEqual(self.client.post(
+            "/api/v1/inventory/products", json={"product_name": "Fake"},
+            headers={"Authorization": "Bearer fake-unit-test"}).status_code, 405)
+
+        self.actor["role_code"] = "employee"
+        denied = self.client.get("/api/v1/inventory/products",
+            headers={"Authorization": "Bearer fake-unit-test"})
+        self.assertEqual(denied.status_code, 403)
+        self.actor["role_code"] = "owner"
+        self.app.config["KALLAH_PHASE1_INVENTORY_READ_ENABLED"] = False
+        disabled = self.client.get("/api/v1/inventory/products",
+            headers={"Authorization": "Bearer fake-unit-test"})
+        self.assertEqual(disabled.status_code, 503)
+        self.app.config["KALLAH_PHASE1_INVENTORY_READ_ENABLED"] = True
+        self.app.config["APP_ENV"] = "production"
+        self.app.config["TESTING"] = False
+        in_prod = self.client.get("/api/v1/inventory/products",
+            headers={"Authorization": "Bearer fake-unit-test"})
+        self.assertEqual(in_prod.status_code, 503)
+
     def test_07_reject_business_writes_and_invalid_envelopes(self):
         wrong = self.op()
         wrong["entity_type"] = "sale"

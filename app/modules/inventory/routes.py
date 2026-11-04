@@ -1,0 +1,32 @@
+"""Phase 1 M01: authorized branch inventory READ, no mutations."""
+from flask import Blueprint, g, request, current_app
+
+from app.core.errors import ApiError
+from app.core.response import success
+from app.core.security import require_authentication
+from app.modules.sync import service as sync_service
+
+blueprint = Blueprint("inventory", __name__)
+
+
+@blueprint.get("/inventory/products")
+@require_authentication
+def branch_products():
+    enabled = current_app.config.get("KALLAH_PHASE1_INVENTORY_READ_ENABLED", False)
+    environment = current_app.config.get("APP_ENV", "production")
+    if not enabled or not (
+        current_app.config.get("TESTING", False)
+        or environment in ("staging", "development")
+    ):
+        raise ApiError(503, "INVENTORY_READ_DISABLED",
+                       "Phase-1 inventory read is disabled on this server")
+    # Reuse the same strictly branch-scoped projection and owner
+    # authorization, but with a separately controlled read-only gate.
+    result = sync_service.bootstrap(
+        g.auth_session,
+        after_product_id=request.args.get("after_product_id", "0"),
+        limit=request.args.get("limit", "50"),
+        expected_revision=request.args.get("expected_revision"),
+        require_enabled=False,
+    )
+    return success(result)
