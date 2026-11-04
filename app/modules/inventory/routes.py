@@ -31,3 +31,17 @@ def branch_products():
         require_enabled=False,
     )
     return success(result)
+
+
+@blueprint.get("/inventory/stock/<int:product_id>")
+@require_authentication
+def stock_balance(product_id):
+    from .stock import read_stock
+    return success(read_stock(g.auth_session, product_id))
+
+
+@blueprint.post("/inventory/adjustments")
+@require_authentication
+def stock_adjustment():
+    from .stock import post_adjustment
+    return success(post_adjustment(g.auth_session, request.get_json(silent=True)))
