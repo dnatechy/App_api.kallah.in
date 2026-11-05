@@ -139,7 +139,8 @@ class DeviceQaPolicyTests(unittest.TestCase):
         # The parser accepts at the first check; authorization must reject an
         # expiry that occurs during SQL/lock wait rather than returning a grant.
         now = int(time.time())
-        with patch.object(pilot.time, 'time', side_effect=[now,self.policy['expires_at']]):
+        with patch.object(pilot, 'time') as clock:
+            clock.time.side_effect = [now,self.policy['expires_at']]
             self.assertFalse(self.legacy.allowed())
 
     def test_window_cannot_outlive_license_and_returned_permission_is_capped(self):

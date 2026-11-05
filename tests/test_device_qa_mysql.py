@@ -137,7 +137,7 @@ class DeviceQaMysqlTests(unittest.TestCase):
                 # approved numeric scope so the exact SQL is tested unchanged.
                 db.execute(text("UPDATE org_plans SET plan_code='fixture_diamond' WHERE plan_code='diamond'"))
                 db.execute(text("INSERT INTO org_plans(plan_id,plan_code,plan_name,device_limit) VALUES(3,'gold','QA Gold',1),(4,'diamond','QA Diamond',1)"))
-                db.execute(text("INSERT INTO org_tenants(branch_id,tenant_id,tenant_code,tenant_name,branch_code,branch_name) VALUES(2013,930105,'QA930105','Synthetic only','WR','QA')"))
+                db.execute(text("INSERT INTO org_tenants(branch_id,tenant_id,tenant_code,tenant_name,tenant_status,branch_code,branch_name) VALUES(2013,930105,'QA930105','Synthetic only','active','WR','QA')"))
                 db.execute(text("INSERT INTO org_users(user_id,tenant_id,email,password_hash) VALUES(2037,930105,'owner@qa.invalid','unused_fixture_hash')"))
                 db.execute(text("INSERT INTO org_user_branches(user_id,tenant_id,branch_id,role_code,access_from) VALUES(2037,930105,2013,'owner','2020-01-01')"))
                 db.execute(text("INSERT INTO org_licenses(license_id,tenant_id,branch_id,plan_id,activation_key_digest,status,valid_until) VALUES(2008,930105,2013,3,UNHEX(REPEAT('11',32)),'active','2027-11-05 17:48:29')"))
@@ -149,6 +149,7 @@ class DeviceQaMysqlTests(unittest.TestCase):
                 self.assertEqual(db.execute(rollback).rowcount,1)
                 self.assertEqual(db.execute(rollback).rowcount,0)
                 for deny,restore in [("UPDATE org_tenants SET branch_code='OTHER' WHERE branch_id=2013","UPDATE org_tenants SET branch_code='WR' WHERE branch_id=2013"),
+                                     ("UPDATE org_tenants SET tenant_status='pending' WHERE branch_id=2013","UPDATE org_tenants SET tenant_status='active' WHERE branch_id=2013"),
                                      ("UPDATE org_devices SET status='disabled' WHERE device_id=2005","UPDATE org_devices SET status='active' WHERE device_id=2005"),
                                      ("UPDATE org_user_branches SET role_code='manager' WHERE user_id=2037","UPDATE org_user_branches SET role_code='owner' WHERE user_id=2037")]:
                     db.execute(text(deny));self.assertEqual(db.execute(forward).rowcount,0);db.execute(text(restore))
