@@ -123,3 +123,18 @@ class Phase1WorkflowTests(unittest.TestCase):
         with self.engine.begin() as db:db.execute(text('UPDATE ops_sync_operations SET device_id=999'))
         denied=self.client.get('/api/v1/phase1/receipts/'+op['operation_id'],headers={'Authorization':'Bearer fixture'})
         self.assertEqual(denied.json['error']['code'],'RECEIPT_NOT_ALLOWED')
+
+    def test_manual_cash_idempotency_variance_and_closed_session_immutability(self):
+        cash=self.post(self.operation('cash_open',{'opening_paise':1000})).json['data']['entity_id']
+        for kind,amount in [('cash_manual_in',200),('cash_manual_out',50)]:
+            op=self.operation(kind,{'session_id':cash,'amount_paise':amount,'reason':'Synthetic QA reconciliation'})
+            self.assertEqual(self.post(op).status_code,200)
+            self.assertTrue(self.post(op).json['data']['replayed'])
+        close=self.operation('cash_close',{'session_id':cash,'counted_paise':1100})
+        self.assertEqual(self.post(close).status_code,200)
+        self.assertTrue(self.post(close).json['data']['replayed'])
+        state=self.state()['cash_sessions'][0]
+        self.assertEqual((state['expected_paise'],state['counted_paise'],state['variance_paise']),(1150,1100,-50))
+        denied=self.post(self.operation('cash_manual_out',{'session_id':cash,'amount_paise':1,'reason':'Closed session'}))
+        self.assertEqual(denied.json['error']['code'],'CASH_SESSION_CONFLICT')
+        with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),2)
