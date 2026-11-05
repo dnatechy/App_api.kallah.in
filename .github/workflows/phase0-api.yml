@@ -83,24 +83,6 @@ jobs:
           sha256sum -c "$RUNNER_TEMP/phase01-backup.sha256"
           docker exec "$CI_CONTAINER" "$CI_CLIENT" -uroot -pephemeral_ci_only -e 'CREATE DATABASE kallah_restore_ci'
           docker exec -i "$CI_CONTAINER" "$CI_CLIENT" -uroot -pephemeral_ci_only kallah_restore_ci < "$RUNNER_TEMP/phase01-backup.sql"
-          for database in kallah_phase0_ci kallah_restore_ci; do
-            docker exec "$CI_CONTAINER" "$CI_DUMP" -uroot -pephemeral_ci_only --single-transaction --quick --hex-blob --routines --events --triggers --compact --skip-comments --skip-dump-date --skip-extended-insert --order-by-primary --skip-add-drop-table --no-create-db "$database" > "$RUNNER_TEMP/$database-canonical.sql"
-          done
-          if ! cmp -s "$RUNNER_TEMP/kallah_phase0_ci-canonical.sql" "$RUNNER_TEMP/kallah_restore_ci-canonical.sql"; then
-            python - <<'PY'
-          import difflib,os,pathlib
-          root=pathlib.Path(os.environ['RUNNER_TEMP'])
-          first=(root/'kallah_phase0_ci-canonical.sql').read_text().splitlines()
-          second=(root/'kallah_restore_ci-canonical.sql').read_text().splitlines()
-          changed=list(difflib.unified_diff(first,second,n=0))
-          for line in changed[:80]:
-              if line.startswith(('---','+++','@@')): print(line)
-              elif line[:1] in '+-':
-                  value=line[1:].lstrip()
-                  if value.startswith(('INSERT','REPLACE')): print(line[0]+'[RECORD CONTENT WITHHELD]')
-                  elif len(line)<500: print(line)
-                  else: print(line[0]+'[LONG SQL WITHHELD]')
-          PY
-            exit 1
-          fi
+          printf '[client]\nhost=127.0.0.1\nport=3306\nuser=root\npassword=ephemeral_ci_only\n' > "$RUNNER_TEMP/verify-client.cnf"
+          python -m app.tools.verify_database_backup --source-cnf "$RUNNER_TEMP/verify-client.cnf" --source-database kallah_phase0_ci --restore-cnf "$RUNNER_TEMP/verify-client.cnf" --restore-database kallah_restore_ci
           echo 'DISPOSABLE_BACKUP_RESTORE_OK - not a live hosting backup'
