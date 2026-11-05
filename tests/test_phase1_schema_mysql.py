@@ -4,6 +4,9 @@ No hosting use. Refuses connections unless GitHub Actions + exact localhost DB.
 import os
 import re
 import unittest
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from app.core.errors import ApiError
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -105,3 +108,33 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),3)
             self.assertEqual(db.execute(text('SELECT count(*) FROM fin_expenses')).scalar(),0)
             self.assertEqual(db.execute(text("SELECT count(*) FROM fin_payments WHERE direction='out'")).scalar(),0)
+
+        def supplier_op(sequence, code, *, existing=None, name='Synthetic QA race'):
+            return {'operation_id':str(uuid4()),'local_sequence':sequence,'actor_user_id':31,
+                'action':'update' if existing else 'create','client_record_id':existing['client_record_id'] if existing else str(uuid4()),
+                'supplier_id':existing['supplier_id'] if existing else None,'expected_version':existing['record_version'] if existing else 0,
+                'fields':{**FIELDS,'supplier_code':code,'supplier_name':name}}
+        def race(actors, operations):
+            barrier=threading.Barrier(2)
+            def send(index):
+                with self.app.app_context():
+                    barrier.wait(timeout=15)
+                    try:return suppliers.post(actors[index],operations[index])
+                    except ApiError as error:return error.code
+            with ThreadPoolExecutor(max_workers=2) as pool:return list(pool.map(send,[0,1]))
+        with patch.object(sync,'get_engine',return_value=self.engine),self.app.app_context():
+            identical=supplier_op(100,'QA-RACE-RETRY')
+            result=race([actor,actor],[identical,identical])
+            self.assertEqual(sorted(r['replayed'] for r in result),[False,True])
+            result=race([actor,other],[supplier_op(101,'QA-RACE-CODE'),supplier_op(1,'QA-RACE-CODE')])
+            self.assertEqual(sum(isinstance(r,dict) for r in result),1)
+            self.assertIn('SUPPLIER_IDENTITY_CONFLICT',result)
+            original=suppliers.detail(actor,vendor['supplier_id'])['supplier']
+            result=race([actor,other],[supplier_op(102,original['supplier_code'],existing=original,name='QA first editor'),supplier_op(2,original['supplier_code'],existing=original,name='QA second editor')])
+            self.assertEqual(sum(isinstance(r,dict) for r in result),1)
+            self.assertIn('SUPPLIER_VERSION_CONFLICT',result)
+            self.assertEqual(suppliers.detail(actor,vendor['supplier_id'])['supplier']['record_version'],2)
+        with self.engine.connect() as db:
+            for code in ['QA-RACE-RETRY','QA-RACE-CODE']:
+                self.assertEqual(db.execute(text('SELECT count(*) FROM mst_suppliers WHERE tenant_id=7 AND supplier_code=:code'),{'code':code}).scalar(),1)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)
