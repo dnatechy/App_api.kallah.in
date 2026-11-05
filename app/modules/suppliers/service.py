@@ -143,3 +143,15 @@ def post(session, operation):
         db.execute(text("INSERT INTO ops_sync_changes(tenant_id,branch_id,change_seq,entity_type,entity_key,record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,'supplier',:entity,:version,'upsert',:opid)"),{**args,"change":change,"entity":str(sid),"version":version})
         db.execute(text("INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq) VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,'supplier',:entity,:action,'applied','SUPPLIER_SAVED',:entity,:change)"),{**args,"digest":digest,"entity":str(sid),"action":action,"change":change})
     return {"operation_id":opid,"supplier_id":int(sid),"status":"applied","change_seq":change,"replayed":False}
+
+
+def lookup_receipt(session,operation_id):
+    opid=sync._uuid(operation_id);engine=sync.get_engine()
+    with write_transaction(engine) as db:
+        scope,_=require_feature(db,session,"supplier.manage")
+        sync._branch(db,scope,lock=True,engine=engine)
+        row=db.execute(text("SELECT user_id,device_id,result_code,result_entity_key,last_change_seq FROM ops_sync_operations WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid"),{**scope,"opid":opid}).mappings().first()
+        if row is None:raise ApiError(404,"SUPPLIER_RECEIPT_NOT_FOUND","No committed supplier receipt exists")
+        if row["user_id"]!=scope["uid"] or row["device_id"]!=scope["did"] or row["result_code"]!="SUPPLIER_SAVED":
+            raise ApiError(403,"RECEIPT_NOT_ALLOWED","Receipt belongs to a different actor or device")
+        return {"operation_id":opid,"supplier_id":int(row["result_entity_key"]),"change_seq":int(row["last_change_seq"]),"status":"applied","replayed":True}

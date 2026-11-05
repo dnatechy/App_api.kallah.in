@@ -216,3 +216,18 @@ def cash_action(db,scope,opid,kind,payload):
             raise ApiError(400,"INVALID_OPERATION","Cash amount and reason required")
         db.execute(text("INSERT INTO fin_cash_entries(session_id,tenant_id,branch_id,entry_key,entry_kind,direction,amount,entered_by_user_id,note) VALUES(:sid,:tid,:bid,:opid,:kind,:direction,:amount,:uid,:note)"),{**scope,"sid":row["session_id"],"opid":opid,"kind":"manual_in" if kind=="cash_manual_in" else "manual_out","direction":"in" if kind=="cash_manual_in" else "out","amount":money(integer(payload["amount_paise"],"amount_paise",zero=False)),"note":payload["reason"]})
     return row["session_id"]
+
+
+def lookup_receipt(session,operation_id):
+    opid=sync._uuid(operation_id)
+    engine=sync.get_engine()
+    with write_transaction(engine) as db:
+        scope,_=require_feature(db,session,"sales.view",qa=True)
+        require_feature(db,session,"purchase.view",qa=True)
+        require_feature(db,session,"cash.view",qa=True)
+        sync._branch(db,scope,lock=True,engine=engine)
+        row=db.execute(text("SELECT user_id,device_id,result_code,result_entity_key,last_change_seq FROM ops_sync_operations WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid"),{**scope,"opid":opid}).mappings().first()
+        if row is None:raise ApiError(404,"QA_RECEIPT_NOT_FOUND","No committed receipt exists for this operation")
+        if row["user_id"]!=scope["uid"] or row["device_id"]!=scope["did"] or row["result_code"] not in ("QA_POSTED","QA_UPI_PENDING"):
+            raise ApiError(403,"RECEIPT_NOT_ALLOWED","Receipt belongs to a different actor or device")
+        return receipt(opid,row["result_entity_key"],row["last_change_seq"],row["result_code"]=="QA_UPI_PENDING",True)

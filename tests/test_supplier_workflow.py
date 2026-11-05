@@ -105,3 +105,17 @@ class SupplierWorkflowTests(unittest.TestCase):
             self.assertEqual(db.execute(text('SELECT count(*) FROM mst_suppliers')).scalar(),0)
             self.assertEqual(db.execute(text('SELECT count(*) FROM ops_sync_changes')).scalar(),0)
             self.assertEqual(db.execute(text('SELECT sync_revision FROM org_tenants WHERE branch_id=11')).scalar(),0)
+
+
+    def test_committed_supplier_receipt_can_be_reconciled_without_new_write(self):
+        op=self.op();first=self.post(op).json['data']
+        response=self.client.get('/api/v1/suppliers/receipts/'+op['operation_id'],headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertEqual(response.json['data']['supplier_id'],first['supplier_id'])
+        with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM mst_suppliers')).scalar(),1)
+
+        missing=self.client.get('/api/v1/suppliers/receipts/'+str(uuid4()),headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(missing.json['error']['code'],'SUPPLIER_RECEIPT_NOT_FOUND')
+        with self.engine.begin() as db:db.execute(text('UPDATE ops_sync_operations SET user_id=999'))
+        denied=self.client.get('/api/v1/suppliers/receipts/'+op['operation_id'],headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(denied.json['error']['code'],'RECEIPT_NOT_ALLOWED')

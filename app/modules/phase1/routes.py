@@ -13,3 +13,7 @@ def operation(): return success(service.post(g.auth_session,request.get_json(sil
 @blueprint.get("/phase1/documents/<int:document_id>")
 @require_authentication
 def document(document_id): return success(service.detail(g.auth_session,document_id))
+
+@blueprint.get("/phase1/receipts/<operation_id>")
+@require_authentication
+def receipt(operation_id):return success(service.lookup_receipt(g.auth_session,operation_id))

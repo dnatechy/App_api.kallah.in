@@ -21,3 +21,7 @@ def supplier_operation():
 @require_authentication
 def supplier_detail(supplier_id):
     return success(service.detail(g.auth_session,supplier_id))
+
+@blueprint.get("/suppliers/receipts/<operation_id>")
+@require_authentication
+def receipt(operation_id):return success(service.lookup_receipt(g.auth_session,operation_id))

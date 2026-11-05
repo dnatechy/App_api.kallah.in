@@ -103,3 +103,18 @@ class Phase1WorkflowTests(unittest.TestCase):
         with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_sessions')).scalar(),0)
         self.app.config['APP_ENV']='production'
         self.assertEqual(self.post(op).json['error']['code'],'SUPPLIER_DISABLED')
+
+
+    def test_receipt_reconciliation_is_scoped_and_read_only(self):
+        op=self.operation('cash_open',{'opening_paise':100})
+        first=self.post(op).json['data']
+        response=self.client.get('/api/v1/phase1/receipts/'+op['operation_id'],headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertEqual(response.json['data']['entity_id'],first['entity_id'])
+        absent=self.client.get('/api/v1/phase1/receipts/'+str(uuid4()),headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(absent.json['error']['code'],'QA_RECEIPT_NOT_FOUND')
+        with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_sessions')).scalar(),1)
+
+        with self.engine.begin() as db:db.execute(text('UPDATE ops_sync_operations SET device_id=999'))
+        denied=self.client.get('/api/v1/phase1/receipts/'+op['operation_id'],headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(denied.json['error']['code'],'RECEIPT_NOT_ALLOWED')
