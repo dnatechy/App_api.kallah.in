@@ -112,3 +112,14 @@ class StockMysqlTests(unittest.TestCase):
                 service.bootstrap(self.actor(101),after_product_id=10,limit=1,
                     expected_revision=0,expected_catalog_snapshot=first['catalog_snapshot'])
             self.assertEqual(result.exception.code,'REBOOTSTRAP_REQUIRED')
+
+
+    def test_second_device_pull_after_stock_post_on_mysql(self):
+        with self.app.app_context():
+            operation = self.operation()
+            posted = stock.post_adjustment(self.actor(101), operation)
+            pulled = service.pull(self.actor(102))
+            self.assertEqual(pulled["next_cursor"], posted["change_seq"])
+            self.assertEqual(pulled["changes"][0]["entity_type"], "stock_balance")
+            self.assertEqual(pulled["changes"][0]["origin_operation_id"], operation["operation_id"])
+            self.assertEqual(stock.read_stock(self.actor(102), 10)["on_hand_qty"], "0.125")

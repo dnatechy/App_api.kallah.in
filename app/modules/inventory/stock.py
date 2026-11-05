@@ -46,7 +46,7 @@ def policy_actor(session):
     return actor
 
 
-def _product(db, scope, product_id):
+def _product(db, scope, product_id, *, require_stock=True):
     row = db.execute(text("""
         SELECT p.product_id,p.product_name,p.track_stock,u.unit_symbol,u.quantity_decimals,
                pl.plan_code
@@ -63,7 +63,7 @@ def _product(db, scope, product_id):
     """), {**scope, "pid": product_id}).mappings().first()
     if row is None:
         raise ApiError(404, "PRODUCT_UNAVAILABLE", "Branch product unavailable")
-    if row["plan_code"] != "diamond" or not row["track_stock"]:
+    if row["plan_code"] != "diamond" or (require_stock and not row["track_stock"]):
         raise ApiError(403, "STOCK_NOT_ALLOWED", "Plan or product does not allow this adjustment")
     if type(row["quantity_decimals"]) is not int or not 0 <= row["quantity_decimals"] <= 3:
         raise ApiError(409, "UNIT_UNSUPPORTED", "Unit precision requires review")

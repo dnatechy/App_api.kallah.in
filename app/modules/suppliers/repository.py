@@ -12,7 +12,7 @@ from app.modules.sync import service as sync
 
 MAX_AUTHORIZED_SUPPLIERS = 1000
 FIELDS = ("supplier_id", "tenant_id", "supplier_code", "supplier_name", "contact_name",
-          "phone_e164", "email", "address_line", "gstin", "status", "record_version")
+          "phone_e164", "email", "address_line", "gstin", "status", "record_version", "client_record_id")
 
 
 def read_suppliers(db, session, *, authorized_supplier_ids, search="", status=None,

@@ -1,0 +1,105 @@
+"""Approved zero-tax QA flow against real routes and isolated SQL transactions."""
+import unittest
+from uuid import uuid4
+from sqlalchemy import text,event
+import test_supplier_workflow as auth_fixture
+from app.modules.phase1 import service
+from app.modules.inventory import stock
+from app.modules.sync import service as sync
+
+DDL=[
+"""CREATE TABLE ops_documents(document_id INTEGER PRIMARY KEY AUTOINCREMENT,tenant_id BIGINT,branch_id BIGINT,doc_type VARCHAR(24),doc_number VARCHAR(50),request_key VARCHAR(80),doc_status VARCHAR(24),supplier_id BIGINT,customer_id BIGINT,created_by_user_id BIGINT,document_note VARCHAR(255),subtotal_amount DECIMAL(14,2) DEFAULT 0,grand_total_amount DECIMAL(14,2) DEFAULT 0,posted_at DATETIME,UNIQUE(branch_id,doc_number),UNIQUE(branch_id,request_key))""",
+"""CREATE TABLE ops_document_items(line_id INTEGER PRIMARY KEY AUTOINCREMENT,document_id BIGINT,tenant_id BIGINT,branch_id BIGINT,line_number INT,product_id BIGINT,product_name_snapshot VARCHAR(180),unit_symbol_snapshot VARCHAR(16),quantity DECIMAL(14,3),unit_price DECIMAL(14,2),line_subtotal DECIMAL(14,2),line_total DECIMAL(14,2),UNIQUE(document_id,line_number))""",
+"""CREATE TABLE inv_stock_movements(movement_id INTEGER PRIMARY KEY AUTOINCREMENT,document_id BIGINT,document_line_id BIGINT,tenant_id BIGINT,branch_id BIGINT,product_id BIGINT,movement_type VARCHAR(24),quantity_change DECIMAL(14,3),UNIQUE(document_line_id,branch_id,movement_type))""",
+"""CREATE TABLE inv_stock_balances(tenant_id BIGINT,branch_id BIGINT,product_id BIGINT,on_hand_qty DECIMAL(14,3),balance_version BIGINT,PRIMARY KEY(branch_id,product_id))""",
+"""CREATE TABLE fin_payments(payment_id INTEGER PRIMARY KEY AUTOINCREMENT,document_id BIGINT,tenant_id BIGINT,branch_id BIGINT,payment_request_key VARCHAR(80),direction VARCHAR(8),payment_method VARCHAR(16),payment_status VARCHAR(16),amount DECIMAL(14,2),confirmed_at DATETIME,UNIQUE(branch_id,payment_request_key))""",
+"""CREATE TABLE fin_cash_sessions(session_id INTEGER PRIMARY KEY AUTOINCREMENT,tenant_id BIGINT,branch_id BIGINT,drawer_code VARCHAR(40),opened_by_user_id BIGINT,closed_by_user_id BIGINT,opening_amount DECIMAL(14,2),counted_close_amount DECIMAL(14,2),session_status VARCHAR(16) DEFAULT 'open',closed_at DATETIME)""",
+"""CREATE TABLE fin_cash_entries(cash_entry_id INTEGER PRIMARY KEY AUTOINCREMENT,session_id BIGINT,tenant_id BIGINT,branch_id BIGINT,entry_key VARCHAR(80),entry_kind VARCHAR(16),direction VARCHAR(8),amount DECIMAL(14,2),source_payment_id BIGINT,entered_by_user_id BIGINT,note VARCHAR(255),UNIQUE(branch_id,entry_key),UNIQUE(source_payment_id))""",
+"""CREATE TABLE mst_customers(customer_id BIGINT PRIMARY KEY,tenant_id BIGINT,branch_id BIGINT,status VARCHAR(16))"""]
+FEATURES=['sales.view','sales.create','purchase.view','purchase.create','purchase.approve','cash.view','cash.manage','customer.view']
+
+class Phase1WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.base=auth_fixture.SupplierWorkflowTests();self.base.setUp()
+        self.app,self.engine,self.client=self.base.app,self.base.engine,self.base.client
+        self.app.config.update(KALLAH_PHASE1_QA_ENABLED=True,KALLAH_PHASE1_STOCK_ENABLED=True)
+        self.sequence=0
+        with self.engine.begin() as db:
+            for ddl in DDL: db.execute(text(ddl))
+            for i,feature in enumerate(FEATURES,200):
+                db.execute(text("INSERT INTO org_features VALUES(:i,:feature,'active',0)"),{"i":i,"feature":feature})
+                db.execute(text("INSERT INTO org_plan_entitlements VALUES(2,:i,1)"),{"i":i})
+            db.execute(text("INSERT INTO inv_stock_balances VALUES(7,11,10,0,0)"))
+    def tearDown(self):self.base.tearDown()
+    def operation(self,kind,payload,**extra):
+        self.sequence+=1
+        return {"operation_id":str(uuid4()),"local_sequence":self.sequence,"actor_user_id":31,"kind":kind,"payload":payload,**extra}
+    def post(self,op):return self.client.post('/api/v1/phase1/operations',json=op,headers={"Authorization":"Bearer fixture"})
+    def state(self):
+        response=self.client.get('/api/v1/phase1/state',headers={"Authorization":"Bearer fixture"})
+        self.assertEqual(response.status_code,200,response.json)
+        return response.json['data']
+    def lines(self,qty,version,price=1200):
+        return [{"product_id":10,"quantity":qty,"unit_price_paise":price,"expected_balance_version":version}]
+    def receive(self):
+        supplier=self.base.post(self.base.op()).json['data']['supplier_id']
+        self.sequence=1 # Supplier used shared device sequence1.
+        operation=self.operation('purchase_receipt',{"supplier_id":supplier,"invoice":"QA-001","lines":self.lines('2',0)})
+        result=self.post(operation)
+        self.assertEqual(result.status_code,200,result.json)
+        self.assertTrue(self.post(operation).json['data']['replayed'])
+        return operation
+    def test_supplier_receipt_cash_sale_upi_pending_cash_close_and_two_device_pull(self):
+        self.receive()
+        opening=self.operation('cash_open',{"opening_paise":10000})
+        cash=self.post(opening).json['data']['entity_id']
+        sale=self.operation('sale_cash',{"lines":self.lines('1',1),"cash_session_id":cash,"customer_id":None})
+        result=self.post(sale);self.assertEqual(result.status_code,200,result.json)
+        self.assertTrue(self.post(sale).json['data']['replayed'])
+        upi=self.operation('sale_upi_pending',{"lines":self.lines('1',2),"cash_session_id":None,"customer_id":None})
+        result=self.post(upi);self.assertEqual(result.status_code,200,result.json)
+        self.assertEqual(result.json['data']['status'],'upi_pending')
+        state=self.state()
+        self.assertEqual(state['cash_sessions'][0]['expected_paise'],11200)
+        self.assertEqual(state['documents'][0]['status'],'draft')
+        self.assertEqual(state['documents'][0]['payments'][0]['status'],'pending')
+        close=self.operation('cash_close',{"session_id":cash,"counted_paise":11100})
+        self.assertEqual(self.post(close).status_code,200)
+        self.assertTrue(self.post(close).json['data']['replayed'])
+        self.assertEqual(self.state()['cash_sessions'][0]['variance_paise'],-100)
+        with self.app.app_context():
+            self.assertEqual(stock.read_stock(auth_fixture.ACTOR,10)['on_hand_qty'],'1.000')
+            changes=sync.pull(auth_fixture.ACTOR)['changes']
+            self.assertIn('phase1_document',{r['entity_type'] for r in changes})
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_payments')).scalar(),2)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),1)
+            self.assertEqual(db.execute(text("SELECT count(*) FROM fin_payments WHERE direction='out'")).scalar(),0)
+
+    def test_duplicate_invoice_stale_negative_and_float_money_reject_without_effects(self):
+        received=self.receive()
+        duplicate=self.operation('purchase_receipt',received['payload'])
+        self.assertEqual(self.post(duplicate).json['error']['code'],'DUPLICATE_INVOICE')
+        cash=self.post(self.operation('cash_open',{"opening_paise":0})).json['data']['entity_id']
+        for qty,version,code in [('1',0,'STOCK_VERSION_CONFLICT'),('3',1,'NEGATIVE_STOCK_BLOCKED')]:
+            result=self.post(self.operation('sale_cash',{"lines":self.lines(qty,version),"cash_session_id":cash,"customer_id":None}))
+            self.assertEqual(result.json['error']['code'],code,result.json)
+        self.assertEqual(self.post(self.operation('cash_manual_in',{"session_id":cash,"amount_paise":1.5,"reason":"bad"})).json['error']['code'],'INVALID_AMOUNT')
+        with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM ops_documents')).scalar(),1)
+
+    def test_actual_entitlement_original_actor_production_and_rollback(self):
+        op=self.operation('cash_open',{"opening_paise":100})
+        self.assertEqual(self.post({**op,'actor_user_id':32}).json['error']['code'],'ORIGINAL_ACTOR_REQUIRED')
+        with self.engine.begin() as db:db.execute(text("UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=206"))
+        self.assertEqual(self.post(op).json['error']['code'],'SUPPLIER_NOT_ALLOWED')
+        with self.engine.begin() as db:db.execute(text("UPDATE org_plan_entitlements SET is_enabled=1"))
+        def fail(conn,clause,*args):
+            if str(clause).startswith('INSERT INTO ops_sync_operations'):raise RuntimeError('Synthetic commit boundary')
+        event.listen(self.engine,'before_execute',fail)
+        try:
+            with self.app.app_context(),self.assertRaises(RuntimeError):service.post(auth_fixture.ACTOR,op)
+        finally:event.remove(self.engine,'before_execute',fail)
+        with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_sessions')).scalar(),0)
+        self.app.config['APP_ENV']='production'
+        self.assertEqual(self.post(op).json['error']['code'],'SUPPLIER_DISABLED')

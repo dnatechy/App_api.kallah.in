@@ -9,9 +9,9 @@ SCHEMA = """CREATE TABLE mst_suppliers (
  supplier_id BIGINT PRIMARY KEY, tenant_id BIGINT NOT NULL,
  supplier_code VARCHAR(50) NOT NULL,supplier_name VARCHAR(140) NOT NULL,
  contact_name VARCHAR(120),phone_e164 VARCHAR(20),email VARCHAR(191),
- address_line VARCHAR(255),gstin VARCHAR(15),status VARCHAR(16),record_version BIGINT NOT NULL
+ address_line VARCHAR(255),gstin VARCHAR(15),status VARCHAR(16),record_version BIGINT NOT NULL,client_record_id CHAR(36)
 )"""
-ROWS = """INSERT INTO mst_suppliers VALUES
+ROWS = """INSERT INTO mst_suppliers (supplier_id,tenant_id,supplier_code,supplier_name,contact_name,phone_e164,email,address_line,gstin,status,record_version) VALUES
  (1,7,'S1','Tea 100%_!','Person',NULL,NULL,NULL,NULL,'active',1),
  (2,7,'S2','Other branch private',NULL,NULL,NULL,NULL,NULL,'active',1),
  (3,7,'S3','Historical',NULL,NULL,NULL,NULL,NULL,'deleted',2),

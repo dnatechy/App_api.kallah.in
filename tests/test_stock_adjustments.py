@@ -108,6 +108,41 @@ class StockAdjustmentTests(unittest.TestCase):
         self.app.config["KALLAH_STOCK_ADJUSTMENT_POLICY"] = POLICY
         self.code("STOCK_DISABLED", lambda: self.post(self.op()))
 
+    def test_second_device_pulls_posted_stock_and_applies_staging_plan_gate(self):
+        from app.modules.sync import service
+        operation = self.op()
+        receipt = self.post(operation)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,1)"))
+        with self.app.app_context():
+            page = service.pull({**ACTOR, "device_id": 22})
+            self.assertEqual(page["next_cursor"], receipt["change_seq"])
+            self.assertEqual(page["changes"][0]["entity_type"], "stock_balance")
+            self.assertEqual(page["changes"][0]["origin_operation_id"], operation["operation_id"])
+            self.assertEqual(service.pull(ACTOR, cursor=page["next_cursor"])["changes"], [])
+            self.app.config["KALLAH_PHASE1_STOCK_ENABLED"] = False
+            self.code("STOCK_DISABLED", lambda: service.pull(ACTOR))
+            self.app.config["KALLAH_PHASE1_STOCK_ENABLED"] = True
+            with self.engine.begin() as db:
+                db.execute(text("INSERT INTO org_plans VALUES(3,'silver')"))
+                db.execute(text("INSERT INTO org_licenses VALUES(3,7,11,3,'active')"))
+                db.execute(text("UPDATE org_devices SET license_id=3 WHERE device_id=22"))
+            self.code("STOCK_NOT_ALLOWED", lambda: service.pull({**ACTOR, "device_id":22}))
+
+    def test_pull_rejects_internal_and_empty_history_gaps(self):
+        from app.modules.sync import service
+        self.post(self.op())
+        self.post(self.op(local_sequence=2, expected_balance_version=1))
+        self.post(self.op(local_sequence=3, expected_balance_version=2))
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM ops_sync_changes WHERE change_seq=2"))
+        with self.app.app_context():
+            self.code("REBOOTSTRAP_REQUIRED", lambda: service.pull(ACTOR))
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM ops_sync_changes"))
+        with self.app.app_context():
+            self.code("REBOOTSTRAP_REQUIRED", lambda: service.pull(ACTOR))
+
     def test_exact_depletion_to_zero_and_negative_rejection_preserve_ledger(self):
         self.post(self.op())
         self.post(self.op(local_sequence=2, expected_balance_version=1, quantity_change="-0.125"))

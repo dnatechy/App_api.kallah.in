@@ -1,0 +1,15 @@
+from flask import Blueprint,g,request
+from app.core.security import require_authentication
+from app.core.response import success
+from . import service
+blueprint=Blueprint("phase1_qa",__name__)
+@blueprint.get("/phase1/state")
+@require_authentication
+def state(): return success(service.read_state(g.auth_session))
+@blueprint.post("/phase1/operations")
+@require_authentication
+def operation(): return success(service.post(g.auth_session,request.get_json(silent=True)))
+
+@blueprint.get("/phase1/documents/<int:document_id>")
+@require_authentication
+def document(document_id): return success(service.detail(g.auth_session,document_id))
