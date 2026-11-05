@@ -1,4 +1,4 @@
-﻿"""Read-only isolated staging target and unauthenticated HTTP preflight.
+"""Read-only isolated staging target and unauthenticated HTTP preflight.
 
 Does not deploy, restart, connect to SQL, issue credentials or change flags.
 Existing activation/Phase0/Phase1 metadata checks must also pass separately.
@@ -109,13 +109,27 @@ def main(argv=None):
     for name in ('expected-root', 'expected-venv', 'expected-sha', 'expected-database', 'expected-r2-bucket', 'url'):
         parser.add_argument('--' + name, required=True)
     args = parser.parse_args(argv)
+    stage = 'TARGET'
+    safe_categories = {
+        'ISOLATED_HTTPS_TARGET_REQUIRED', 'ISOLATED_CHECKOUT_REQUIRED',
+        'ISOLATED_VIRTUALENV_REQUIRED', 'EXACT_REVIEWED_SHA_REQUIRED',
+        'CLEAN_REVIEWED_DEVELOPMENT_CHECKOUT_REQUIRED', 'ISOLATED_QA_CONFIGURATION_REQUIRED',
+        'ISOLATED_DATABASE_REQUIRED', 'ISOLATED_R2_BUCKET_REQUIRED',
+        'HTTP_RESPONSE_TOO_LARGE', 'HTTP_EXPECTATION_FAILED',
+    }
     try:
         validate_url(args.url)  # Refuse production BEFORE any network access.
+        stage = 'LOCAL'
         validate_local(args)
         print('CHECK isolated source, virtualenv and configuration OK (values hidden)')
+        stage = 'HTTP'
         check_http(args.url)
-    except Exception:
-        print('STAGING_PREFLIGHT_FAILED: inspect target/source/virtualenv/configuration/TLS/route availability privately; no response or secret printed.')
+    except Exception as error:
+        # Only our fixed labels can cross the operator boundary. Never stringify
+        # unexpected exceptions: drivers/HTTP libraries may embed credentials.
+        category = str(error) if type(error) is ValueError and str(error) in safe_categories else stage + '_CHECK_UNAVAILABLE'
+        print('STAGING_PREFLIGHT_FAILED category=' + category + ' stage=' + stage)
+        print('Inspect target/source/virtualenv/configuration/TLS/route availability privately; no response or secret printed.')
         return 2
     print('STAGING_ROUTE_PREFLIGHT_READY: no writes. Backup, real activation, authorization and two-device acceptance still required.')
     return 0

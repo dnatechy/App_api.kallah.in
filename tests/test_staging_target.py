@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import contextlib
 import io
 import os
@@ -55,6 +55,8 @@ class StagingTargetTests(unittest.TestCase):
         with patch.object(tool,'validate_local',side_effect=RuntimeError('PRIVATE_CONNECTION_STRING')),contextlib.redirect_stdout(output):
             self.assertEqual(tool.main(argv),2)
         self.assertNotIn('PRIVATE_CONNECTION_STRING',output.getvalue())
+        self.assertIn('category=ISOLATED_HTTPS_TARGET_REQUIRED stage=TARGET',output.getvalue())
+        self.assertIn('category=LOCAL_CHECK_UNAVAILABLE stage=LOCAL',output.getvalue())
 
     def test_matching_checkout_prefix_and_private_settings(self):
         root=Path(tool.__file__).resolve().parents[2]
