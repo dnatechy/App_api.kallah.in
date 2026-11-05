@@ -16,7 +16,7 @@ DDL=[
 """CREATE TABLE fin_cash_sessions(session_id INTEGER PRIMARY KEY AUTOINCREMENT,tenant_id BIGINT,branch_id BIGINT,drawer_code VARCHAR(40),opened_by_user_id BIGINT,closed_by_user_id BIGINT,opening_amount DECIMAL(14,2),counted_close_amount DECIMAL(14,2),session_status VARCHAR(16) DEFAULT 'open',closed_at DATETIME)""",
 """CREATE TABLE fin_cash_entries(cash_entry_id INTEGER PRIMARY KEY AUTOINCREMENT,session_id BIGINT,tenant_id BIGINT,branch_id BIGINT,entry_key VARCHAR(80),entry_kind VARCHAR(16),direction VARCHAR(8),amount DECIMAL(14,2),source_payment_id BIGINT,entered_by_user_id BIGINT,note VARCHAR(255),UNIQUE(branch_id,entry_key),UNIQUE(source_payment_id))""",
 """CREATE TABLE mst_customers(customer_id BIGINT PRIMARY KEY,tenant_id BIGINT,branch_id BIGINT,status VARCHAR(16))"""]
-FEATURES=['sales.view','sales.create','purchase.view','purchase.create','purchase.approve','cash.view','cash.manage','customer.view']
+FEATURES=['sales.view','sales.create','purchase.view','purchase.create','purchase.approve','cash.view','cash.manage','customer.view','inventory.view','inventory.manage']
 
 class Phase1WorkflowTests(unittest.TestCase):
     def setUp(self):
@@ -233,3 +233,33 @@ class Phase1WorkflowTests(unittest.TestCase):
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),1)
             self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),0)
+
+    def test_branch_price_availability_is_versioned_idempotent_and_never_edits_global_product(self):
+        self.receive()
+        cash=self.post(self.operation('cash_open',{'opening_paise':1000})).json['data']['entity_id']
+        payload={'product_id':10,'selling_price_paise':1250,'is_available':False,'expected_record_version':1}
+        op=self.operation('branch_product_update',payload)
+        self.assertEqual(self.post(op).status_code,200)
+        self.assertTrue(self.post(op).json['data']['replayed'])
+        headers={'Authorization':'Bearer fixture'}
+        product=self.client.get('/api/v1/phase1/branch-products/10',headers=headers).json['data']
+        self.assertEqual((product['selling_price_paise'],product['is_available'],product['record_version']),(1250,False,2))
+        stale=self.post(self.operation('branch_product_update',payload))
+        self.assertEqual(stale.json['error']['code'],'BRANCH_PRODUCT_VERSION_CONFLICT')
+        self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'expected_record_version':2,'product_name':'Do not mutate global'})).status_code,400)
+        self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'expected_record_version':2,'selling_price_paise':1.5})).status_code,400)
+        self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'expected_record_version':2,'is_available':1})).status_code,400)
+        self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'product_id':999})).status_code,404)
+        sale={'lines':self.lines('1',1),'cash_session_id':cash,'customer_id':None}
+        self.assertEqual(self.post(self.operation('sale_cash',sale)).json['error']['code'],'PRICE_CHANGED')
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT product_name FROM mst_products WHERE product_id=10')).scalar(),'Tea')
+            self.assertEqual(db.execute(text('SELECT count(*) FROM ops_documents')).scalar(),1)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),1)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),0)
+        self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'expected_record_version':2,'is_available':True})).status_code,200)
+        self.assertEqual(self.post(self.operation('sale_cash',{**sale,'lines':self.lines('1',1,1250)})).status_code,200)
+        with self.app.app_context():self.assertIn('branch_product',{r['entity_type'] for r in sync.pull(auth_fixture.ACTOR)['changes']})
+        with self.engine.begin() as db:db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=209'))
+        self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'expected_record_version':3})).status_code,403)
+        self.assertEqual(self.client.get('/api/v1/phase1/branch-products/10',headers=headers).status_code,200)

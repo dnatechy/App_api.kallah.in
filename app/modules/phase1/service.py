@@ -14,7 +14,7 @@ from app.modules.suppliers.access import require_feature, write_transaction
 
 MAX_PAISE=99999999999999
 KINDS={"purchase_receipt":"purchase.approve","sale_cash":"sales.create","sale_upi_pending":"sales.create",
-       "cash_open":"cash.manage","cash_close":"cash.manage","cash_manual_in":"cash.manage","cash_manual_out":"cash.manage"}
+       "cash_open":"cash.manage","cash_close":"cash.manage","cash_manual_in":"cash.manage","cash_manual_out":"cash.manage","branch_product_update":"inventory.manage"}
 
 
 def integer(value,name,zero=True):
@@ -115,7 +115,19 @@ def post(session,operation):
         if sync._row(db,sync.SEQUENCE_SQL,args): raise ApiError(409,"SEQUENCE_CONFLICT","Device sequence already used")
         events=[]
         pending=kind=="sale_upi_pending"
-        if kind.startswith("cash_"):
+        if kind=="branch_product_update":
+            if set(payload)!={"product_id","selling_price_paise","is_available","expected_record_version"} or type(payload["is_available"]) is not bool:
+                raise ApiError(400,"INVALID_OPERATION","Exact branch price and availability required")
+            entity=sync._positive(payload["product_id"],"product_id")
+            stock._product(db,scope,entity,require_stock=False)
+            row=db.execute(text("SELECT record_version FROM mst_branch_products WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"),{**scope,"pid":entity}).mappings().first()
+            expected=sync._positive(payload["expected_record_version"],"expected_record_version")
+            if row is None or int(row["record_version"])!=expected:
+                raise ApiError(409,"BRANCH_PRODUCT_VERSION_CONFLICT","Branch price changed; review current values")
+            price=integer(payload["selling_price_paise"],"selling_price_paise")
+            db.execute(text("UPDATE mst_branch_products SET selling_price=:price,is_available=:available,record_version=record_version+1 WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"),{**scope,"pid":entity,"price":money(price),"available":payload["is_available"]})
+            events.append(("branch_product",str(entity),expected+1))
+        elif kind.startswith("cash_"):
             entity=cash_action(db,scope,opid,kind,payload)
             events.append(("cash_session",str(entity),1))
         else:
@@ -193,7 +205,7 @@ def post(session,operation):
             db.execute(text("INSERT INTO ops_sync_changes(tenant_id,branch_id,change_seq,entity_type,entity_key,record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,:type,:entity,:version,'upsert',:opid)"),{**args,"change":change,"type":event_type,"entity":event_id,"version":version})
         db.execute(text("UPDATE org_tenants SET sync_revision=:change WHERE tenant_id=:tid AND branch_id=:bid"),{**scope,"change":change})
         code="QA_UPI_PENDING" if pending else "QA_POSTED"
-        db.execute(text("INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq) VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,'phase1_document',:entity,:kind,'applied',:code,:entity,:change)"),{**args,"digest":digest,"entity":str(entity),"kind":"post","code":code,"change":change})
+        db.execute(text("INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq) VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:entity_type,:entity,:kind,'applied',:code,:entity,:change)"),{**args,"digest":digest,"entity":str(entity),"entity_type":"branch_product" if kind=="branch_product_update" else "phase1_document","kind":"update" if kind=="branch_product_update" else "post","code":code,"change":change})
     return receipt(opid,entity,change,pending,False)
 
 
@@ -310,3 +322,15 @@ def document_history(session, kind, *, before_document_id=0, limit=50, supplier_
             "plan":actor["plan_code"],"qa_contract":"owner_diamond_zero_tax_v1","kind":kind,"supplier_id":supplier,
             "documents":documents,"revision":current,"before_document_id":before,
             "next_before_document_id":documents[-1]["document_id"] if documents else before,"has_more":len(rows)>size}
+
+
+def branch_product_detail(session, product_id):
+    pid=sync._positive(product_id,"product_id")
+    with sync.get_engine().connect() as db:
+        scope,actor=require_feature(db,session,"inventory.view",qa=True)
+        stock._product(db,scope,pid,require_stock=False)
+        row=db.execute(text("SELECT selling_price,is_available,record_version FROM mst_branch_products WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"),{**scope,"pid":pid}).mappings().first()
+        if row is None:raise ApiError(404,"PRODUCT_UNAVAILABLE","Product outside this branch")
+        return {"tenant_id":scope["tid"],"branch_id":scope["bid"],"device_id":scope["did"],"user_id":scope["uid"],
+            "product_id":pid,"selling_price_paise":None if row["selling_price"] is None else paise(row["selling_price"]),
+            "is_available":bool(row["is_available"]),"record_version":int(row["record_version"])}

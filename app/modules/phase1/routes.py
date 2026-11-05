@@ -31,3 +31,8 @@ def history():
     return success(service.document_history(g.auth_session, request.args.get("kind"),
         before_document_id=request.args.get("before_document_id", "0"), limit=request.args.get("limit", "50"),
         supplier_id=request.args.get("supplier_id"), expected_revision=request.args.get("expected_revision")))
+
+@blueprint.get("/phase1/branch-products/<int:product_id>")
+@require_authentication
+def branch_product(product_id):
+    return success(service.branch_product_detail(g.auth_session, product_id))

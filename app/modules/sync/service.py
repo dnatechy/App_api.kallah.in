@@ -352,7 +352,7 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
     if ((latest > current and not page) or
             any(int(row["change_seq"]) != current + index + 1 for index, row in enumerate(page))):
         raise ApiError(409, "REBOOTSTRAP_REQUIRED", "Change history has a gap")
-    if any(r["entity_type"] not in ("sync_probe", "stock_balance", "supplier", "phase1_document", "cash_session") for r in page):
+    if any(r["entity_type"] not in ("sync_probe", "stock_balance", "supplier", "phase1_document", "cash_session", "branch_product") for r in page):
         raise ApiError(409, "CLIENT_UPGRADE_REQUIRED", "Unsupported sync entity")
     if any(r["entity_type"] == "stock_balance" for r in page):
         # Stock transport uses the same reviewed staging policy as posting.
@@ -362,6 +362,10 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
             registered = _row(db, SCOPE_SQL, scope)
         if registered is None or registered["plan_code"] != "diamond":
             raise ApiError(403, "STOCK_NOT_ALLOWED", "Device license does not permit stock sync")
+    if any(r["entity_type"] == "branch_product" for r in page):
+        from app.modules.suppliers.access import require_feature
+        with get_engine().connect() as db:
+            require_feature(db,session,"inventory.view",qa=True)
     if any(r["entity_type"] == "supplier" for r in page):
         from app.modules.suppliers.access import require_feature
         with get_engine().connect() as db:

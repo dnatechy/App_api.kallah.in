@@ -121,3 +121,20 @@ class Phase1MysqlTests(unittest.TestCase):
         self.assertEqual(sum(isinstance(r,dict) for r in results),1)
         self.assertIn('STOCK_VERSION_CONFLICT',results)
         with self.app.app_context():self.assertEqual(stock.read_stock(self.actor(),10)['on_hand_qty'],'0.000')
+
+    def test_mysql_two_devices_cannot_overwrite_same_branch_price_version(self):
+        self.prepare()
+        payload={'product_id':10,'selling_price_paise':1250,'is_available':True,'expected_record_version':1}
+        first=self.op('branch_product_update',payload)
+        second={**self.op('branch_product_update',{**payload,'selling_price_paise':1260}),'local_sequence':1}
+        results=self.parallel([first,second])
+        self.assertEqual(sum(isinstance(r,dict) for r in results),1)
+        self.assertIn('BRANCH_PRODUCT_VERSION_CONFLICT',results)
+        with self.app.app_context():
+            product=service.branch_product_detail(self.actor(102),10)
+            self.assertEqual(product['record_version'],2)
+            self.assertIn(product['selling_price_paise'],[1250,1260])
+            self.assertEqual(stock.read_stock(self.actor(),10)['on_hand_qty'],'2.000')
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT product_name FROM mst_products WHERE product_id=10')).scalar(),'QA product')
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),0)

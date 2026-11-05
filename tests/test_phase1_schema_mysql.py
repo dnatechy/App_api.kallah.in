@@ -68,7 +68,7 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             for did in [101,102]:
                 db.execute(text("INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,install_key_digest,platform,activation_claimed_at) VALUES(:did,7,11,1,:digest,'android',:now)"), {'did':did,'digest':bytes([did])*32,'now':now})
                 db.execute(text("INSERT INTO org_auth_sessions(session_id,tenant_id,branch_id,user_id,device_id,current_refresh_hash,created_at,refresh_expires_at,session_expires_at) VALUES(:sid,7,11,31,:did,:digest,:now,:end,:end)"), {'sid':str(UUID(int=did)),'did':did,'digest':bytes([did])*32,'now':now,'end':now+timedelta(days=1)})
-            features = ['supplier.view','supplier.manage','purchase.view','purchase.create','purchase.approve','sales.view','sales.create','cash.view','cash.manage']
+            features = ['supplier.view','supplier.manage','purchase.view','purchase.create','purchase.approve','sales.view','sales.create','cash.view','cash.manage','inventory.view','inventory.manage']
             for i, feature in enumerate(features, 1):
                 db.execute(text("INSERT INTO org_features(feature_id,feature_code,feature_name,feature_group) VALUES(:i,:feature,:feature,'qa')"), {'i':i,'feature':feature})
                 db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) VALUES(2,:i,1)'), {'i':i})
@@ -122,6 +122,11 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
 
 
             self.assertIn('phase1_document', {c['entity_type'] for c in sync.pull(other)['changes']})
+            post('branch_product_update',{'product_id':10,'selling_price_paise':1300,'is_available':False,'expected_record_version':1})
+            product=service.branch_product_detail(other,10)
+            self.assertEqual((product['selling_price_paise'],product['record_version'],product['is_available']),(1300,2,False))
+            self.assertIn('branch_product',{c['entity_type'] for c in sync.pull(other)['changes']})
+
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)
             self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),3)
