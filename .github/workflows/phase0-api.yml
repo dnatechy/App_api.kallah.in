@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - engine: mysql8
-            image: ${{ matrix.image }}
+            image: mysql:8.0
             client: mysql
             dump: mysqldump
             health: mysqladmin
@@ -39,7 +39,7 @@ jobs:
       contents: read
     services:
       mysql:
-        image: mysql:8.0
+        image: ${{ matrix.image }}
         env:
           MYSQL_ROOT_PASSWORD: ephemeral_ci_only
           MYSQL_DATABASE: kallah_phase0_ci
