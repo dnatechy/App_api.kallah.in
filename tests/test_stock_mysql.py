@@ -118,6 +118,13 @@ class StockMysqlTests(unittest.TestCase):
         with self.app.app_context():
             operation = self.operation()
             posted = stock.post_adjustment(self.actor(101), operation)
+            receipt=stock.lookup_receipt(self.actor(101),operation['operation_id'])
+            self.assertEqual(receipt['document_id'],posted['document_id'])
+            self.assertTrue(receipt['replayed'])
+            with self.assertRaises(ApiError) as denied:
+                stock.lookup_receipt(self.actor(102),operation['operation_id'])
+            self.assertEqual(denied.exception.code,'RECEIPT_NOT_ALLOWED')
+
             pulled = service.pull(self.actor(102))
             self.assertEqual(pulled["next_cursor"], posted["change_seq"])
             self.assertEqual(pulled["changes"][0]["entity_type"], "stock_balance")

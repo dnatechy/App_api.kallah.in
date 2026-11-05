@@ -195,3 +195,21 @@ def post_adjustment(session, operation):
 def _receipt(opid, document_id, change_seq, replayed):
     return {"operation_id": opid, "document_id": str(document_id),
             "change_seq": int(change_seq), "status": "applied", "replayed": replayed}
+
+
+def lookup_receipt(session, operation_id):
+    """Read-only original-actor/device receipt check before manual conflict review."""
+    from app.modules.suppliers.access import write_transaction
+    scope=policy_actor(session)
+    opid=sync._uuid(operation_id)
+    engine=sync.get_engine()
+    with write_transaction(engine) as db:
+        sync._branch(db,scope,lock=True,engine=engine)
+        registered=sync._row(db,sync.SCOPE_SQL,scope)
+        if registered is None or registered["plan_code"]!="diamond":
+            raise ApiError(403,"STOCK_NOT_ALLOWED","Current device license does not permit stock review")
+        row=db.execute(text("SELECT user_id,device_id,result_code,result_entity_key,last_change_seq FROM ops_sync_operations WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid"),{**scope,"opid":opid}).mappings().first()
+        if row is None:raise ApiError(404,"STOCK_RECEIPT_NOT_FOUND","No committed adjustment receipt exists")
+        if row["user_id"]!=scope["uid"] or row["device_id"]!=scope["did"] or row["result_code"]!="STOCK_ADJUSTED":
+            raise ApiError(403,"RECEIPT_NOT_ALLOWED","Receipt belongs to another actor, device or workflow")
+        return _receipt(opid,row["result_entity_key"],row["last_change_seq"],True)

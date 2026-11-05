@@ -292,3 +292,24 @@ class Phase1WorkflowTests(unittest.TestCase):
             db.execute(text('UPDATE inv_stock_balances SET on_hand_qty=1'))
             db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=208'))
         self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+
+    def test_stock_conflict_receipt_lookup_is_read_only_and_original_actor_device_bound(self):
+        self.receive()
+        self.sequence+=1
+        op={'operation_id':str(uuid4()),'local_sequence':self.sequence,'product_id':10,'quantity_change':'1','reason':'QA reviewed adjustment','expected_balance_version':1}
+        headers={'Authorization':'Bearer fixture'}
+        result=self.client.post('/api/v1/inventory/adjustments',json=op,headers=headers)
+        self.assertEqual(result.status_code,200,result.json)
+        url='/api/v1/inventory/adjustments/receipts/'+op['operation_id']
+        receipt=self.client.get(url,headers=headers)
+        self.assertEqual(receipt.status_code,200,receipt.json)
+        self.assertEqual(receipt.json['data']['document_id'],result.json['data']['document_id'])
+        self.assertTrue(receipt.json['data']['replayed'])
+        absent=self.client.get('/api/v1/inventory/adjustments/receipts/'+str(uuid4()),headers=headers)
+        self.assertEqual(absent.json['error']['code'],'STOCK_RECEIPT_NOT_FOUND')
+        self.assertEqual(self.client.get(url).status_code,401)
+        with self.engine.begin() as db:db.execute(text('UPDATE ops_sync_operations SET user_id=999 WHERE operation_id=:opid'),{'opid':op['operation_id']})
+        self.assertEqual(self.client.get(url,headers=headers).json['error']['code'],'RECEIPT_NOT_ALLOWED')
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),0)
