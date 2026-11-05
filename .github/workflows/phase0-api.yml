@@ -19,7 +19,22 @@ jobs:
       - run: python -m compileall -q app tests
       - run: python -m unittest discover -s tests -v
   mysql-concurrency:
+    name: database-concurrency (${{ matrix.engine }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: mysql8
+            image: ${{ matrix.image }}
+            client: mysql
+            dump: mysqldump
+            health: mysqladmin
+          - engine: mariadb1011
+            image: mariadb:10.11
+            client: mariadb
+            dump: mariadb-dump
+            health: mariadb-admin
     permissions:
       contents: read
     services:
@@ -31,7 +46,7 @@ jobs:
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pephemeral_ci_only"
+          --health-cmd="${{ matrix.health }} ping -h 127.0.0.1 -uroot -pephemeral_ci_only"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
@@ -49,3 +64,27 @@ jobs:
       - run: python -m unittest discover -s tests -p test_supplier_mysql.py -v
       - run: python -m unittest discover -s tests -p test_phase1_mysql.py -v
       - run: python -m unittest discover -s tests -p test_phase1_schema_mysql.py -v
+
+      - name: Verify complete disposable backup and restore
+        shell: bash
+        env:
+          CI_CONTAINER: ${{ job.services.mysql.id }}
+          CI_CLIENT: ${{ matrix.client }}
+          CI_DUMP: ${{ matrix.dump }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_ACTIONS" = true
+          test -n "$CI_CONTAINER"
+          docker exec "$CI_CONTAINER" "$CI_CLIENT" -uroot -pephemeral_ci_only -N -B -e 'SELECT VERSION()'
+          docker exec "$CI_CONTAINER" "$CI_DUMP" -uroot -pephemeral_ci_only --single-transaction --quick --hex-blob --routines --events --triggers --skip-add-drop-table --no-create-db kallah_phase0_ci > "$RUNNER_TEMP/phase01-backup.sql"
+          test -s "$RUNNER_TEMP/phase01-backup.sql"
+          sha256sum "$RUNNER_TEMP/phase01-backup.sql" > "$RUNNER_TEMP/phase01-backup.sha256"
+          sha256sum -c "$RUNNER_TEMP/phase01-backup.sha256"
+          docker exec "$CI_CONTAINER" "$CI_CLIENT" -uroot -pephemeral_ci_only -e 'CREATE DATABASE kallah_restore_ci'
+          docker exec -i "$CI_CONTAINER" "$CI_CLIENT" -uroot -pephemeral_ci_only kallah_restore_ci < "$RUNNER_TEMP/phase01-backup.sql"
+          for database in kallah_phase0_ci kallah_restore_ci; do
+            docker exec "$CI_CONTAINER" "$CI_DUMP" -uroot -pephemeral_ci_only --single-transaction --quick --hex-blob --routines --events --triggers --compact --skip-comments --skip-dump-date --skip-extended-insert --order-by-primary --skip-add-drop-table --no-create-db "$database" > "$RUNNER_TEMP/$database-canonical.sql"
+          done
+          cmp -s "$RUNNER_TEMP/kallah_phase0_ci-canonical.sql" "$RUNNER_TEMP/kallah_restore_ci-canonical.sql"
+          echo 'DISPOSABLE_BACKUP_RESTORE_OK - not a live hosting backup'
