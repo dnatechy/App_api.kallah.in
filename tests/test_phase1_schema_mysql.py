@@ -263,7 +263,7 @@ class ProductionPilotApprovedSchemaMysqlTests(Phase1ApprovedSchemaMysqlTests):
         import time
         from app.core import pilot
         with self.engine.begin() as db:
-            db.execute(text("UPDATE org_tenants SET tenant_code='QA-PILOT-7',branch_code='QA-11' WHERE tenant_id=7"))
+            db.execute(text("UPDATE org_tenants SET branch_code='PILOT-QA' WHERE tenant_id=7"))
         directory=tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         path=Path(directory.name)/'policy.json'

@@ -110,10 +110,10 @@ def _authorize(db, session, feature):
         JOIN org_features f ON f.feature_id=e.feature_id AND f.status='active' AND f.is_system_owner_only=0
         WHERE a.user_id=:uid AND a.device_id=:did AND a.tenant_id=:tid AND a.branch_id=:bid
           AND a.role_code='owner' AND l.valid_until IS NOT NULL AND l.valid_until>UTC_TIMESTAMP()
-          AND f.feature_code=:feature AND t.tenant_code=:qa_tenant_code AND t.branch_code=:qa_branch_code''')
+          AND f.feature_code=:feature AND t.branch_code=:qa_branch_code''')
     row = db.execute(query, {'sid':session['session_id'], 'uid':session['user_id'],
         'did':session['device_id'], 'tid':session['tenant_id'], 'bid':session['branch_id'], 'feature':feature,
-        'qa_tenant_code':'QA-PILOT-'+str(session['tenant_id']), 'qa_branch_code':'QA-'+str(session['branch_id'])}).mappings().first()
+        'qa_branch_code':'PILOT-QA'}).mappings().first()
     if row is None or row['license_id'] != entry['license_id'] or row['installation_instance_id'] != entry['instance_id']:
         raise ValueError('current authorization required')
     _audit('allow', feature, policy['approval_id'], digest, entry)

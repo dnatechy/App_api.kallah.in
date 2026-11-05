@@ -28,9 +28,8 @@ class PilotAuthorizationTests(unittest.TestCase):
             device_id=21,license_id=1,instance_id=self.instance,features=sorted(pilot.FEATURES))]}
         with self.engine.begin() as db:
             db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
-            db.execute(text('ALTER TABLE org_tenants ADD COLUMN tenant_code TEXT'))
             db.execute(text('ALTER TABLE org_tenants ADD COLUMN branch_code TEXT'))
-            db.execute(text("UPDATE org_tenants SET tenant_code='QA-PILOT-7',branch_code='QA-11' WHERE tenant_id=7"))
+            db.execute(text("UPDATE org_tenants SET branch_code='PILOT-QA' WHERE tenant_id=7"))
             db.execute(text('UPDATE org_devices SET installation_instance_id=:value'),{'value':self.instance})
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
         self.app.config.update(APP_ENV='production',TESTING=True,KALLAH_PHASE01_PILOT_ENABLED=True,
@@ -64,7 +63,7 @@ class PilotAuthorizationTests(unittest.TestCase):
         self.assertFalse(self.allowed(actor={**ACTOR,'session_id':str(uuid4())}))
 
     def test_current_license_instance_plan_entitlement_and_membership_revocation(self):
-        cases=[("UPDATE org_tenants SET tenant_code='EXISTING-NON-QA' WHERE tenant_id=7","UPDATE org_tenants SET tenant_code='QA-PILOT-7' WHERE tenant_id=7"),
+        cases=[("UPDATE org_tenants SET branch_code='NORMAL' WHERE tenant_id=7","UPDATE org_tenants SET branch_code='PILOT-QA' WHERE tenant_id=7"),
             ("UPDATE org_licenses SET status='revoked'","UPDATE org_licenses SET status='active'"),
             ("UPDATE org_plans SET plan_code='gold'","UPDATE org_plans SET plan_code='diamond'"),
             ("UPDATE org_licenses SET valid_until=NULL","UPDATE org_licenses SET valid_until='2099-01-01'"),
