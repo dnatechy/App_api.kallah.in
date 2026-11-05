@@ -110,6 +110,16 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             self.assertFalse(final['has_more'])
             self.assertEqual(final['entries'][0]['kind'],'manual_out')
             self.assertEqual(final['session']['expected_paise'],11500)
+            history=service.document_history(other,'sale',limit=1)
+            self.assertTrue(history['has_more'])
+            self.assertEqual(history['documents'][0]['payments'][0]['status'],'pending')
+            older=service.document_history(other,'sale',limit=1,before_document_id=history['next_before_document_id'],expected_revision=history['revision'])
+            self.assertFalse(older['has_more'])
+            self.assertEqual(older['documents'][0]['status'],'posted')
+            purchases=service.document_history(other,'purchase',supplier_id=vendor['supplier_id'])
+            self.assertEqual(len(purchases['documents']),1)
+            self.assertEqual(purchases['documents'][0]['total_paise'],2400)
+
 
             self.assertIn('phase1_document', {c['entity_type'] for c in sync.pull(other)['changes']})
         with self.engine.connect() as db:

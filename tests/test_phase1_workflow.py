@@ -187,3 +187,49 @@ class Phase1WorkflowTests(unittest.TestCase):
         with self.engine.begin() as db:db.execute(text('UPDATE org_plan_entitlements SET is_enabled=1'))
         self.app.config['APP_ENV']='production'
         self.assertEqual(self.client.get(url,headers=headers).json['error']['code'],'SUPPLIER_DISABLED')
+
+    def test_separate_document_history_pages_supplier_filter_and_snapshot(self):
+        received=self.receive()
+        supplier=received['payload']['supplier_id']
+        cash=self.post(self.operation('cash_open',{'opening_paise':1000})).json['data']['entity_id']
+        self.post(self.operation('sale_cash',{'lines':self.lines('1',1),'cash_session_id':cash,'customer_id':None}))
+        self.post(self.operation('sale_upi_pending',{'lines':self.lines('1',2),'cash_session_id':None,'customer_id':None}))
+        headers={'Authorization':'Bearer fixture'}
+        url='/api/v1/phase1/history'
+        first=self.client.get(url+'?kind=sale&limit=1',headers=headers).json['data']
+        self.assertTrue(first['has_more'])
+        self.assertEqual(first['documents'][0]['payments'][0]['status'],'pending')
+        second=self.client.get(url+f"?kind=sale&limit=1&before_document_id={first['next_before_document_id']}&expected_revision={first['revision']}",headers=headers).json['data']
+        self.assertFalse(second['has_more'])
+        self.assertEqual(second['documents'][0]['status'],'posted')
+        self.assertEqual(second['documents'][0]['lines'][0]['name'],'Tea')
+        purchases=self.client.get(url+f'?kind=purchase&supplier_id={supplier}',headers=headers).json['data']
+        self.assertEqual(len(purchases['documents']),1)
+        self.assertEqual(purchases['documents'][0]['supplier_id'],supplier)
+        self.assertEqual(self.client.get(url+'?kind=purchase&supplier_id=999',headers=headers).json['data']['documents'],[])
+        self.assertEqual(self.client.get(url+'?kind=sale&before_document_id=2',headers=headers).json['error']['code'],'HISTORY_SNAPSHOT_REQUIRED')
+        self.post(self.operation('cash_manual_in',{'session_id':cash,'amount_paise':1,'reason':'QA snapshot change'}))
+        changed=self.client.get(url+f"?kind=sale&before_document_id={first['next_before_document_id']}&expected_revision={first['revision']}",headers=headers)
+        self.assertEqual(changed.json['error']['code'],'HISTORY_SNAPSHOT_CHANGED')
+        for query in ['kind=refund','kind=sale&supplier_id=1','kind=sale&limit=51','kind=sale&before_document_id=-1']:
+            self.assertEqual(self.client.get(url+'?'+query,headers=headers).status_code,400)
+        self.assertEqual(self.client.get(url+'?kind=sale').status_code,401)
+        with self.engine.begin() as db:db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=202'))
+        self.assertEqual(self.client.get(url+'?kind=purchase',headers=headers).status_code,403)
+        self.assertEqual(self.client.get(url+'?kind=sale',headers=headers).status_code,200)
+        with self.engine.begin() as db:db.execute(text('UPDATE ops_documents SET branch_id=999'))
+        self.assertEqual(self.client.get(url+'?kind=sale',headers=headers).json['data']['documents'],[])
+
+    def test_purchase_history_remains_available_beyond_combined_recent_limit(self):
+        self.receive()
+        for _ in range(101):
+            result=self.post(self.operation('sale_upi_pending',{'lines':self.lines('1',1),'cash_session_id':None,'customer_id':None}))
+            self.assertEqual(result.status_code,200,result.json)
+        self.assertTrue(all(row['kind']=='sale' for row in self.state()['documents']))
+        response=self.client.get('/api/v1/phase1/history?kind=purchase',headers={'Authorization':'Bearer fixture'})
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertEqual(len(response.json['data']['documents']),1)
+        self.assertEqual(response.json['data']['documents'][0]['kind'],'purchase')
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),1)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),0)

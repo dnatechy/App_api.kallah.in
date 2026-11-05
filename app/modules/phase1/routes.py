@@ -24,3 +24,10 @@ def cash_entries(session_id):
     return success(service.cash_ledger(g.auth_session, session_id,
         after_entry_id=request.args.get("after_entry_id", "0"),
         limit=request.args.get("limit", "100"), snapshot=request.args.get("snapshot")))
+
+@blueprint.get("/phase1/history")
+@require_authentication
+def history():
+    return success(service.document_history(g.auth_session, request.args.get("kind"),
+        before_document_id=request.args.get("before_document_id", "0"), limit=request.args.get("limit", "50"),
+        supplier_id=request.args.get("supplier_id"), expected_revision=request.args.get("expected_revision")))

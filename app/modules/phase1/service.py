@@ -275,3 +275,38 @@ def cash_ledger(session, session_id, *, after_entry_id=0, limit=100, snapshot=No
             "user_id":scope["uid"], "plan":actor["plan_code"], "qa_contract":"owner_diamond_zero_tax_v1",
             "session":summary, "entries":entries, "snapshot":current, "after_entry_id":after,
             "next_after_entry_id":entries[-1]["cash_entry_id"] if entries else after, "has_more":len(rows)>size}
+
+
+def document_history(session, kind, *, before_document_id=0, limit=50, supplier_id=None, expected_revision=None):
+    """Separate histories prevent high-volume sales from hiding all purchases."""
+    if kind not in ("sale", "purchase"):
+        raise ApiError(400, "INVALID_INPUT", "Sale or purchase history required")
+    before=sync._positive(before_document_id,"before_document_id",allow_zero=True)
+    size=sync._positive(limit,"limit",maximum=50)
+    supplier=None if supplier_id is None else sync._positive(supplier_id,"supplier_id")
+    revision=None if expected_revision is None else sync._positive(expected_revision,"expected_revision",allow_zero=True)
+    if supplier is not None and kind != "purchase":
+        raise ApiError(400,"INVALID_INPUT","Supplier filter applies to purchases only")
+    if before and revision is None:
+        raise ApiError(409,"HISTORY_SNAPSHOT_REQUIRED","Restart history from its first page")
+    engine=sync.get_engine()
+    with write_transaction(engine) as db:
+        scope,actor=require_feature(db,session,"sales.view" if kind=="sale" else "purchase.view",qa=True)
+        branch=sync._branch(db,scope,lock=True,engine=engine)
+        require_feature(db,session,"sales.view" if kind=="sale" else "purchase.view",qa=True)
+        current=int(branch["sync_revision"])
+        if revision is not None and revision != current:
+            raise ApiError(409,"HISTORY_SNAPSHOT_CHANGED","Records changed; refresh history")
+        rows=db.execute(text("""SELECT document_id,doc_type,doc_status,doc_number,document_note,grand_total_amount,supplier_id
+            FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND doc_type=:kind
+            AND (:before=0 OR document_id<:before)"""+
+            (" AND supplier_id=:supplier" if supplier is not None else "")+
+            " ORDER BY document_id DESC LIMIT :size"),{**scope,"kind":kind,"before":before,"supplier":supplier,"size":size+1}).mappings().all()
+        documents=[]
+        for row in rows[:size]:
+            payments=[{"method":p["payment_method"],"status":p["payment_status"],"amount_paise":paise(p["amount"])} for p in db.execute(text("SELECT payment_method,payment_status,amount FROM fin_payments WHERE document_id=:doc AND tenant_id=:tid AND branch_id=:bid ORDER BY payment_id"),{**scope,"doc":row["document_id"]}).mappings()]
+            documents.append({"document_id":int(row["document_id"]),"kind":row["doc_type"],"status":row["doc_status"],"number":row["doc_number"],"note":row["document_note"],"total_paise":paise(row["grand_total_amount"]),"supplier_id":row["supplier_id"],"payments":payments,"lines":document_lines(db,scope,row["document_id"])})
+        return {"tenant_id":scope["tid"],"branch_id":scope["bid"],"device_id":scope["did"],"user_id":scope["uid"],
+            "plan":actor["plan_code"],"qa_contract":"owner_diamond_zero_tax_v1","kind":kind,"supplier_id":supplier,
+            "documents":documents,"revision":current,"before_document_id":before,
+            "next_before_document_id":documents[-1]["document_id"] if documents else before,"has_more":len(rows)>size}
