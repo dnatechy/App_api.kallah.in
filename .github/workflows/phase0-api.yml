@@ -48,3 +48,4 @@ jobs:
       - run: python -m unittest discover -s tests -p test_stock_mysql.py -v
       - run: python -m unittest discover -s tests -p test_supplier_mysql.py -v
       - run: python -m unittest discover -s tests -p test_phase1_mysql.py -v
+      - run: python -m unittest discover -s tests -p test_phase1_schema_mysql.py -v
