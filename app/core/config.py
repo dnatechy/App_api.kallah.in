@@ -15,11 +15,15 @@ def load_settings() -> dict:
     # Secrets are NEVER returned by an HTTP endpoint or printed in logs.
     return {
         "MAX_CONTENT_LENGTH": 2 * 1024 * 1024,
+        # Production remains production. The pilot is exact-scope, default OFF.
+        "KALLAH_PHASE01_PILOT_ENABLED": os.getenv("KALLAH_PHASE01_PILOT_ENABLED", "false").lower() == "true",
+        "KALLAH_PHASE01_PILOT_POLICY_FILE": os.getenv("KALLAH_PHASE01_PILOT_POLICY_FILE", ""),
+        "KALLAH_PHASE01_PILOT_POLICY_SHA256": os.getenv("KALLAH_PHASE01_PILOT_POLICY_SHA256", ""),
         "JSON_SORT_KEYS": False,
         "APP_ENV": os.getenv("APP_ENV", "production"),
         "TESTING": False,
         "PLATFORM_ADMIN_ENABLED": os.getenv("KALLAH_PLATFORM_ADMIN_ENABLED", "false").lower() == "true",
-        # Phase-0 requests stay disabled in production even if env flag is set.
+        # Normal feature flags cannot authorize production; a scoped pilot policy is required.
         # Staging also requires a separate schema preflight and authorized sessions.
         "KALLAH_SYNC_PHASE0_ENABLED": os.getenv("KALLAH_SYNC_PHASE0_ENABLED", "false").lower() == "true",
         "KALLAH_PHASE1_INVENTORY_READ_ENABLED": os.getenv(

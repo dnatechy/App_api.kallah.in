@@ -110,7 +110,7 @@ class Phase0SyncTests(unittest.TestCase):
         self.engine_patch = patch.object(service, "get_engine", return_value=self.engine)
         self.engine_patch.start()
         self.app = create_app({
-            "TESTING": True, "KALLAH_SYNC_PHASE0_ENABLED": True,
+            "TESTING": True, "APP_ENV": "development", "KALLAH_SYNC_PHASE0_ENABLED": True,
             "PLATFORM_ADMIN_ENABLED": False,
         })
         self.client = self.app.test_client()

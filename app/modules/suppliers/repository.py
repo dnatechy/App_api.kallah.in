@@ -8,6 +8,7 @@ import json
 from flask import current_app
 from sqlalchemy import bindparam, text
 from app.core.errors import ApiError
+from app.core import pilot
 from app.modules.sync import service as sync
 
 MAX_AUTHORIZED_SUPPLIERS = 1000
@@ -17,7 +18,8 @@ FIELDS = ("supplier_id", "tenant_id", "supplier_code", "supplier_name", "contact
 
 def read_suppliers(db, session, *, authorized_supplier_ids, search="", status=None,
                    after_supplier_id=0, limit=40, expected_snapshot=None):
-    if current_app.config.get("APP_ENV") not in ("development", "staging"):
+    if not (current_app.config.get("APP_ENV") in ("development", "staging") or
+            pilot.enabled("KALLAH_PHASE1_SUPPLIER_ENABLED", session, "supplier.view", db)):
         raise ApiError(503, "SUPPLIER_READ_DISABLED", "Supplier prototype is isolated")
     scope = sync._actor(session, require_enabled=False)
     for field in ("permissions", "plan_permissions"):

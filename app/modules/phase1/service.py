@@ -1,7 +1,7 @@
 """Owner/Diamond QA only: full receiving, cash sales, pending UPI and cash shifts.
 
 Zero tax/discount. Supplier settlements, profit, returns/refunds and partial
-receipts have no handler. No operation can execute in production.
+receipts have no handler. Production requires an exact, expiring pilot policy and live authorization.
 """
 import hashlib
 import json

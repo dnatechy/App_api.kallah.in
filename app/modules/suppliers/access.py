@@ -6,12 +6,15 @@ from app.core.errors import ApiError
 from app.modules.sync import service as sync
 from app.modules.auth.service import ACTIVE_SESSION_SQL
 from flask import current_app
+from app.core import pilot
 
 
 def require_feature(db, session, feature, *, qa=False):
-    if (current_app.config.get("APP_ENV") not in ("development", "staging") or
-            not current_app.config.get("KALLAH_PHASE1_QA_ENABLED" if qa else "KALLAH_PHASE1_SUPPLIER_ENABLED", False)):
-        raise ApiError(503, "SUPPLIER_DISABLED", "Supplier staging workflow is disabled")
+    flag = "KALLAH_PHASE1_QA_ENABLED" if qa else "KALLAH_PHASE1_SUPPLIER_ENABLED"
+    if current_app.config.get("APP_ENV") == "production" and current_app.config.get("KALLAH_PHASE01_PILOT_ENABLED") is True:
+        pilot.recheck(session, feature, db)
+    elif not pilot.enabled(flag, session, feature, db):
+        raise ApiError(503, "SUPPLIER_DISABLED", "Supplier/QA workflow is disabled for this device")
     scope = sync._actor(session, require_enabled=False)
     sid = session.get("session_id")
     if not isinstance(sid, str) or not sid:

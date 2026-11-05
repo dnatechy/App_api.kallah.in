@@ -16,6 +16,7 @@ from sqlalchemy import text
 
 from app.core.database import get_engine
 from app.core.errors import ApiError
+from app.core import pilot
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 100
@@ -95,27 +96,25 @@ INSERT INTO ops_sync_changes
 VALUES (:tid,:bid,:seq,'sync_probe',:entity_key,1,'upsert',:opid)
 """)
 
-def _active():
-    """Explicit staging/test consent; no sync mutations on production."""
-    return (
-        bool(current_app.config.get("KALLAH_SYNC_PHASE0_ENABLED", False))
-        and (bool(current_app.config.get("TESTING", False)) or
-             current_app.config.get("APP_ENV") in ("development", "staging"))
-    )
+def _active(session=None):
+    return pilot.enabled("KALLAH_SYNC_PHASE0_ENABLED", session, "inventory.view")
 
-def _enabled():
-    if not _active():
-        raise ApiError(503, "SYNC_DISABLED", "Phase-0 sync is not enabled in this environment")
+
+def _enabled(session):
+    if not _active(session):
+        raise ApiError(503, "SYNC_DISABLED", "Phase-0 sync is not enabled for this device")
+
 
 def capabilities(session: dict) -> dict:
     """Authenticated owner-only configuration visibility, no DB secrets."""
     _actor(session, require_enabled=False)
+    active = _active(session)
     return {
         "api_feature": "phase0_sync_probe",
         "contract_version": 1,
-        "feature_enabled": _active(),
-        "required_environment": "staging",
-        "sync_operations": ["sync_probe"] if _active() else [],
+        "feature_enabled": active,
+        "required_environment": "production_pilot" if current_app.config.get("APP_ENV") == "production" and active else "staging",
+        "sync_operations": ["sync_probe"] if active else [],
         "catalog_scope": "branch",
         "catalog_snapshot": "bounded_branch_content_v1",
         "business_writes": False,
@@ -124,7 +123,7 @@ def capabilities(session: dict) -> dict:
 
 def _actor(session: dict, *, write: bool = False, require_enabled: bool = True) -> dict:
     if require_enabled:
-        _enabled()
+        _enabled(session)
     if not isinstance(session, dict):
         raise ApiError(401, "AUTH_REQUIRED", "Authentication required")
     for key in ("tenant_id", "branch_id", "device_id", "user_id"):
@@ -210,6 +209,7 @@ def bootstrap(session, after_product_id=0, limit=DEFAULT_LIMIT, expected_revisio
         if engine.dialect.name in ("mysql", "mariadb"):
             db = db.execution_options(isolation_level="REPEATABLE READ")
         with db.begin():
+            pilot.recheck(session, "inventory.view", db)
             branch = _row(db, SCOPE_SQL, scope)
             if branch is None:
                 raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
@@ -306,6 +306,7 @@ def push(session, operations):
         # is safe because each operation is independently idempotent.
         with engine.begin() as db:
             branch = _branch(db, scope, lock=True, engine=engine)
+            pilot.recheck(session, "inventory.view", db)
             previous = _row(db, OPERATION_SQL, params)
             if previous is not None:
                 if previous["device_id"] != scope["did"] or previous["request_sha256"] != operation["digest"]:
@@ -340,6 +341,7 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
     current = _positive(cursor, "cursor", allow_zero=True)
     page_size = _positive(limit, "limit", maximum=MAX_LIMIT)
     with get_engine().connect() as db:
+        pilot.recheck(session, "inventory.view", db)
         branch = _branch(db, scope)
         latest = int(branch["sync_revision"])
         if current > latest:

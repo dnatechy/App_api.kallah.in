@@ -60,6 +60,9 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             KALLAH_PHASE1_INVENTORY_READ_ENABLED=True, KALLAH_PHASE1_STOCK_ENABLED=True,
             KALLAH_PHASE1_SUPPLIER_ENABLED=True, KALLAH_PHASE1_QA_ENABLED=True)
 
+    def configure_pilot(self, activations, bodies):
+        pass
+
     def test_exact_approved_schema_full_receipt_sale_cash_and_second_device(self):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         with self.engine.begin() as db:
@@ -122,6 +125,7 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             bodies.append(body)
             activations.append(data)
         actor,other=actors
+        self.configure_pilot(activations,bodies)
         headers={'Authorization':'Bearer '+activations[0]['access_token']}
         second_headers={'Authorization':'Bearer '+activations[1]['access_token']}
         with self.engine.connect() as db:
@@ -247,3 +251,43 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)
             self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),3)
+
+
+class ProductionPilotApprovedSchemaMysqlTests(Phase1ApprovedSchemaMysqlTests):
+    """Same actual activation/workflow under production, global flags OFF.
+
+    Inherits the exact destructive-CI guard; never executable against hosting.
+    """
+    def configure_pilot(self, activations, bodies):
+        import tempfile
+        import time
+        from app.core import pilot
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_tenants SET tenant_code='QA-PILOT-7',branch_code='QA-11' WHERE tenant_id=7"))
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path=Path(directory.name)/'policy.json'
+        policy={'v':1,'approval_id':str(uuid4()),'issued_at':int(time.time())-1,
+            'expires_at':int(time.time())+3600,'entries':[
+                {'tenant_id':7,'branch_id':11,'user_id':31,'device_id':data['device_id'],
+                 'license_id':1,'instance_id':body['installation_instance_id'],'features':sorted(pilot.FEATURES)}
+                for data,body in zip(activations,bodies)]}
+        path.write_text(json.dumps(policy),encoding='utf-8');path.chmod(0o600)
+        self.app.config.update(APP_ENV='production',KALLAH_PHASE01_PILOT_ENABLED=True,
+            KALLAH_PHASE01_PILOT_POLICY_FILE=str(path),
+            KALLAH_PHASE01_PILOT_POLICY_SHA256=hashlib.sha256(path.read_bytes()).hexdigest())
+        for flag in ('KALLAH_SYNC_PHASE0_ENABLED','KALLAH_PHASE1_INVENTORY_READ_ENABLED',
+                     'KALLAH_PHASE1_STOCK_ENABLED','KALLAH_PHASE1_SUPPLIER_ENABLED','KALLAH_PHASE1_QA_ENABLED'):
+            self.app.config[flag]=False
+        # Both actual authenticated devices start here. No session bypass or
+        # APP_ENV mutation is used to authorize any subsequent business call.
+        client=self.app.test_client()
+        headers={'Authorization':'Bearer '+activations[0]['access_token']}
+        self.assertEqual(client.get('/api/v1/inventory/products',headers=headers).status_code,200)
+        caps=client.get('/api/v1/sync/capabilities',headers=headers)
+        self.assertEqual(caps.status_code,200)
+        self.assertTrue(caps.get_json()['data']['feature_enabled'])
+        # Immediate policy-file revocation blocks the same valid session.
+        self.app.config['KALLAH_PHASE01_PILOT_ENABLED']=False
+        self.assertEqual(client.get('/api/v1/inventory/products',headers=headers).status_code,503)
+        self.app.config['KALLAH_PHASE01_PILOT_ENABLED']=True

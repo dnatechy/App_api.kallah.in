@@ -1,4 +1,4 @@
-"""Quantity-only stock adjustments. Staging gate and reviewed policy required.
+"""Quantity-only stock adjustments. Scoped QA gate and reviewed policy required.
 
 No costing, automatic conflict resolution, or stock initialization is inferred.
 Existing Phase-02 documents/items/ledger/balances and sync receipts are reused.
@@ -12,6 +12,7 @@ from flask import current_app
 from sqlalchemy import text
 
 from app.core.errors import ApiError
+from app.core import pilot
 from app.modules.sync import service as sync
 
 MAX_MILLI = 99999999999999
@@ -32,11 +33,9 @@ def decimal_text(milli):
     return f"{'-' if milli < 0 else ''}{abs(milli) // 1000}.{abs(milli) % 1000:03d}"
 
 
-def policy_actor(session):
-    # TESTING never bypasses the explicit production hard lock.
-    if (current_app.config.get("APP_ENV", "production") not in ("development", "staging")
-            or not current_app.config.get("KALLAH_PHASE1_STOCK_ENABLED", False)):
-        raise ApiError(503, "STOCK_DISABLED", "Stock adjustments are not enabled")
+def policy_actor(session, feature="inventory.view", db=None):
+    if not pilot.enabled("KALLAH_PHASE1_STOCK_ENABLED", session, feature, db):
+        raise ApiError(503, "STOCK_DISABLED", "Stock adjustments are not enabled for this device")
     actor = sync._actor(session, require_enabled=False)
     policy = current_app.config.get("KALLAH_STOCK_ADJUSTMENT_POLICY")
     if (not isinstance(policy, dict) or policy.get("approved") is not True or
@@ -97,6 +96,7 @@ def read_stock(session, product_id):
             db = db.execution_options(isolation_level="REPEATABLE READ")
         with db.begin():
             sync._branch(db, scope)
+            pilot.recheck(session, "inventory.view", db)
             product = _product(db, scope, product_id)
             on_hand, version = _balance(db, scope, product_id, engine)
     return {"tenant_id": scope["tid"], "branch_id": scope["bid"],
@@ -108,7 +108,7 @@ def read_stock(session, product_id):
 
 
 def post_adjustment(session, operation):
-    scope = policy_actor(session)
+    scope = policy_actor(session, "inventory.adjust")
     required = {"operation_id", "local_sequence", "product_id", "quantity_change",
                 "reason", "expected_balance_version"}
     if not isinstance(operation, dict) or set(operation) != required:
@@ -132,6 +132,7 @@ def post_adjustment(session, operation):
     engine = sync.get_engine()
     with engine.begin() as db:
         branch = sync._branch(db, scope, lock=True, engine=engine)
+        pilot.recheck(session, "inventory.adjust", db)
         product = _product(db, scope, pid)
         quantity(decimal_text(delta), product["quantity_decimals"])
         previous = db.execute(sync.OPERATION_SQL, args).mappings().first()
@@ -200,11 +201,12 @@ def _receipt(opid, document_id, change_seq, replayed):
 def lookup_receipt(session, operation_id):
     """Read-only original-actor/device receipt check before manual conflict review."""
     from app.modules.suppliers.access import write_transaction
-    scope=policy_actor(session)
+    scope=policy_actor(session, "inventory.adjust")
     opid=sync._uuid(operation_id)
     engine=sync.get_engine()
     with write_transaction(engine) as db:
         sync._branch(db,scope,lock=True,engine=engine)
+        pilot.recheck(session, "inventory.adjust", db)
         registered=sync._row(db,sync.SCOPE_SQL,scope)
         if registered is None or registered["plan_code"]!="diamond":
             raise ApiError(403,"STOCK_NOT_ALLOWED","Current device license does not permit stock review")

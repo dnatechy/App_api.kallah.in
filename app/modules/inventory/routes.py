@@ -12,14 +12,9 @@ blueprint = Blueprint("inventory", __name__)
 @blueprint.get("/inventory/products")
 @require_authentication
 def branch_products():
-    enabled = current_app.config.get("KALLAH_PHASE1_INVENTORY_READ_ENABLED", False)
-    environment = current_app.config.get("APP_ENV", "production")
-    if not enabled or not (
-        current_app.config.get("TESTING", False)
-        or environment in ("staging", "development")
-    ):
-        raise ApiError(503, "INVENTORY_READ_DISABLED",
-                       "Phase-1 inventory read is disabled on this server")
+    from app.core import pilot
+    if not pilot.enabled("KALLAH_PHASE1_INVENTORY_READ_ENABLED", g.auth_session, "inventory.view"):
+        raise ApiError(503, "INVENTORY_READ_DISABLED", "Phase-1 inventory read is disabled for this device")
     # Reuse the same strictly branch-scoped projection and owner
     # authorization, but with a separately controlled read-only gate.
     result = sync_service.bootstrap(
