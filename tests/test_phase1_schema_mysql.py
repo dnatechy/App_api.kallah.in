@@ -29,6 +29,7 @@ from app.modules.phase1 import service
 from app.modules.suppliers import service as suppliers
 from app.modules.inventory import stock
 from app.tools.check_phase1_readiness import REQUIRED, INDEXES
+from app.tools.inspect_pilot_schema import inspect as inspect_pilot_schema
 from test_supplier_workflow import FIELDS
 
 class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
@@ -66,6 +67,9 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
     def test_exact_approved_schema_full_receipt_sale_cash_and_second_device(self):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         with self.engine.begin() as db:
+            report=inspect_pilot_schema(db)
+            self.assertFalse(report["columns_not_visible_or_absent"])
+            self.assertFalse(report["indexes_not_visible_or_absent"])
             found = {}
             for table, column in db.execute(text('SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=DATABASE()')):
                 found.setdefault(table, set()).add(column)

@@ -26,12 +26,13 @@ def inspect(db):
     model = Path(__file__).resolve().parents[2] / 'SQL/staging/01_phase1_qa_FRESH_REVIEW_ONLY.sql'
     known = set(re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', model.read_text(encoding='utf-8')))
     tables = []
-    for row in db.execute(text('SELECT table_name,table_type,engine FROM information_schema.tables WHERE table_schema=DATABASE() ORDER BY table_name')).mappings():
+    for row in db.execute(text('SELECT table_name AS table_name,table_type AS table_type,engine AS engine FROM information_schema.tables WHERE table_schema=DATABASE() ORDER BY table_name')).mappings():
         tables.append({'table':_name(row['table_name']), 'type':row['table_type'], 'engine':row['engine']})
     columns = []
     found = {}
-    for row in db.execute(text('''SELECT table_name,column_name,data_type,column_type,is_nullable,
-        numeric_precision,numeric_scale,character_maximum_length
+    for row in db.execute(text('''SELECT table_name AS table_name,column_name AS column_name,data_type AS data_type,
+        column_type AS column_type,is_nullable AS is_nullable,numeric_precision AS numeric_precision,
+        numeric_scale AS numeric_scale,character_maximum_length AS character_maximum_length
         FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY table_name,ordinal_position''')).mappings():
         table, column = _name(row['table_name']), _name(row['column_name'])
         found.setdefault(table,set()).add(column)
@@ -41,7 +42,8 @@ def inspect(db):
                 'nullable':row['is_nullable']=='YES','precision':row['numeric_precision'],
                 'scale':row['numeric_scale'],'length':row['character_maximum_length']})
     indexes = []
-    for row in db.execute(text('''SELECT table_name,index_name,column_name,seq_in_index,non_unique
+    for row in db.execute(text('''SELECT table_name AS table_name,index_name AS index_name,column_name AS column_name,
+        seq_in_index AS seq_in_index,non_unique AS non_unique
         FROM information_schema.statistics WHERE table_schema=DATABASE() ORDER BY table_name,index_name,seq_in_index''')).mappings():
         if row['table_name'] in known:
             indexes.append({'table':_name(row['table_name']),'index':_name(row['index_name']),
