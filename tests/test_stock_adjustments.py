@@ -108,6 +108,29 @@ class StockAdjustmentTests(unittest.TestCase):
         self.app.config["KALLAH_STOCK_ADJUSTMENT_POLICY"] = POLICY
         self.code("STOCK_DISABLED", lambda: self.post(self.op()))
 
+    def test_exact_depletion_to_zero_and_negative_rejection_preserve_ledger(self):
+        self.post(self.op())
+        self.post(self.op(local_sequence=2, expected_balance_version=1, quantity_change="-0.125"))
+        self.code("NEGATIVE_STOCK_BLOCKED", lambda: self.post(self.op(
+            local_sequence=3, expected_balance_version=2, quantity_change="-0.001")))
+        with self.app.app_context():
+            result = stock.read_stock(ACTOR, 10)
+        self.assertEqual((result["on_hand_qty"], result["balance_version"]), ("0.000", 2))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar(), 2)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_sync_operations")).scalar(), 2)
+
+    def test_device_operation_and_sequence_collisions_never_post_again(self):
+        operation = self.op()
+        self.post(operation)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,1)"))
+        self.code("OPERATION_CONFLICT", lambda: self.post(operation, {**ACTOR, "device_id": 22}))
+        self.code("SEQUENCE_CONFLICT", lambda: self.post(self.op(expected_balance_version=1)))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar(), 1)
+            self.assertEqual(db.execute(text("SELECT sync_revision FROM org_tenants WHERE branch_id=11")).scalar(), 1)
+
     def test_unapproved_pin_grant_and_actor_fields_cannot_authorize_or_mutate(self):
         # Future employee grant design is not accepted by the owner-only endpoint.
         for extra in ({"local_pin": "000000"}, {"offline_grant": "authz1.fixture.invalid"},
