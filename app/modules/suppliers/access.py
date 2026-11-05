@@ -11,11 +11,17 @@ from app.core import pilot
 
 def require_feature(db, session, feature, *, qa=False):
     flag = "KALLAH_PHASE1_QA_ENABLED" if qa else "KALLAH_PHASE1_SUPPLIER_ENABLED"
+    authorization = None
     if current_app.config.get("APP_ENV") == "production" and current_app.config.get("KALLAH_PHASE01_PILOT_ENABLED") is True:
-        pilot.recheck(session, feature, db)
+        authorization = pilot.recheck(session, feature, db)
     elif not pilot.enabled(flag, session, feature, db):
         raise ApiError(503, "SUPPLIER_DISABLED", "Supplier/QA workflow is disabled for this device")
     scope = sync._actor(session, require_enabled=False)
+    if authorization is not None and authorization['authorization_source'] == 'device_qa_override':
+        # Fresh live Owner/Diamond/session/license/instance checks above were
+        # performed on THIS transaction. Only approved v2 capabilities can
+        # replace missing commercial entitlement rows for the fixed QA device.
+        return scope, authorization
     sid = session.get("session_id")
     if not isinstance(sid, str) or not sid:
         raise ApiError(401, "INVALID_SESSION", "Current authenticated session required")
@@ -49,11 +55,14 @@ def capability(db, session):
             raise
         manage = False
     now = datetime.now(timezone.utc)
+    expiry = now + timedelta(minutes=5)
+    if 'policy_expires_at' in row:
+        expiry = min(expiry, datetime.fromtimestamp(row['policy_expires_at'], timezone.utc))
     return {"tenant_id":scope["tid"], "branch_id":scope["bid"],
         "device_id":scope["did"], "user_id":scope["uid"], "role_code":"owner",
         "can_manage":manage, "plan":row["plan_code"],
         "permissions":["supplier.read"] + (["supplier.manage"] if manage else []),
-        "checked_at":now.isoformat(), "expires_at":(now+timedelta(minutes=5)).isoformat(),
+        "checked_at":now.isoformat(), "expires_at":expiry.isoformat(),
         "offline_posting":False}
 
 

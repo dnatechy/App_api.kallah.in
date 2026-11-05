@@ -1,7 +1,7 @@
 name: Phase 0 API unit tests
 on:
   push:
-    branches: [phase0-sync-api, phase1-inventory-api, phase1-stock-ledger-api, Publish]
+    branches: [phase0-sync-api, phase1-inventory-api, phase1-stock-ledger-api, phase01-device-qa-policy, Publish]
   pull_request:
     branches: [Publish]
   workflow_dispatch:
@@ -64,6 +64,7 @@ jobs:
       - run: python -m unittest discover -s tests -p test_supplier_mysql.py -v
       - run: python -m unittest discover -s tests -p test_phase1_mysql.py -v
       - run: python -m unittest discover -s tests -p test_phase1_schema_mysql.py -v
+      - run: python -m unittest discover -s tests -p test_device_qa_mysql.py -v
 
       - name: Verify complete disposable backup and restore
         shell: bash
