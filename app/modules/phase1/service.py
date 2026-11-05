@@ -194,7 +194,7 @@ def post(session,operation):
             db.execute(text("INSERT INTO ops_sync_changes(tenant_id,branch_id,change_seq,entity_type,entity_key,record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,:type,:entity,:version,'upsert',:opid)"),{**args,"change":change,"type":event_type,"entity":event_id,"version":version})
         db.execute(text("UPDATE org_tenants SET sync_revision=:change WHERE tenant_id=:tid AND branch_id=:bid"),{**scope,"change":change})
         code="QA_UPI_PENDING" if pending else "QA_POSTED"
-        db.execute(text("INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq) VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,'phase1_document',:entity,:kind,'applied',:code,:entity,:change)"),{**args,"digest":digest,"entity":str(entity),"kind":kind,"code":code,"change":change})
+        db.execute(text("INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq) VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,'phase1_document',:entity,:kind,'applied',:code,:entity,:change)"),{**args,"digest":digest,"entity":str(entity),"kind":"post","code":code,"change":change})
     return receipt(opid,entity,change,pending,False)
 
 

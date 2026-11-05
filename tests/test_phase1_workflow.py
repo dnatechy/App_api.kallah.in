@@ -77,6 +77,11 @@ class Phase1WorkflowTests(unittest.TestCase):
             self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),1)
             self.assertEqual(db.execute(text("SELECT count(*) FROM fin_payments WHERE direction='out'")).scalar(),0)
 
+    def test_receipt_uses_existing_sync_operation_kind_enum(self):
+        self.post(self.operation('cash_open', {'opening_paise':100}))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT operation_kind FROM ops_sync_operations WHERE entity_type='phase1_document'")).scalar(), 'post')
+
     def test_duplicate_invoice_stale_negative_and_float_money_reject_without_effects(self):
         received=self.receive()
         duplicate=self.operation('purchase_receipt',received['payload'])
