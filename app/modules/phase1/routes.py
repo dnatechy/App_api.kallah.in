@@ -36,3 +36,10 @@ def history():
 @require_authentication
 def branch_product(product_id):
     return success(service.branch_product_detail(g.auth_session, product_id))
+
+@blueprint.get("/phase1/stock-movements/<int:product_id>")
+@require_authentication
+def stock_movements(product_id):
+    return success(service.stock_movements(g.auth_session, product_id,
+        before_movement_id=request.args.get("before_movement_id", "0"), limit=request.args.get("limit", "50"),
+        expected_revision=request.args.get("expected_revision")))

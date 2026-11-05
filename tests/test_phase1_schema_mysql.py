@@ -126,6 +126,14 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             product=service.branch_product_detail(other,10)
             self.assertEqual((product['selling_price_paise'],product['record_version'],product['is_available']),(1300,2,False))
             self.assertIn('branch_product',{c['entity_type'] for c in sync.pull(other)['changes']})
+            movements=service.stock_movements(other,10,limit=1)
+            self.assertTrue(movements['has_more'])
+            self.assertEqual(movements['movements'][0]['quantity_change'],'-1.000')
+            earlier=service.stock_movements(other,10,limit=1,before_movement_id=movements['next_before_movement_id'],expected_revision=movements['revision'])
+            self.assertFalse(earlier['has_more'])
+            self.assertEqual(earlier['movements'][0]['quantity_change'],'2.000')
+            self.assertEqual(earlier['on_hand_qty'],'1.000')
+
 
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)

@@ -334,3 +334,38 @@ def branch_product_detail(session, product_id):
         return {"tenant_id":scope["tid"],"branch_id":scope["bid"],"device_id":scope["did"],"user_id":scope["uid"],
             "product_id":pid,"selling_price_paise":None if row["selling_price"] is None else paise(row["selling_price"]),
             "is_available":bool(row["is_available"]),"record_version":int(row["record_version"])}
+
+
+def stock_movements(session, product_id, *, before_movement_id=0, limit=50, expected_revision=None):
+    """Confirmed branch-wide ledger, including purchases/sales from other devices."""
+    stock.policy_actor(session)
+    pid=sync._positive(product_id,"product_id")
+    before=sync._positive(before_movement_id,"before_movement_id",allow_zero=True)
+    size=sync._positive(limit,"limit",maximum=50)
+    revision=None if expected_revision is None else sync._positive(expected_revision,"expected_revision",allow_zero=True)
+    if before and revision is None:raise ApiError(409,"STOCK_SNAPSHOT_REQUIRED","Restart stock history from its first page")
+    engine=sync.get_engine()
+    with write_transaction(engine) as db:
+        scope,actor=require_feature(db,session,"inventory.view",qa=True)
+        branch=sync._branch(db,scope,lock=True,engine=engine)
+        require_feature(db,session,"inventory.view",qa=True)
+        product=stock._product(db,scope,pid)
+        current=int(branch["sync_revision"])
+        if revision is not None and revision != current:raise ApiError(409,"STOCK_SNAPSHOT_CHANGED","Stock history changed; refresh")
+        quantity,version=stock._balance(db,scope,pid,engine)
+        rows=db.execute(text("""SELECT m.movement_id,m.movement_type,m.quantity_change,m.document_id,
+            d.doc_type,d.doc_number,d.doc_status,d.document_note,i.unit_symbol_snapshot
+            FROM inv_stock_movements m
+            LEFT JOIN ops_documents d ON d.document_id=m.document_id AND d.tenant_id=m.tenant_id AND d.branch_id=m.branch_id
+            LEFT JOIN ops_document_items i ON i.line_id=m.document_line_id AND i.document_id=m.document_id AND i.tenant_id=m.tenant_id AND i.branch_id=m.branch_id
+            WHERE m.product_id=:pid AND m.tenant_id=:tid AND m.branch_id=:bid AND (:before=0 OR m.movement_id<:before)
+            ORDER BY m.movement_id DESC LIMIT :size"""),{**scope,"pid":pid,"before":before,"size":size+1}).mappings().all()
+        if any(r["doc_status"]!="posted" or r["unit_symbol_snapshot"] is None for r in rows):
+            raise ApiError(409,"STOCK_RECONCILIATION_REQUIRED","Stock movement source requires review")
+        movements=[{"movement_id":int(r["movement_id"]),"kind":r["movement_type"],"quantity_change":stock.decimal_text(stock.quantity(str(r["quantity_change"]))),
+            "document_id":int(r["document_id"]),"document_kind":r["doc_type"],"document_number":r["doc_number"],"note":r["document_note"],"unit":r["unit_symbol_snapshot"]} for r in rows[:size]]
+        return {"tenant_id":scope["tid"],"branch_id":scope["bid"],"device_id":scope["did"],"user_id":scope["uid"],
+            "plan":actor["plan_code"],"qa_contract":"owner_diamond_zero_tax_v1",
+            "product_id":pid,"on_hand_qty":stock.decimal_text(quantity),"balance_version":version,"unit":product["unit_symbol"],
+            "movements":movements,"revision":current,"before_movement_id":before,
+            "next_before_movement_id":movements[-1]["movement_id"] if movements else before,"has_more":len(rows)>size}

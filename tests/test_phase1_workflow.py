@@ -263,3 +263,32 @@ class Phase1WorkflowTests(unittest.TestCase):
         with self.engine.begin() as db:db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=209'))
         self.assertEqual(self.post(self.operation('branch_product_update',{**payload,'expected_record_version':3})).status_code,403)
         self.assertEqual(self.client.get('/api/v1/phase1/branch-products/10',headers=headers).status_code,200)
+
+    def test_branch_stock_movement_history_is_reconciled_scoped_paged_and_excludes_upi(self):
+        self.receive()
+        cash=self.post(self.operation('cash_open',{'opening_paise':1000})).json['data']['entity_id']
+        self.post(self.operation('sale_cash',{'lines':self.lines('1',1),'cash_session_id':cash,'customer_id':None}))
+        self.post(self.operation('sale_upi_pending',{'lines':self.lines('1',2),'cash_session_id':None,'customer_id':None}))
+        url='/api/v1/phase1/stock-movements/10'
+        headers={'Authorization':'Bearer fixture'}
+        first=self.client.get(url+'?limit=1',headers=headers).json['data']
+        self.assertTrue(first['has_more'])
+        self.assertEqual((first['on_hand_qty'],first['balance_version']),('1.000',2))
+        self.assertEqual((first['movements'][0]['kind'],first['movements'][0]['quantity_change']),('sale_out','-1.000'))
+        second=self.client.get(url+f"?limit=1&before_movement_id={first['next_before_movement_id']}&expected_revision={first['revision']}",headers=headers).json['data']
+        self.assertFalse(second['has_more'])
+        self.assertEqual(second['movements'][0]['kind'],'purchase_in')
+        self.assertEqual(second['movements'][0]['quantity_change'],'2.000')
+        self.assertEqual(self.client.get(url+'?before_movement_id=1',headers=headers).json['error']['code'],'STOCK_SNAPSHOT_REQUIRED')
+        self.assertEqual(self.client.get(url+'?limit=51',headers=headers).status_code,400)
+        self.assertEqual(self.client.get(url).status_code,401)
+        self.assertEqual(self.client.get('/api/v1/phase1/stock-movements/999',headers=headers).status_code,404)
+        self.post(self.operation('cash_manual_in',{'session_id':cash,'amount_paise':1,'reason':'QA revision'}))
+        changed=self.client.get(url+f"?before_movement_id={first['next_before_movement_id']}&expected_revision={first['revision']}",headers=headers)
+        self.assertEqual(changed.json['error']['code'],'STOCK_SNAPSHOT_CHANGED')
+        with self.engine.begin() as db:db.execute(text('UPDATE inv_stock_balances SET on_hand_qty=99'))
+        self.assertEqual(self.client.get(url,headers=headers).json['error']['code'],'STOCK_RECONCILIATION_REQUIRED')
+        with self.engine.begin() as db:
+            db.execute(text('UPDATE inv_stock_balances SET on_hand_qty=1'))
+            db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=208'))
+        self.assertEqual(self.client.get(url,headers=headers).status_code,403)
