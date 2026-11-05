@@ -33,7 +33,8 @@ SCOPE_SQL = text("""
 SELECT t.tenant_id,t.branch_id,t.tenant_name,t.branch_name,t.sync_revision,
        p.plan_code
 FROM org_tenants t
-JOIN org_licenses l ON l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
+JOIN org_devices d ON d.device_id=:did AND d.branch_id=t.branch_id AND d.tenant_id=t.tenant_id
+JOIN org_licenses l ON l.license_id=d.license_id AND l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
 JOIN org_plans p ON p.plan_id=l.plan_id
 WHERE t.tenant_id=:tid AND t.branch_id=:bid
   AND t.tenant_status='active' AND t.branch_status='active'
@@ -348,10 +349,32 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
         }).mappings().all()
     has_more = len(rows) > page_size
     page = rows[:page_size]
-    if page and int(page[0]["change_seq"]) != current + 1:
+    if ((latest > current and not page) or
+            any(int(row["change_seq"]) != current + index + 1 for index, row in enumerate(page))):
         raise ApiError(409, "REBOOTSTRAP_REQUIRED", "Change history has a gap")
-    if any(r["entity_type"] != "sync_probe" for r in page):
+    if any(r["entity_type"] not in ("sync_probe", "stock_balance", "supplier", "phase1_document", "cash_session", "branch_product") for r in page):
         raise ApiError(409, "CLIENT_UPGRADE_REQUIRED", "Unsupported sync entity")
+    if any(r["entity_type"] == "stock_balance" for r in page):
+        # Stock transport uses the same reviewed staging policy as posting.
+        from app.modules.inventory.stock import policy_actor
+        policy_actor(session)
+        with get_engine().connect() as db:
+            registered = _row(db, SCOPE_SQL, scope)
+        if registered is None or registered["plan_code"] != "diamond":
+            raise ApiError(403, "STOCK_NOT_ALLOWED", "Device license does not permit stock sync")
+    if any(r["entity_type"] == "branch_product" for r in page):
+        from app.modules.suppliers.access import require_feature
+        with get_engine().connect() as db:
+            require_feature(db,session,"inventory.view",qa=True)
+    if any(r["entity_type"] == "supplier" for r in page):
+        from app.modules.suppliers.access import require_feature
+        with get_engine().connect() as db:
+            require_feature(db, session, "supplier.view")
+    if any(r["entity_type"] in ("phase1_document","cash_session") for r in page):
+        from app.modules.suppliers.access import require_feature
+        with get_engine().connect() as db:
+            for feature in ("sales.view","purchase.view","cash.view"):
+                require_feature(db,session,feature,qa=True)
     changes = [{
         "change_seq": int(r["change_seq"]),
         "entity_type": r["entity_type"],

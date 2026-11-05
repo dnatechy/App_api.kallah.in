@@ -4,7 +4,8 @@ from uuid import uuid4
 from sqlalchemy import text, event
 from app.core.errors import ApiError
 from app.modules.inventory import stock
-from test_phase0_sync import Phase0SyncTests, ACTOR
+import test_phase0_sync as fixtures
+ACTOR = fixtures.ACTOR
 
 POLICY = {"approved": True, "roles": ["owner"], "plans": ["diamond"],
           "conflict": "reject_stale", "allow_negative": False}
@@ -28,7 +29,7 @@ SCHEMA = [
 
 class StockAdjustmentTests(unittest.TestCase):
     def setUp(self):
-        self.base = Phase0SyncTests()
+        self.base = fixtures.Phase0SyncTests()
         self.base.setUp()
         self.engine, self.app = self.base.engine, self.base.app
         self.app.config.update(APP_ENV="staging", KALLAH_PHASE1_STOCK_ENABLED=True,
@@ -89,13 +90,95 @@ class StockAdjustmentTests(unittest.TestCase):
         self.code("STOCK_RECONCILIATION_REQUIRED", lambda: self.post(self.op(local_sequence=2)))
 
     def test_scope_role_policy_and_production_gates(self):
-        self.code("NOT_ALLOWED", lambda: self.post(self.op(), {**ACTOR, "role_code": "employee"}))
+        for role in ("employee", "senior_employee", "manager"):
+            with self.subTest(role=role):
+                self.code("NOT_ALLOWED", lambda r=role: self.post(self.op(), {**ACTOR, "role_code": r}))
         self.code("PRODUCT_UNAVAILABLE", lambda: self.post(self.op(), {**ACTOR, "tenant_id": 8, "branch_id": 12}))
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_plans VALUES(3,'silver')"))
+            db.execute(text("INSERT INTO org_licenses VALUES(3,7,11,3,'active')"))
+            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,3)"))
+        self.code("STOCK_NOT_ALLOWED", lambda: self.post(self.op(), {**ACTOR, "device_id": 22}))
+        with self.app.app_context():
+            from app.modules.sync import service
+            self.assertEqual(service.bootstrap({**ACTOR, "device_id": 22})["plan"], "silver")
         self.app.config["KALLAH_STOCK_ADJUSTMENT_POLICY"] = None
         self.code("STOCK_POLICY_REQUIRED", lambda: self.post(self.op()))
         self.app.config["APP_ENV"] = "production"
         self.app.config["KALLAH_STOCK_ADJUSTMENT_POLICY"] = POLICY
         self.code("STOCK_DISABLED", lambda: self.post(self.op()))
+
+    def test_second_device_pulls_posted_stock_and_applies_staging_plan_gate(self):
+        from app.modules.sync import service
+        operation = self.op()
+        receipt = self.post(operation)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,1)"))
+        with self.app.app_context():
+            page = service.pull({**ACTOR, "device_id": 22})
+            self.assertEqual(page["next_cursor"], receipt["change_seq"])
+            self.assertEqual(page["changes"][0]["entity_type"], "stock_balance")
+            self.assertEqual(page["changes"][0]["origin_operation_id"], operation["operation_id"])
+            self.assertEqual(service.pull(ACTOR, cursor=page["next_cursor"])["changes"], [])
+            self.app.config["KALLAH_PHASE1_STOCK_ENABLED"] = False
+            self.code("STOCK_DISABLED", lambda: service.pull(ACTOR))
+            self.app.config["KALLAH_PHASE1_STOCK_ENABLED"] = True
+            with self.engine.begin() as db:
+                db.execute(text("INSERT INTO org_plans VALUES(3,'silver')"))
+                db.execute(text("INSERT INTO org_licenses VALUES(3,7,11,3,'active')"))
+                db.execute(text("UPDATE org_devices SET license_id=3 WHERE device_id=22"))
+            self.code("STOCK_NOT_ALLOWED", lambda: service.pull({**ACTOR, "device_id":22}))
+
+    def test_pull_rejects_internal_and_empty_history_gaps(self):
+        from app.modules.sync import service
+        self.post(self.op())
+        self.post(self.op(local_sequence=2, expected_balance_version=1))
+        self.post(self.op(local_sequence=3, expected_balance_version=2))
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM ops_sync_changes WHERE change_seq=2"))
+        with self.app.app_context():
+            self.code("REBOOTSTRAP_REQUIRED", lambda: service.pull(ACTOR))
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM ops_sync_changes"))
+        with self.app.app_context():
+            self.code("REBOOTSTRAP_REQUIRED", lambda: service.pull(ACTOR))
+
+    def test_exact_depletion_to_zero_and_negative_rejection_preserve_ledger(self):
+        self.post(self.op())
+        self.post(self.op(local_sequence=2, expected_balance_version=1, quantity_change="-0.125"))
+        self.code("NEGATIVE_STOCK_BLOCKED", lambda: self.post(self.op(
+            local_sequence=3, expected_balance_version=2, quantity_change="-0.001")))
+        with self.app.app_context():
+            result = stock.read_stock(ACTOR, 10)
+        self.assertEqual((result["on_hand_qty"], result["balance_version"]), ("0.000", 2))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar(), 2)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_sync_operations")).scalar(), 2)
+
+    def test_device_operation_and_sequence_collisions_never_post_again(self):
+        operation = self.op()
+        self.post(operation)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,1)"))
+        self.code("OPERATION_CONFLICT", lambda: self.post(operation, {**ACTOR, "device_id": 22}))
+        self.code("SEQUENCE_CONFLICT", lambda: self.post(self.op(expected_balance_version=1)))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar(), 1)
+            self.assertEqual(db.execute(text("SELECT sync_revision FROM org_tenants WHERE branch_id=11")).scalar(), 1)
+
+    def test_unapproved_pin_grant_and_actor_fields_cannot_authorize_or_mutate(self):
+        # Future employee grant design is not accepted by the owner-only endpoint.
+        for extra in ({"local_pin": "000000"}, {"offline_grant": "authz1.fixture.invalid"},
+                      {"actor_user_id": 99}, {"role_code": "owner"},
+                      {"grant_expires_at": 9999999999}):
+            with self.subTest(field=next(iter(extra))):
+                self.code("INVALID_OPERATION", lambda e=extra: self.post(self.op(**e)))
+        with self.engine.connect() as db:
+            for table in ("ops_documents", "ops_document_items", "inv_stock_movements",
+                          "ops_sync_operations", "ops_sync_changes"):
+                self.assertEqual(db.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar(), 0)
+            self.assertEqual(db.execute(text("SELECT balance_version FROM inv_stock_balances")).scalar(), 0)
+            self.assertEqual(db.execute(text("SELECT sync_revision FROM org_tenants WHERE branch_id=11")).scalar(), 0)
 
     def test_failure_before_receipt_rolls_back_document_ledger_balance_and_cursor(self):
         def fault(conn, clause, multiparams, params, execution_options):

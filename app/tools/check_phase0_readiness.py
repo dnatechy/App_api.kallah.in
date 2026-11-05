@@ -121,7 +121,9 @@ def _configuration():
         raise DiagnosticRequired("CONFIG_INVALID", "CONFIG", field="DB_PORT") from None
 
 
-def check():
+def check(required_columns=None, required_indexes=None):
+    required_columns = REQUIRED if required_columns is None else required_columns
+    required_indexes = REQUIRED_INDEX if required_indexes is None else required_indexes
     stage = "CONFIG"
     try:
         _configuration()
@@ -167,19 +169,19 @@ def check():
             stage = "TIMEZONE"
             timezone = db.execute(text("SELECT @@session.time_zone AS session_timezone")).scalar_one()
             timezone = timezone if timezone in ("+00:00", "+05:30", "SYSTEM", "UTC") else "OTHER"
-        if not set(found).intersection(REQUIRED):
+        if not set(found).intersection(required_columns):
             raise DiagnosticRequired("METADATA_VISIBILITY_UNVERIFIED", "COLUMNS")
         # Report gaps only after ALL read-only queries complete. Metadata may be
         # privilege-filtered: an absent row alone is not proof a table is absent.
-        for table, fields in REQUIRED.items():
+        for table, fields in required_columns.items():
             missing = sorted(fields - found.get(table, set()))
             print(f"{table}: {'NOT_VISIBLE_OR_ABSENT '+','.join(missing) if missing else 'OK'}")
-        missing_indexes = sorted(REQUIRED_INDEX - indices)
+        missing_indexes = sorted(required_indexes - indices)
         for table, index in missing_indexes:
             print(f"NOT_VISIBLE_OR_ABSENT INDEX {table}.{index}")
         print("DB session timezone: " + timezone)
         return not missing_indexes and all(
-            fields <= found.get(table, set()) for table, fields in REQUIRED.items())
+            fields <= found.get(table, set()) for table, fields in required_columns.items())
     except Exception as error:
         raise _safe_failure(error, stage) from None
 

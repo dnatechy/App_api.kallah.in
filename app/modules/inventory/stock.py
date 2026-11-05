@@ -46,7 +46,7 @@ def policy_actor(session):
     return actor
 
 
-def _product(db, scope, product_id):
+def _product(db, scope, product_id, *, require_stock=True):
     row = db.execute(text("""
         SELECT p.product_id,p.product_name,p.track_stock,u.unit_symbol,u.quantity_decimals,
                pl.plan_code
@@ -54,7 +54,8 @@ def _product(db, scope, product_id):
         JOIN mst_products p ON p.product_id=bp.product_id
         JOIN mst_units u ON u.unit_id=p.unit_id
         JOIN org_tenants t ON t.branch_id=bp.branch_id AND t.tenant_id=bp.tenant_id
-        JOIN org_licenses l ON l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
+        JOIN org_devices d ON d.device_id=:did AND d.branch_id=t.branch_id AND d.tenant_id=t.tenant_id
+        JOIN org_licenses l ON l.license_id=d.license_id AND l.branch_id=t.branch_id AND l.tenant_id=t.tenant_id
         JOIN org_plans pl ON pl.plan_id=l.plan_id
         WHERE bp.tenant_id=:tid AND bp.branch_id=:bid AND bp.product_id=:pid
           AND p.status='active' AND u.status='active' AND l.status='active'
@@ -62,7 +63,7 @@ def _product(db, scope, product_id):
     """), {**scope, "pid": product_id}).mappings().first()
     if row is None:
         raise ApiError(404, "PRODUCT_UNAVAILABLE", "Branch product unavailable")
-    if row["plan_code"] != "diamond" or not row["track_stock"]:
+    if row["plan_code"] != "diamond" or (require_stock and not row["track_stock"]):
         raise ApiError(403, "STOCK_NOT_ALLOWED", "Plan or product does not allow this adjustment")
     if type(row["quantity_decimals"]) is not int or not 0 <= row["quantity_decimals"] <= 3:
         raise ApiError(409, "UNIT_UNSUPPORTED", "Unit precision requires review")
@@ -194,3 +195,21 @@ def post_adjustment(session, operation):
 def _receipt(opid, document_id, change_seq, replayed):
     return {"operation_id": opid, "document_id": str(document_id),
             "change_seq": int(change_seq), "status": "applied", "replayed": replayed}
+
+
+def lookup_receipt(session, operation_id):
+    """Read-only original-actor/device receipt check before manual conflict review."""
+    from app.modules.suppliers.access import write_transaction
+    scope=policy_actor(session)
+    opid=sync._uuid(operation_id)
+    engine=sync.get_engine()
+    with write_transaction(engine) as db:
+        sync._branch(db,scope,lock=True,engine=engine)
+        registered=sync._row(db,sync.SCOPE_SQL,scope)
+        if registered is None or registered["plan_code"]!="diamond":
+            raise ApiError(403,"STOCK_NOT_ALLOWED","Current device license does not permit stock review")
+        row=db.execute(text("SELECT user_id,device_id,result_code,result_entity_key,last_change_seq FROM ops_sync_operations WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid"),{**scope,"opid":opid}).mappings().first()
+        if row is None:raise ApiError(404,"STOCK_RECEIPT_NOT_FOUND","No committed adjustment receipt exists")
+        if row["user_id"]!=scope["uid"] or row["device_id"]!=scope["did"] or row["result_code"]!="STOCK_ADJUSTED":
+            raise ApiError(403,"RECEIPT_NOT_ALLOWED","Receipt belongs to another actor, device or workflow")
+        return _receipt(opid,row["result_entity_key"],row["last_change_seq"],True)

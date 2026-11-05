@@ -24,6 +24,14 @@ def load_settings() -> dict:
         "KALLAH_SYNC_PHASE0_ENABLED": os.getenv("KALLAH_SYNC_PHASE0_ENABLED", "false").lower() == "true",
         "KALLAH_PHASE1_INVENTORY_READ_ENABLED": os.getenv(
             "KALLAH_PHASE1_INVENTORY_READ_ENABLED", "false").lower() == "true",
+        # Production hard-lock is also enforced by inventory.stock.policy_actor.
+        "KALLAH_PHASE1_STOCK_ENABLED": os.getenv("KALLAH_PHASE1_STOCK_ENABLED", "false").lower() == "true",
+        "KALLAH_STOCK_ADJUSTMENT_POLICY": {
+            "approved": True, "roles": ["owner"], "plans": ["diamond"],
+            "conflict": "reject_stale", "allow_negative": False,
+        },
+        "KALLAH_PHASE1_SUPPLIER_ENABLED": os.getenv("KALLAH_PHASE1_SUPPLIER_ENABLED", "false").lower() == "true",
+        "KALLAH_PHASE1_QA_ENABLED": os.getenv("KALLAH_PHASE1_QA_ENABLED", "false").lower() == "true",
         "ADMIN_CODE_SECRET": os.getenv("KALLAH_ADMIN_CODE_SECRET_HEX", ""),
         "ADMIN_ALLOWED_ORIGINS": _admin_origins(),
     }

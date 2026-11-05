@@ -45,3 +45,10 @@ def stock_balance(product_id):
 def stock_adjustment():
     from .stock import post_adjustment
     return success(post_adjustment(g.auth_session, request.get_json(silent=True)))
+
+
+@blueprint.get("/inventory/adjustments/receipts/<operation_id>")
+@require_authentication
+def stock_adjustment_receipt(operation_id):
+    from .stock import lookup_receipt
+    return success(lookup_receipt(g.auth_session, operation_id))

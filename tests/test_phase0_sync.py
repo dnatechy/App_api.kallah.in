@@ -27,6 +27,9 @@ CREATE TABLE org_licenses (
  license_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER,
  plan_id INTEGER, status TEXT
 );
+CREATE TABLE org_devices (
+ device_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, license_id INTEGER
+);
 CREATE TABLE mst_categories (
  category_id INTEGER PRIMARY KEY, category_name TEXT, status TEXT
 );
@@ -81,6 +84,7 @@ class Phase0SyncTests(unittest.TestCase):
                  (8,12,'Other Tenant','Private Branch','active','active',0)
             """))
             db.execute(text("INSERT INTO org_plans VALUES (2,'diamond')"))
+            db.execute(text("INSERT INTO org_devices VALUES(21,7,11,1)"))
             db.execute(text("""
                 INSERT INTO org_licenses VALUES
                   (1,7,11,2,'active'),(2,8,12,2,'active')
