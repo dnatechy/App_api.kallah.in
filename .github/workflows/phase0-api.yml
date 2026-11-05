@@ -86,5 +86,21 @@ jobs:
           for database in kallah_phase0_ci kallah_restore_ci; do
             docker exec "$CI_CONTAINER" "$CI_DUMP" -uroot -pephemeral_ci_only --single-transaction --quick --hex-blob --routines --events --triggers --compact --skip-comments --skip-dump-date --skip-extended-insert --order-by-primary --skip-add-drop-table --no-create-db "$database" > "$RUNNER_TEMP/$database-canonical.sql"
           done
-          cmp -s "$RUNNER_TEMP/kallah_phase0_ci-canonical.sql" "$RUNNER_TEMP/kallah_restore_ci-canonical.sql"
+          if ! cmp -s "$RUNNER_TEMP/kallah_phase0_ci-canonical.sql" "$RUNNER_TEMP/kallah_restore_ci-canonical.sql"; then
+            python - <<'PY'
+          import difflib,os,pathlib
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          first=(root/'kallah_phase0_ci-canonical.sql').read_text().splitlines()
+          second=(root/'kallah_restore_ci-canonical.sql').read_text().splitlines()
+          changed=list(difflib.unified_diff(first,second,n=0))
+          for line in changed[:80]:
+              if line.startswith(('---','+++','@@')): print(line)
+              elif line[:1] in '+-':
+                  value=line[1:].lstrip()
+                  if value.startswith(('INSERT','REPLACE')): print(line[0]+'[RECORD CONTENT WITHHELD]')
+                  elif len(line)<500: print(line)
+                  else: print(line[0]+'[LONG SQL WITHHELD]')
+          PY
+            exit 1
+          fi
           echo 'DISPOSABLE_BACKUP_RESTORE_OK - not a live hosting backup'
