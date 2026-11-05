@@ -85,7 +85,7 @@ class Phase0MysqlConcurrencyTests(unittest.TestCase):
                 ) ENGINE=InnoDB
             """))
         cls.app = create_app({
-            "TESTING": True, "KALLAH_SYNC_PHASE0_ENABLED": True,
+            "TESTING": True, "APP_ENV": "development", "KALLAH_SYNC_PHASE0_ENABLED": True,
             "PLATFORM_ADMIN_ENABLED": False,
         })
 
