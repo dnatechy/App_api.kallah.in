@@ -138,3 +138,52 @@ class Phase1WorkflowTests(unittest.TestCase):
         denied=self.post(self.operation('cash_manual_out',{'session_id':cash,'amount_paise':1,'reason':'Closed session'}))
         self.assertEqual(denied.json['error']['code'],'CASH_SESSION_CONFLICT')
         with self.engine.connect() as db:self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),2)
+
+    def test_cash_ledger_pages_link_sales_and_reject_changed_snapshot(self):
+        self.receive()
+        cash=self.post(self.operation('cash_open',{'opening_paise':1000})).json['data']['entity_id']
+        self.post(self.operation('sale_cash',{'lines':self.lines('1',1),'cash_session_id':cash,'customer_id':None}))
+        self.post(self.operation('sale_upi_pending',{'lines':self.lines('1',2),'cash_session_id':None,'customer_id':None}))
+        self.post(self.operation('cash_manual_out',{'session_id':cash,'amount_paise':50,'reason':'QA audit reason'}))
+        url=f'/api/v1/phase1/cash-sessions/{cash}/entries'
+        headers={'Authorization':'Bearer fixture'}
+        first=self.client.get(url+'?limit=1',headers=headers).json['data']
+        self.assertTrue(first['has_more'])
+        self.assertEqual(first['session']['expected_paise'],2150)
+        entry=first['entries'][0]
+        self.assertEqual((entry['kind'],entry['amount_paise']),('payment',1200))
+        self.assertIsNotNone(entry['payment_id'])
+        self.assertTrue(entry['document_number'].startswith('S-'))
+        second=self.client.get(url+f"?limit=1&after_entry_id={first['next_after_entry_id']}&snapshot={first['snapshot']}",headers=headers).json['data']
+        self.assertFalse(second['has_more'])
+        self.assertEqual(second['entries'][0]['note'],'QA audit reason')
+        self.assertEqual(second['entries'][0]['direction'],'out')
+        self.assertIsNone(second['entries'][0]['document_id'])
+        self.assertEqual(self.client.get(url+'?after_entry_id=1',headers=headers).json['error']['code'],'CASH_SNAPSHOT_REQUIRED')
+        self.assertEqual(self.client.get(url+'?limit=101',headers=headers).status_code,400)
+        self.assertEqual(self.client.get(url+'?after_entry_id=1&snapshot=bad',headers=headers).status_code,400)
+        self.post(self.operation('cash_close',{'session_id':cash,'counted_paise':2100}))
+        changed=self.client.get(url+f"?after_entry_id={first['next_after_entry_id']}&snapshot={first['snapshot']}",headers=headers)
+        self.assertEqual(changed.json['error']['code'],'CASH_SNAPSHOT_CHANGED')
+        closed=self.client.get(url,headers=headers).json['data']
+        self.assertEqual(closed['session']['variance_paise'],-50)
+        self.assertEqual(len(closed['entries']),2) # pending UPI is never a cash entry.
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT count(*) FROM fin_cash_entries')).scalar(),2)
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)
+
+    def test_cash_ledger_current_entitlement_scope_and_production_gate(self):
+        cash=self.post(self.operation('cash_open',{'opening_paise':0})).json['data']['entity_id']
+        url=f'/api/v1/phase1/cash-sessions/{cash}/entries'
+        headers={'Authorization':'Bearer fixture'}
+        self.assertEqual(self.client.get(url).status_code,401)
+        self.assertEqual(self.client.get('/api/v1/phase1/cash-sessions/999/entries',headers=headers).json['error']['code'],'CASH_SESSION_UNAVAILABLE')
+        with self.engine.begin() as db:db.execute(text('UPDATE fin_cash_sessions SET branch_id=999'))
+        self.assertEqual(self.client.get(url,headers=headers).status_code,404)
+        with self.engine.begin() as db:
+            db.execute(text('UPDATE fin_cash_sessions SET branch_id=11'))
+            db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=205'))
+        self.assertEqual(self.client.get(url,headers=headers).status_code,403)
+        with self.engine.begin() as db:db.execute(text('UPDATE org_plan_entitlements SET is_enabled=1'))
+        self.app.config['APP_ENV']='production'
+        self.assertEqual(self.client.get(url,headers=headers).json['error']['code'],'SUPPLIER_DISABLED')

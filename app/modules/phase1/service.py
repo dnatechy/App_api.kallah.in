@@ -79,7 +79,6 @@ def document_lines(db,scope,doc):
 
 
 def detail(session,document_id):
-    state=read_state(session)
     # Recheck the current scope and return the immutable posted line snapshots,
     # including receipts that no longer appear in the latest100 summary.
     with sync.get_engine().connect() as db:
@@ -231,3 +230,48 @@ def lookup_receipt(session,operation_id):
         if row["user_id"]!=scope["uid"] or row["device_id"]!=scope["did"] or row["result_code"] not in ("QA_POSTED","QA_UPI_PENDING"):
             raise ApiError(403,"RECEIPT_NOT_ALLOWED","Receipt belongs to a different actor or device")
         return receipt(opid,row["result_entity_key"],row["last_change_seq"],row["result_code"]=="QA_UPI_PENDING",True)
+
+
+def cash_ledger(session, session_id, *, after_entry_id=0, limit=100, snapshot=None):
+    """Read-only, branch-scoped immutable cash audit; no expense/settlement rights."""
+    sid = sync._positive(session_id, "session_id")
+    after = sync._positive(after_entry_id, "after_entry_id", allow_zero=True)
+    size = sync._positive(limit, "limit", maximum=100)
+    if snapshot is not None and (not isinstance(snapshot, str) or
+            len(snapshot) != 64 or any(c not in "0123456789abcdef" for c in snapshot)):
+        raise ApiError(400, "INVALID_INPUT", "Invalid cash snapshot")
+    if after and snapshot is None:
+        raise ApiError(409, "CASH_SNAPSHOT_REQUIRED", "Restart from the first cash page")
+    engine = sync.get_engine()
+    # Coordinate with the same branch lock used by cash writers. No row changes.
+    with write_transaction(engine) as db:
+        scope, actor = require_feature(db, session, "cash.view", qa=True)
+        sync._branch(db, scope, lock=True, engine=engine)
+        require_feature(db, session, "cash.view", qa=True)
+        row = db.execute(text("SELECT * FROM fin_cash_sessions WHERE session_id=:sid AND tenant_id=:tid AND branch_id=:bid"), {**scope, "sid":sid}).mappings().first()
+        if row is None:
+            raise ApiError(404, "CASH_SESSION_UNAVAILABLE", "Cash session outside this branch")
+        expected = expected_cash(db, row)
+        counted = None if row["counted_close_amount"] is None else paise(row["counted_close_amount"])
+        summary = {"session_id":sid, "status":row["session_status"],
+            "opening_paise":paise(row["opening_amount"]), "expected_paise":expected,
+            "counted_paise":counted, "variance_paise":None if counted is None else counted-expected}
+        last = int(db.execute(text("SELECT COALESCE(MAX(cash_entry_id),0) FROM fin_cash_entries WHERE session_id=:sid AND tenant_id=:tid AND branch_id=:bid"), {**scope, "sid":sid}).scalar())
+        current = hashlib.sha256(json.dumps({**summary, "last_entry_id":last}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if snapshot is not None and snapshot != current:
+            raise ApiError(409, "CASH_SNAPSHOT_CHANGED", "Cash changed; refresh from the first page")
+        if after > last:
+            raise ApiError(400, "INVALID_INPUT", "Cash cursor exceeds this session")
+        rows = db.execute(text("""SELECT e.cash_entry_id,e.entry_kind,e.direction,e.amount,e.note,
+            e.source_payment_id,p.document_id,d.doc_number FROM fin_cash_entries e
+            LEFT JOIN fin_payments p ON p.payment_id=e.source_payment_id AND p.tenant_id=e.tenant_id AND p.branch_id=e.branch_id
+            LEFT JOIN ops_documents d ON d.document_id=p.document_id AND d.tenant_id=e.tenant_id AND d.branch_id=e.branch_id
+            WHERE e.session_id=:sid AND e.tenant_id=:tid AND e.branch_id=:bid AND e.cash_entry_id>:after
+            ORDER BY e.cash_entry_id LIMIT :size"""), {**scope, "sid":sid, "after":after, "size":size+1}).mappings().all()
+        entries = [{"cash_entry_id":int(r["cash_entry_id"]), "kind":r["entry_kind"], "direction":r["direction"],
+            "amount_paise":paise(r["amount"]), "note":r["note"], "payment_id":r["source_payment_id"],
+            "document_id":r["document_id"], "document_number":r["doc_number"]} for r in rows[:size]]
+        return {"tenant_id":scope["tid"], "branch_id":scope["bid"], "device_id":scope["did"],
+            "user_id":scope["uid"], "plan":actor["plan_code"], "qa_contract":"owner_diamond_zero_tax_v1",
+            "session":summary, "entries":entries, "snapshot":current, "after_entry_id":after,
+            "next_after_entry_id":entries[-1]["cash_entry_id"] if entries else after, "has_more":len(rows)>size}

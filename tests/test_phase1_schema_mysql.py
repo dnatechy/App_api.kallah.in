@@ -102,6 +102,15 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             state = service.read_state(other)
             self.assertEqual(state['cash_sessions'][0]['expected_paise'],11500)
             self.assertEqual(state['cash_sessions'][0]['variance_paise'],-100)
+            ledger = service.cash_ledger(other,cash,limit=2)
+            self.assertTrue(ledger['has_more'])
+            self.assertEqual(ledger['entries'][0]['document_id'],state['documents'][1]['document_id'])
+            self.assertEqual(ledger['entries'][0]['amount_paise'],1200)
+            final = service.cash_ledger(other,cash,after_entry_id=ledger['next_after_entry_id'],limit=2,snapshot=ledger['snapshot'])
+            self.assertFalse(final['has_more'])
+            self.assertEqual(final['entries'][0]['kind'],'manual_out')
+            self.assertEqual(final['session']['expected_paise'],11500)
+
             self.assertIn('phase1_document', {c['entity_type'] for c in sync.pull(other)['changes']})
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(),2)

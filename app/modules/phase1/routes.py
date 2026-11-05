@@ -17,3 +17,10 @@ def document(document_id): return success(service.detail(g.auth_session,document
 @blueprint.get("/phase1/receipts/<operation_id>")
 @require_authentication
 def receipt(operation_id):return success(service.lookup_receipt(g.auth_session,operation_id))
+
+@blueprint.get("/phase1/cash-sessions/<int:session_id>/entries")
+@require_authentication
+def cash_entries(session_id):
+    return success(service.cash_ledger(g.auth_session, session_id,
+        after_entry_id=request.args.get("after_entry_id", "0"),
+        limit=request.args.get("limit", "100"), snapshot=request.args.get("snapshot")))
