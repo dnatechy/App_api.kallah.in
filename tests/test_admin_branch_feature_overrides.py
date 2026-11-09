@@ -149,5 +149,20 @@ class BranchFeatureOverridesTests(unittest.TestCase):
         self.assertEqual(duplicate.get_json()['error']['code'], 'ALREADY_EXISTS')
 
 
+    def test_branch_enable_cannot_override_explicit_global_plan_disable(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.entitlements).values(
+                plan_id=1, feature_id=101, is_enabled=0, updated_at=m.utc()))
+        self.assertFalse(self.effective(1)['101']['allowed'])
+        self.assertFalse(self.effective(2)['101']['allowed'])
+        response = self.request('/approvals', 'POST', {
+            'idempotency_key': c.uid(), 'resource': 'branch-features',
+            'operation': 'create', 'reason': 'Try to override plan lock',
+            'changes': {'tenant_id': '1', 'branch_id': '1',
+                        'feature_id': '101', 'is_enabled': True}})
+        self.assertEqual(response.status_code, 409, response.get_json())
+        self.assertEqual(response.get_json()['error']['code'], 'PLAN_DENIED')
+
+
 if __name__ == '__main__':
     unittest.main()
