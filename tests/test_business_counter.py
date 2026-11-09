@@ -53,6 +53,58 @@ class CounterTests(unittest.TestCase):
             payload.update(session_id=cash['session_id'], expected_snapshot=cash['snapshot'])
         return self.op('sale_upi_pending' if pending else 'sale_cash', payload)
 
+    def test_customer_directory_is_branch_scoped_and_independent_of_sales_attach(self):
+        # The disposable QA sqlite schema intentionally contains only a minimal
+        # customer stub; add production fields for this isolated read contract.
+        with self.engine.begin() as db:
+            for column in (
+                'customer_code VARCHAR(50)', 'customer_name VARCHAR(140)',
+                'contact_name VARCHAR(120)', 'phone_e164 VARCHAR(20)',
+                'email VARCHAR(191)', 'address_line VARCHAR(255)',
+                'gstin VARCHAR(15)', 'marketing_opt_in INT DEFAULT 0',
+                'record_version BIGINT DEFAULT 1'):
+                db.execute(text('ALTER TABLE mst_customers ADD COLUMN ' + column))
+            for cid, tenant, branch, name, status in (
+                (9001, 7, 11, 'Alpha Customer', 'active'),
+                (9002, 7, 11, 'Beta Customer', 'disabled'),
+                (9003, 7, 11, 'Archived Secret', 'deleted'),
+                (9004, 7, 12, 'Other Branch Secret', 'active'),
+                (9005, 8, 11, 'Other Tenant Secret', 'active')):
+                db.execute(text("""INSERT INTO mst_customers
+                    (customer_id,tenant_id,branch_id,status,customer_code,customer_name,
+                     phone_e164,record_version)
+                    VALUES(:cid,:tenant,:branch,:status,:code,:name,'+919900000000',1)"""),
+                    {'cid': cid, 'tenant': tenant, 'branch': branch,
+                     'status': status, 'name': name, 'code': 'C-' + str(cid)})
+        page = self.get('/customers?limit=1')
+        self.assertEqual(page.status_code, 200, page.json)
+        rows = page.json['data']['customers']
+        self.assertEqual([(r['customer_id'], r['customer_name']) for r in rows],
+                         [(9001, 'Alpha Customer')])
+        self.assertEqual(page.json['data']['next_after_customer_id'], 9001)
+        next_page = self.get('/customers?after_customer_id=9001&limit=5')
+        self.assertEqual([r['customer_id'] for r in next_page.json['data']['customers']], [9002])
+        self.assertEqual(self.get('/customers?status=disabled').json['data']['customers'][0]['customer_id'], 9002)
+        self.assertEqual(self.get('/customers?status=deleted').status_code, 400)
+        self.assertEqual(self.get('/customers?tenant_id=8').status_code, 400)
+        self.assertEqual(self.get('/customers/9004').status_code, 404)
+        self.assertEqual(self.get('/customers/9003').status_code, 404)
+        detail = self.get('/customers/9001')
+        self.assertEqual(detail.status_code, 200, detail.json)
+        self.assertEqual(detail.json['data']['customer']['phone_e164'], '+919900000000')
+        self.assertEqual(detail.json['data']['authorization']['permission'], 'customer.view')
+        with self.engine.begin() as db:
+            db.execute(text("""UPDATE org_plan_entitlements SET is_enabled=0
+                WHERE feature_id=(SELECT feature_id FROM org_features
+                                  WHERE feature_code='sales.customer_attach')"""))
+        self.assertEqual(self.get('/sales/customers').status_code, 403)
+        self.assertEqual(self.get('/customers').status_code, 200)
+        with self.engine.begin() as db:
+            db.execute(text("""INSERT INTO org_branch_feature_overrides
+                SELECT 7,11,feature_id,0 FROM org_features WHERE feature_code='customer.view'"""))
+        self.assertEqual(self.get('/customers').status_code, 403)
+        self.assertEqual(self.get('/customers/9001').status_code, 403)
+
     def test_normal_cash_sale_exact_stock_ledger_receipt_close_and_all_plans(self):
         for plan in ('mini', 'silver', 'gold', 'diamond'):
             self.base.base.sql("UPDATE org_plans SET plan_code='" + plan + "'")

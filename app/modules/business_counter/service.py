@@ -358,3 +358,45 @@ def customers(session, *, search='', after_customer_id='0', limit='30'):
             ORDER BY customer_id LIMIT :size"""), {**scope, 'after': after, 'search': literal, 'size': size + 1}).mappings().all()
         return {'authorization': authorization, 'customers': [dict(r) for r in rows[:size]],
                 'next_after_customer_id': int(rows[size - 1]['customer_id']) if len(rows) > size else None}
+
+# Ordinary branch Customer directory: independent of the Sales attach grant.
+# Customer identities are always derived from the current authenticated scope;
+# deleted rows stay persisted for receipt history but are never returned here.
+def customer_directory(session, *, search='', status='', after_customer_id='0', limit='30'):
+    after = sync._positive(after_customer_id, 'after_customer_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=100)
+    if not isinstance(search, str) or len(search) > 80 or any(ord(c) < 32 for c in search):
+        raise ApiError(400, 'INVALID_INPUT', 'Invalid customer search')
+    if status not in ('', 'active', 'disabled'):
+        raise ApiError(400, 'INVALID_INPUT', 'Invalid customer status')
+    literal = '%' + search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+    with sync.get_engine().begin() as db:
+        scope, authorization = require_action(db, session, 'customer.view')
+        rows = db.execute(text("""SELECT customer_id,customer_code,customer_name,status,record_version
+            FROM mst_customers
+            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id>:after
+              AND status IN ('active','disabled') AND (:status='' OR status=:status)
+              AND (customer_name LIKE :search ESCAPE '!' OR customer_code LIKE :search ESCAPE '!')
+            ORDER BY customer_id LIMIT :size"""),
+            {**scope, 'after': after, 'status': status, 'search': literal, 'size': size + 1}).mappings().all()
+        shown = [dict(row) for row in rows[:size]]
+        return {'authorization': authorization, 'customers': shown,
+                'next_after_customer_id': int(shown[-1]['customer_id']) if len(rows) > size else None}
+
+
+def customer_detail(session, customer_id):
+    customer_id = sync._positive(customer_id, 'customer_id')
+    with sync.get_engine().begin() as db:
+        scope, authorization = require_action(db, session, 'customer.view')
+        row = db.execute(text("""SELECT customer_id,customer_code,customer_name,contact_name,
+            phone_e164,email,address_line,gstin,marketing_opt_in,status,record_version
+            FROM mst_customers
+            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+              AND status IN ('active','disabled')"""),
+            {**scope, 'cid': customer_id}).mappings().first()
+        if row is None:
+            raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Customer unavailable in this branch')
+        data = dict(row)
+        data['marketing_opt_in'] = bool(data['marketing_opt_in'])
+        return {'authorization': authorization, 'customer': data}
+

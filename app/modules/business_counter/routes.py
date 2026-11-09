@@ -58,6 +58,19 @@ def customers():
     return success(service.customers(g.auth_session, **query('after_customer_id', 'limit', 'search')))
 
 
+@blueprint.get('/customers')
+@require_authentication
+def customer_directory():
+    return success(service.customer_directory(g.auth_session, **query('after_customer_id', 'limit', 'search', 'status')))
+
+
+@blueprint.get('/customers/<int:customer_id>')
+@require_authentication
+def customer_detail(customer_id):
+    query()
+    return success(service.customer_detail(g.auth_session, customer_id))
+
+
 @blueprint.get('/inventory/movements/<int:product_id>')
 @require_authentication
 def stock_movements(product_id):
