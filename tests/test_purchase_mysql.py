@@ -32,7 +32,7 @@ class PurchaseMysqlTests(unittest.TestCase):
             raise unittest.SkipTest('No newly owned disposable Purchase MySQL schema')
         url = make_url(raw)
         if (url.drivername != 'mysql+pymysql' or url.host != '127.0.0.1'
-                or not url.port or url.port == 3306
+                or not url.port or (url.port == 3306 and os.getenv('GITHUB_ACTIONS') != 'true')
                 or not re.fullmatch(r'purchase_read_[a-f0-9]{8}_kallah_qa', url.database or '')
                 or not re.fullmatch(r'[a-f0-9]{64}', marker)):
             raise RuntimeError('Refusing Purchase fixtures outside a new, owned loopback test schema')

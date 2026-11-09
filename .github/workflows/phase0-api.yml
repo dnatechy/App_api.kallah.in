@@ -66,6 +66,11 @@ jobs:
       - run: python -m unittest discover -s tests -p test_phase1_schema_mysql.py -v
       - run: python -m unittest discover -s tests -p test_device_qa_mysql.py -v
 
+      - name: Verify normal Purchase reads in a fresh owned schema
+        env:
+          KALLAH_PURCHASE_CI_ENGINE: ${{ matrix.engine }}
+        run: python tests/run_purchase_mysql_ci.py
+
       - name: Verify complete disposable backup and restore
         shell: bash
         env:
