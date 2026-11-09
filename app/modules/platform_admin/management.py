@@ -49,6 +49,7 @@ plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_
 features = table('org_features', 'feature_id feature_code feature_name feature_group min_plan_level is_system_owner_only status updated_at', 'feature_id')
 entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
 permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
+branch_features = table('org_branch_feature_overrides', 'tenant_id branch_id feature_id is_enabled created_at updated_at', None)
 licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest activation_key_wrapped status valid_from valid_until created_at updated_at', 'license_id')
 devices = table('org_devices', 'device_id tenant_id branch_id license_id install_key_digest platform device_label status activated_at last_verified_at revoked_at activation_claimed_at installation_instance_id updated_at', 'device_id')
 usage = table('org_branch_usage', 'branch_id tenant_id db_used_bytes media_used_bytes media_file_count measured_at updated_at', 'branch_id')
@@ -62,6 +63,7 @@ RESOURCES = {
  'features': (features, 'feature_id', set()),
  'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
  'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
+ 'branch-features': (branch_features, ('branch_id', 'feature_id'), {'is_enabled'}),
  'licenses': (licenses, 'license_id', {'plan_id', 'plan_code', 'status', 'valid_from', 'valid_until'}),
  'devices': (devices, 'device_id', {'device_label', 'status'}),
  'usage': (usage, 'branch_id', set()),
@@ -96,6 +98,14 @@ def plan_feature_enabled(db, plan, feature):
         entitlements.c.plan_id == plan['plan_id'],
         entitlements.c.feature_id == feature['feature_id'])).scalar_one_or_none()
     return explicit != 0  # Missing = default enabled by approved tier matrix.
+
+
+def branch_feature_enabled(db, branch_id, feature_id):
+    """Branch-specific business-feature gate; no row means inherited plan default."""
+    value = db.execute(select(branch_features.c.is_enabled).where(
+        branch_features.c.branch_id == branch_id,
+        branch_features.c.feature_id == feature_id)).scalar_one_or_none()
+    return value != 0
 
 
 def utc():
@@ -220,7 +230,7 @@ def listing(db, name, params):
         clauses.append(tbl.c.tenant_id.in_(
             select(branches.c.tenant_id).where(
                 branches.c.tenant_status != 'deleted')))
-    if name in ('licenses', 'devices', 'assignments', 'usage'):
+    if name in ('licenses', 'devices', 'assignments', 'usage', 'branch-features'):
         clauses.append(tbl.c.branch_id.in_(select(branches.c.branch_id).where(
             branches.c.branch_status != 'deleted',
             branches.c.tenant_status != 'deleted')))
@@ -387,6 +397,7 @@ def normalize(name, changes, create=False):
           'licenses': {'tenant_id', 'branch_id'},
           'devices': {'tenant_id', 'branch_id', 'license_id', 'platform'},
           'permissions': {'tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'},
+          'branch-features': {'tenant_id', 'branch_id', 'feature_id'},
           'entitlements': {'plan_id', 'feature_id'},
         }.get(name, set())
     if not isinstance(changes, dict) or not changes or set(changes) - allowed:
@@ -613,7 +624,7 @@ def validate(db, name, values, old=None):
                     c.fail('LAST_OWNER', 409,
                            'Assign a different branch owner before archiving this user.')
         return merged
-    if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions'):
+    if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions', 'branch-features'):
         required(merged, 'tenant_id')
         tenant = locked(db, branches, branches.c.tenant_id == merged['tenant_id'])
         if tenant['tenant_status'] == 'deleted':
@@ -764,13 +775,34 @@ def validate(db, name, values, old=None):
                 device_limit_error(plan, lic, count + int(old.get('status') == 'active'))
         if old.get('revoked_at') and merged.get('status') != 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked device needs a separately reviewed recovery procedure')
-    if name in ('permissions', 'entitlements'):
+    if name in ('permissions', 'entitlements', 'branch-features'):
         required(merged, 'feature_id')
         feature = locked(db, features, features.c.feature_id == merged['feature_id'])
         if name == 'entitlements':
             required(merged, 'plan_id', 'is_enabled')
             if merged['is_enabled'] and not eligible_for_plan(feature, plan):
                 c.fail('PLAN_DENIED', 409, 'Feature is not available within this plan tier')
+        if name == 'branch-features':
+            required(merged, 'tenant_id', 'branch_id', 'feature_id', 'is_enabled')
+            if feature['is_system_owner_only']:
+                c.fail('OWNER_IMPLICIT', 400, 'System-owner recovery features cannot be overridden')
+            if not old:
+                duplicate = db.execute(select(branch_features.c.feature_id).where(
+                    branch_features.c.branch_id == merged['branch_id'],
+                    branch_features.c.feature_id == merged['feature_id']).with_for_update()).first()
+                if duplicate:
+                    c.fail('ALREADY_EXISTS', 409, 'Branch feature setting already exists; refresh and update')
+            if merged['is_enabled']:
+                lic = locked(db, licenses, and_(
+                    licenses.c.branch_id == merged['branch_id'],
+                    licenses.c.tenant_id == merged['tenant_id']))
+                if (lic['status'] != 'active' or not lic['valid_until'] or
+                        lic['valid_until'] <= utc() or
+                        (lic['valid_from'] and lic['valid_from'] > utc())):
+                    c.fail('LICENSE_INACTIVE', 409, 'Current active branch license is required')
+                scoped_plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+                if not plan_feature_enabled(db, scoped_plan, feature):
+                    c.fail('PLAN_DENIED', 409, 'Feature is not enabled in this branch plan tier')
         if name == 'permissions':
             required(merged, 'branch_id', 'user_id', 'role_code', 'is_allowed')
             if merged['role_code'] == 'owner' or feature['is_system_owner_only']:
@@ -792,6 +824,8 @@ def validate(db, name, values, old=None):
                     scoped_plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
                     if not plan_feature_enabled(db, scoped_plan, feature):
                         c.fail('PLAN_DENIED', 409, 'Feature is disabled for this branch plan')
+                    if not branch_feature_enabled(db, bid, feature['feature_id']):
+                        c.fail('BRANCH_DENIED', 409, 'Feature is disabled for this branch')
     return merged
 
 
@@ -1178,6 +1212,10 @@ def effective_permissions(db, params):
         explicit = dict(db.execute(select(
             entitlements.c.feature_id, entitlements.c.is_enabled
         ).where(entitlements.c.plan_id == plan['plan_id'])).all())
+    branch_switches = dict(db.execute(select(
+        branch_features.c.feature_id, branch_features.c.is_enabled
+    ).where(branch_features.c.tenant_id == branch['tenant_id'],
+            branch_features.c.branch_id == bid)).all())
     overrides = list(db.execute(select(permissions).where(
         permissions.c.tenant_id == branch['tenant_id'],
         permissions.c.branch_id.in_([0, bid]),
@@ -1190,8 +1228,10 @@ def effective_permissions(db, params):
                 allowed, reason = 'owner' in roles, 'Tenant Owner system control'
             elif not plan or not eligible_for_plan(feature, plan) or explicit.get(feature['feature_id'], 1) != 1:
                 reason = 'Missing active license, feature above tier or plan disabled'
+            elif branch_switches.get(feature['feature_id'], 1) != 1:
+                reason = 'Feature disabled for this branch'
             elif 'owner' in roles:
-                allowed, reason = True, 'Implicit tenant Owner with plan entitlement'
+                allowed, reason = True, 'Implicit tenant Owner with plan and branch feature enabled'
             else:
                 matches = [r for r in overrides if r['feature_id'] == feature['feature_id'] and r['role_code'] in roles]
                 matches.sort(key=lambda r: (int(r['branch_id'] != 0)*2 + int(r['user_id'] != 0)), reverse=True)
