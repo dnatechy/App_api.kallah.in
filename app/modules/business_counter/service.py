@@ -38,6 +38,13 @@ FEATURES = {
     'employee_profile_update': ('employee.manage', 'employee.profile'),
     'employee_clock_in': ('employee.attendance', 'employee.clock_in_out'),
     'employee_clock_out': ('employee.attendance', 'employee.clock_in_out'),
+    'order_create': ('orders.create', 'inventory.view'),
+    'order_update': ('orders.manage', 'inventory.view'),
+    'order_cancel': ('orders.manage', 'orders.status_update'),
+    'order_accept': ('orders.manage', 'orders.status_update'),
+    'order_prepare': ('orders.manage', 'orders.status_update', 'orders.preparation_queue'),
+    'order_ready': ('orders.manage', 'orders.status_update', 'orders.preparation_queue'),
+    'order_convert_cash': ('orders.manage', 'orders.order_detail', 'orders.order_to_invoice', 'inventory.view', 'sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
 }
 
 
@@ -275,6 +282,10 @@ def post(session, operation):
             from .employees import change
             entity, version, entity_type = change(db, scope, kind, payload, engine, int(branch['sync_revision']) + 1)
             events = []
+        elif kind.startswith('order_'):
+            from .orders import change
+            entity, version, events = change(db, scope, session, opid, kind, payload, engine)
+            entity_type = 'order_document'
         elif kind.startswith('branch_'):
             entity, version = _branch_product(db, scope, kind, payload)
             entity_type, events = 'branch_product', []
@@ -298,7 +309,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in') else 'delete' if kind == 'customer_archive' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'branch_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'branch_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -312,14 +323,18 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if kind.startswith(('customer_', 'asset_', 'employee_clock_')):
+    if kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_')):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
+    sale_document_id = None
+    if kind == 'order_convert_cash':
+        sale_document_id = int(db.execute(text("SELECT entity_key FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type='sale_document'"), {**scope, 'opid': opid}).scalar_one())
     if kind.startswith('asset_maintenance_'):
         maintenance_id = int(db.execute(text("SELECT entity_key FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type='asset_maintenance'"), {**scope, 'opid': opid}).scalar_one())
     return {'operation_id': opid, 'kind': kind, 'entity_id': int(row['result_entity_key']),
             'record_version': int(version) if version is not None else None,
             'maintenance_id': maintenance_id,
+            'sale_document_id': sale_document_id,
             'entity_type': row['entity_type'], 'change_seq': int(row['last_change_seq']),
             'request_sha256': bytes(row['request_sha256']).hex(),
             'status': 'upi_pending' if kind == 'sale_upi_pending' else 'posted', 'replayed': replayed}

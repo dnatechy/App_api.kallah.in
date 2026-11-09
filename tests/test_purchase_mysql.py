@@ -400,6 +400,64 @@ class PurchaseMysqlTests(unittest.TestCase):
                 self.assertEqual(db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar(), count)
 
 
+    def test_zz_orders_cash_handoff_cas_exactly_one_sale_and_stock_payment(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.modules.business_counter.service import FEATURES
+        with self.engine.begin() as db:
+            codes = {'orders.view', 'orders.order_queue', 'orders.order_detail'} | {c for k, values in FEATURES.items() if k.startswith('order_') for c in values}
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Orders',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)'), {'code': code})
+            db.execute(text("UPDATE org_features SET min_plan_level=3 WHERE feature_code IN ('orders.order_to_invoice','orders.preparation_queue')"))
+            moves = db.execute(text('SELECT COUNT(*) FROM inv_stock_movements')).scalar()
+        sequence = 50000
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(body):
+            return self.app.test_client().post('/api/v1/business/operations', json=body, headers=self.headers)
+        def get(path):
+            response = self.client.get('/api/v1' + path, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            return response.json['data']
+        product = get('/inventory/catalog?product_id=10')['products'][0]
+        line = dict(product_id=10, quantity='1', unit_price_paise=product['selling_price_paise'], product_version=product['record_version'])
+        create = operation('order_create', dict(customer_id=None, lines=[line]))
+        response = post(create)
+        self.assertEqual(response.status_code, 200, response.json)
+        oid = response.json['data']['entity_id']
+        self.assertTrue(post(create).json['data']['replayed'])
+        edits = [operation('order_update', dict(order_id=oid, expected_version=1, customer_id=None, lines=[{**line, 'quantity': qty}])) for qty in ('1', '2')]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, edits))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM inv_stock_movements')).scalar(), moves)
+        self.assertEqual(post(operation('order_accept', dict(order_id=oid, expected_version=2))).status_code, 200)
+        detail = get('/orders/' + str(oid))['order']
+        self.assertEqual(post(operation('cash_open', dict(opening_paise=0))).status_code, 200)
+        cash = get('/cash/sessions')['active_session']
+        checkout_line = {**line, 'quantity': detail['lines'][0]['quantity'], 'balance_version': product['balance_version']}
+        conversions = [operation('order_convert_cash', dict(order_id=oid, expected_version=3, lines=[checkout_line], session_id=cash['session_id'], expected_snapshot=cash['snapshot'])) for _ in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, conversions))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        winner = conversions[0] if results[0].status_code == 200 else conversions[1]
+        replay = post(winner)
+        self.assertTrue(replay.json['data']['replayed'])
+        sale = replay.json['data']['sale_document_id']
+        final = get('/orders/' + str(oid))['order']
+        self.assertEqual((final['doc_status'], final['order_stage'], final['record_version'], final['linked_sale_id']), ('posted', 'fulfilled', 4, sale))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents WHERE source_document_id=:id AND doc_type='sale'"), {'id': oid}).scalar(), 1)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM inv_stock_movements')).scalar(), moves + 1)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM fin_payments WHERE document_id=:id'), {'id': sale}).scalar(), 1)
+        current = get('/cash/sessions')['active_session']
+        self.assertEqual(current['expected_paise'], detail['total_paise'])
+        self.assertEqual(post(operation('cash_close', dict(session_id=current['session_id'], expected_snapshot=current['snapshot'], counted_paise=current['expected_paise']))).status_code, 200)
+
+
     def test_zz_staff_profile_cas_concurrent_clock_and_immutable_attendance(self):
         from concurrent.futures import ThreadPoolExecutor
         from test_employee_workflow import FIELDS, CODES

@@ -107,6 +107,21 @@ def employee_clock():
     return success(clock(g.auth_session))
 
 
+@blueprint.get('/orders')
+@require_authentication
+def orders():
+    from .orders import read
+    return success(read(g.auth_session, **query('before_order_id', 'status', 'limit')))
+
+
+@blueprint.get('/orders/<int:order_id>')
+@require_authentication
+def order_detail(order_id):
+    from .orders import read
+    query()
+    return success(read(g.auth_session, order_id))
+
+
 @blueprint.get('/assets/<int:asset_id>')
 @require_authentication
 def asset_detail(asset_id):

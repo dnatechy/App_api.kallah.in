@@ -1,5 +1,43 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — General Orders and atomic cash-sale handoff
+
+Normal `/orders` queue and `/orders/<id>` detail require their distinct actions
+and parent view. New general orders use existing canonical `ops_documents` order
+headers/stages, lines and foundation versions. Create requires explicit
+orders.create + inventory.view; draft line replacement requires manage + inventory.
+Optional customers require current customer.view and active same-branch identity.
+Current available prices/product versions, exact quantities/paise and positive
+totals are checked. Draft creation/edit never reserves stock or collects payment.
+
+Manage+status-update permits acceptance/cancellation; preparation/ready additionally
+requires preparation-queue. Drafts alone can replace lines. Final cancelled or
+fulfilled orders remain immutable, with original rows retained. Unsupported legacy,
+tax/discount, advance-paid or externally linked orders reject mutation; original
+header/line arithmetic is rechecked before any transition. No table/KOT, advance,
+reservation, partial fulfilment, price override, tax/discount or UPI conversion
+handler is enabled. These absent workflows are never implied by plan names.
+
+Cash conversion requires explicit order-to-invoice/manage/detail, Inventory view,
+Sales create/post/cash-checkout and Cash-sale-entry (including all parent views).
+It requires a confirmed order, every original quoted line, current exact branch
+price/product/stock versions and the reviewed open cash snapshot. The existing
+cash-sale transaction validates stock/amount/payment and writes a posted Sale
+linked by canonical source_document_id. The order becomes fulfilled/posted;
+order version, linked Sale, stock, payment, cash entry, ordered changes and actor/
+device/hash receipt commit together. Branch serialization + order CAS + replay
+identity prevent duplicate conversion. The immutable receipt returns both the
+resulting order version and the distinct linked sale_document_id. Posted records
+are not edited/deleted. A changed quote/current price rejects instead of silently
+changing a confirmed customer's price.
+
+Five SQL/HTTP cases and the twelfth real MariaDB case prove draft/version/scope/
+grant denial, no stock/payment on mere order creation, atomic rollback on a late
+receipt failure, concurrent edits and exactly one cash conversion under two racing
+operation IDs. MySQL/MariaDB CI and App/native/device evidence must be verified
+for the exact published increment. Existing schema only; no production SQL/data,
+grants, app installation or hosting execution. Source acceptance remains partial.
+
 ## 2026-11-10 — Employment references and online self-attendance
 
 Normal employee profile reads require `employee.profile` plus parent view and
