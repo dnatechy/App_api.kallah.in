@@ -147,7 +147,7 @@ class CounterTests(unittest.TestCase):
                 'contact_name VARCHAR(120)', 'phone_e164 VARCHAR(20)',
                 'email VARCHAR(191)', 'address_line VARCHAR(255)',
                 'gstin VARCHAR(15)', 'marketing_opt_in INT DEFAULT 0',
-                'record_version BIGINT DEFAULT 1'):
+                'record_version BIGINT DEFAULT 1', 'client_record_id VARCHAR(36)', 'marketing_opt_in_at DATETIME'):
                 db.execute(text('ALTER TABLE mst_customers ADD COLUMN ' + column))
             for cid, tenant, branch, name, status in (
                 (9001, 7, 11, 'Alpha Customer', 'active'),

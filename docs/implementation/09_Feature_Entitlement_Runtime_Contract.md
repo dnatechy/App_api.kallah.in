@@ -1,5 +1,38 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Customer reference operations (source; hosting excluded)
+
+The latest user instruction authorizes tested GitHub Publish source updates,
+separately from hosting. Do not deploy, execute production SQL or seed grants.
+Current normal Customer operations reuse `/business/operations`, original actor/
+device receipts, branch serialization, current shared authorization and ordered
+`customer` changes. `customer.manage` gates create/update/archive;
+`customer.contact_preferences` separately gates explicit marketing consent.
+New customers start opted out. Editing profile fields cannot change consent.
+Legacy marketing flags without a stored date are not verified consent evidence.
+
+Customer UUID/code uniqueness is branch-local; phone is not an identity or merge
+key. Version conflicts reject stale edits. Archive is a tombstone and never
+deletes posted bills. Receipt versions come from immutable change events, so
+later edits do not rewrite earlier receipts. Actor/device, operation hash and
+device sequence remain mandatory. Reference changes have create/update/delete
+audit kinds; no financial transaction is inferred. Read projections include
+tenant/branch/client identity. `/customers/<id>/history` requires both Customer
+purchase-history and Sales-history decisions, including their parent views.
+
+This uses existing migration02 Customer UUID/version/unique-index columns;
+there is no startup DDL or production migration execution. Existing QA routes
+and offline financial restrictions remain intact. Normal queues require current
+online permissions and durable retry; this is not an offline staff grant.
+
+Verification: six Customer SQL/HTTP workflow tests, full Python regression run,
+and nine newly owned loopback MariaDB10.11 integration cases. The new integration
+activates two synthetic licensed devices, races Customer edits (one success,
+one stale-version rejection), verifies receipt device isolation, posts a synthetic
+customer sale, and preserves its history after archive. These are disposable
+database tests, not two physical devices or hosted UAT. App/native/hosted complete
+module acceptance remains pending; older checkpoints below are historical.
+
 **2026-11-09 · API `Publish` · source implementation checkpoint, unreleased**
 
 ## Current source checkpoint — shared policy and normal Supplier delivery

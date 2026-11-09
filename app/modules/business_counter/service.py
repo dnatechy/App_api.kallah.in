@@ -25,6 +25,10 @@ FEATURES = {
     'cash_out': ('cash.cash_out',),
     'sale_cash': ('sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
     'sale_upi_pending': ('sales.create', 'sales.post'),
+    'customer_create': ('customer.manage',),
+    'customer_update': ('customer.manage',),
+    'customer_archive': ('customer.manage',),
+    'customer_consent': ('customer.contact_preferences',),
 }
 
 
@@ -250,7 +254,11 @@ def post(session, operation):
             return _receipt(db, scope, opid)
         if sync._row(db, sync.SEQUENCE_SQL, args):
             raise ApiError(409, 'SEQUENCE_CONFLICT', 'Device sequence already used')
-        if kind.startswith('branch_'):
+        if kind.startswith('customer_'):
+            from .customer import change
+            entity, version = change(db, scope, kind, payload, engine)
+            entity_type, events = 'customer', []
+        elif kind.startswith('branch_'):
             entity, version = _branch_product(db, scope, kind, payload)
             entity_type, events = 'branch_product', []
         elif kind.startswith('cash_'):
@@ -264,14 +272,16 @@ def post(session, operation):
         for event_type, key, record_version in events:
             change += 1
             db.execute(text("""INSERT INTO ops_sync_changes(tenant_id,branch_id,change_seq,entity_type,entity_key,
-                record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,:type,:key,:version,'upsert',:opid)"""),
-                {**args, 'change': change, 'type': event_type, 'key': key, 'version': record_version})
+                record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,:type,:key,:version,:change_kind,:opid)"""),
+                {**args, 'change': change, 'type': event_type, 'key': key, 'version': record_version,
+                 'change_kind': 'tombstone' if kind == 'customer_archive' else 'upsert'})
         db.execute(text('UPDATE org_tenants SET sync_revision=:change WHERE tenant_id=:tid AND branch_id=:bid'), {**scope, 'change': change})
         authorize(db, session, kind)
         db.execute(text("""INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
-            VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,'post','applied',:code,:key,:change)"""),
-            {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change})
+            VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
+            {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
+             'operation_kind': 'create' if kind == 'customer_create' else 'delete' if kind == 'customer_archive' else 'update' if kind.startswith(('customer_', 'branch_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -284,7 +294,11 @@ def _receipt(db, scope, opid, *, replayed=True):
     kind = row['result_code'][9:].lower()
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
+    version = None
+    if kind.startswith('customer_'):
+        version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type='customer'"), {**scope, 'opid': opid}).scalar_one()
     return {'operation_id': opid, 'kind': kind, 'entity_id': int(row['result_entity_key']),
+            'record_version': int(version) if version is not None else None,
             'entity_type': row['entity_type'], 'change_seq': int(row['last_change_seq']),
             'request_sha256': bytes(row['request_sha256']).hex(),
             'status': 'upi_pending' if kind == 'sale_upi_pending' else 'posted', 'replayed': replayed}
@@ -372,14 +386,15 @@ def customer_directory(session, *, search='', status='', after_customer_id='0', 
     literal = '%' + search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
     with sync.get_engine().begin() as db:
         scope, authorization = require_action(db, session, 'customer.view')
-        rows = db.execute(text("""SELECT customer_id,customer_code,customer_name,status,record_version
+        rows = db.execute(text("""SELECT customer_id,client_record_id,customer_code,customer_name,status,record_version
             FROM mst_customers
             WHERE tenant_id=:tid AND branch_id=:bid AND customer_id>:after
               AND status IN ('active','disabled') AND (:status='' OR status=:status)
-              AND (customer_name LIKE :search ESCAPE '!' OR customer_code LIKE :search ESCAPE '!')
+              AND (customer_name LIKE :search ESCAPE '!' OR customer_code LIKE :search ESCAPE '!' OR phone_e164 LIKE :search ESCAPE '!')
             ORDER BY customer_id LIMIT :size"""),
             {**scope, 'after': after, 'status': status, 'search': literal, 'size': size + 1}).mappings().all()
-        shown = [dict(row) for row in rows[:size]]
+        from .customer import projection
+        shown = [projection(scope, row) for row in rows[:size]]
         return {'authorization': authorization, 'customers': shown,
                 'next_after_customer_id': int(shown[-1]['customer_id']) if len(rows) > size else None}
 
@@ -388,16 +403,16 @@ def customer_detail(session, customer_id):
     customer_id = sync._positive(customer_id, 'customer_id')
     with sync.get_engine().begin() as db:
         scope, authorization = require_action(db, session, 'customer.view')
-        row = db.execute(text("""SELECT customer_id,customer_code,customer_name,contact_name,
-            phone_e164,email,address_line,gstin,marketing_opt_in,status,record_version
+        row = db.execute(text("""SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
+            phone_e164,email,address_line,gstin,marketing_opt_in,marketing_opt_in_at,status,record_version
             FROM mst_customers
             WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
               AND status IN ('active','disabled')"""),
             {**scope, 'cid': customer_id}).mappings().first()
         if row is None:
             raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Customer unavailable in this branch')
-        data = dict(row)
-        data['marketing_opt_in'] = bool(data['marketing_opt_in'])
+        from .customer import projection
+        data = projection(scope, row)
         return {'authorization': authorization, 'customer': data}
 
 # Current branch assignments, not a platform-wide staff directory.

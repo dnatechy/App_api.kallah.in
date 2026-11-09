@@ -84,6 +84,13 @@ def customer_detail(customer_id):
     return success(service.customer_detail(g.auth_session, customer_id))
 
 
+@blueprint.get('/customers/<int:customer_id>/history')
+@require_authentication
+def customer_history(customer_id):
+    from .customer import history
+    return success(history(g.auth_session, customer_id, **query('before_document_id', 'limit')))
+
+
 @blueprint.get('/inventory/movements/<int:product_id>')
 @require_authentication
 def stock_movements(product_id):

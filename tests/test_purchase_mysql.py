@@ -56,6 +56,7 @@ class PurchaseMysqlTests(unittest.TestCase):
                     db.execute(text(statement))
         now = datetime.now(timezone.utc)
         seed, credentials = build_fixture(url.database, now + timedelta(days=2), now=now - timedelta(seconds=5))
+        cls.fixture_credentials = credentials
         with cls.engine.begin() as db:
             for statement in re.sub(r'--[^\n]*', '', seed).split(';'):
                 if statement.strip():
@@ -335,6 +336,72 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual(close.status_code, 200, close.json)
             closed = get('/cash/sessions')['sessions'][0]
             self.assertEqual((closed['status'], closed['variance_paise']), ('closed', 0))
+
+
+    def test_zzz_customer_two_licensed_devices_cas_consent_archive_and_bill_history(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_customer_workflow import FIELDS
+        with self.engine.begin() as db:
+            for code in ('customer.view', 'customer.manage', 'customer.contact_preferences', 'customer.purchase_history',
+                         'sales.customer_attach', 'sales.history', 'sales.view', 'sales.receipt_view'):
+                db.execute(text("""INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level)
+                    SELECT :code,:code,'Customer',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"""), {'code': code})
+                db.execute(text("""INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled)
+                    SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(
+                    SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)"""), {'code': code})
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_features SET min_plan_level=2 WHERE feature_code IN ('customer.contact_preferences','customer.purchase_history')"))
+        registration = self.fixture_credentials['devices'][1]
+        activated = self.client.post('/api/v1/devices/activate', json={
+            'email': self.fixture_credentials['email'], 'password': self.fixture_credentials['password'],
+            'activation_key': self.fixture_credentials['activation_key'], 'installation_key': registration['installation_key'],
+            'platform': 'android', 'installation_instance_id': str(uuid4()), 'activation_request_id': str(uuid4())})
+        self.assertEqual(activated.status_code, 200)
+        second_headers = {'Authorization': 'Bearer ' + activated.json['data']['access_token']}
+        sequence = 10000
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(body, headers=None):
+            return self.app.test_client().post('/api/v1/business/operations', json=body, headers=headers or self.headers)
+        def get(path):
+            result = self.client.get('/api/v1' + path, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.json)
+            return result.json['data']
+        create = operation('customer_create', {'client_record_id': str(uuid4()), 'fields': FIELDS})
+        response = post(create)
+        self.assertEqual(response.status_code, 200, response.json)
+        cid = response.json['data']['entity_id']
+        self.assertTrue(post(create).json['data']['replayed'])
+        detail = get('/customers/' + str(cid))['customer']
+        self.assertFalse(detail['marketing_opt_in'])
+        edits = [operation('customer_update', {'customer_id': cid, 'expected_version': 1,
+            'client_record_id': detail['client_record_id'], 'fields': {**FIELDS, 'customer_name': name}})
+            for name in ('Synthetic device one', 'Synthetic device two')]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda pair: post(*pair), [(edits[0], self.headers), (edits[1], second_headers)]))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        self.assertEqual(get('/customers/' + str(cid))['customer']['record_version'], 2)
+        self.assertEqual(self.client.get('/api/v1/business/receipts/' + create['operation_id'], headers=second_headers).status_code, 403)
+        consent = post(operation('customer_consent', {'customer_id': cid, 'expected_version': 2, 'marketing_opt_in': True}))
+        self.assertEqual(consent.status_code, 200, consent.json)
+        opened = post(operation('cash_open', {'opening_paise': 0}))
+        self.assertEqual(opened.status_code, 200, opened.json)
+        cash, product = get('/cash/sessions')['active_session'], get('/inventory/catalog?product_id=10')['products'][0]
+        sale = post(operation('sale_cash', {'customer_id': cid, 'session_id': cash['session_id'], 'expected_snapshot': cash['snapshot'],
+            'lines': [{'product_id': 10, 'quantity': '1', 'unit_price_paise': product['selling_price_paise'],
+                       'product_version': product['record_version'], 'balance_version': product['balance_version']}]}))
+        self.assertEqual(sale.status_code, 200, sale.json)
+        doc = sale.json['data']['entity_id']
+        archive = post(operation('customer_archive', {'customer_id': cid, 'expected_version': 3}))
+        self.assertEqual(archive.status_code, 200, archive.json)
+        self.assertEqual(self.client.get('/api/v1/customers/' + str(cid), headers=self.headers).status_code, 404)
+        self.assertEqual(get('/customers/' + str(cid) + '/history')['documents'][0]['document_id'], doc)
+        self.assertEqual(get('/sales/' + str(doc))['document']['customer_id'], cid)
+        self.assertEqual(get('/business/receipts/' + create['operation_id'])['record_version'], 1)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM mst_customers WHERE branch_id=11 AND client_record_id=:client'), {'client': create['payload']['client_record_id']}).scalar(), 1)
 
 
 if __name__ == '__main__':
