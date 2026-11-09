@@ -64,6 +64,12 @@ def customer_directory():
     return success(service.customer_directory(g.auth_session, **query('after_customer_id', 'limit', 'search', 'status')))
 
 
+@blueprint.get('/employees')
+@require_authentication
+def employees():
+    return success(service.employees(g.auth_session, **query('after_assignment_id', 'limit', 'search')))
+
+
 @blueprint.get('/customers/<int:customer_id>')
 @require_authentication
 def customer_detail(customer_id):

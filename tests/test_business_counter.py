@@ -53,6 +53,41 @@ class CounterTests(unittest.TestCase):
             payload.update(session_id=cash['session_id'], expected_snapshot=cash['snapshot'])
         return self.op('sale_upi_pending' if pending else 'sale_cash', payload)
 
+    def test_employee_directory_current_branch_and_permission_guard(self):
+        with self.engine.begin() as db:
+            db.execute(text('ALTER TABLE org_user_branches ADD COLUMN assignment_id BIGINT'))
+            db.execute(text('UPDATE org_user_branches SET assignment_id=100 WHERE user_id=31'))
+            db.execute(text("""INSERT INTO org_users(user_id,tenant_id,email,status)
+                VALUES(32,7,'staff@example.test','active'),
+                      (33,7,'secret@example.test','active')"""))
+            db.execute(text("""INSERT INTO org_user_branches
+                (assignment_id,user_id,tenant_id,branch_id,role_code,status,access_from,access_until)
+                VALUES(101,32,7,11,'employee','active','2020-01-01',NULL),
+                      (102,33,7,12,'manager','active','2020-01-01',NULL)"""))
+            db.execute(text("""INSERT INTO org_features
+                (feature_id,feature_code,status,is_system_owner_only,min_plan_level)
+                VALUES(720,'employee.view','active',0,1)"""))
+            db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,720,1)'))
+        first = self.get('/employees?limit=1')
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(len(first.json['data']['employees']), 1)
+        self.assertEqual(first.json['data']['employees'][0]['user_id'], 31)
+        self.assertEqual(first.json['data']['next_after_assignment_id'], 100)
+        next_page = self.get('/employees?after_assignment_id=100&limit=10')
+        self.assertEqual([r['user_id'] for r in next_page.json['data']['employees']], [32])
+        self.assertEqual(self.get('/employees?tenant_id=8').status_code, 400)
+        self.assertEqual(self.get('/employees?search=secret').json['data']['employees'], [])
+        self.assertEqual(self.get('/employees?search=staff').json['data']['employees'][0]['role_code'], 'employee')
+        with self.engine.begin() as db:
+            db.execute(text("""UPDATE org_plan_entitlements SET is_enabled=0
+                WHERE feature_id=720"""))
+        self.assertEqual(self.get('/employees').status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text('UPDATE org_plan_entitlements SET is_enabled=1 WHERE feature_id=720'))
+            db.execute(text("""INSERT INTO org_branch_feature_overrides
+                VALUES(7,11,720,0)"""))
+        self.assertEqual(self.get('/employees').status_code, 403)
+
     def test_customer_directory_is_branch_scoped_and_independent_of_sales_attach(self):
         # The disposable QA sqlite schema intentionally contains only a minimal
         # customer stub; add production fields for this isolated read contract.

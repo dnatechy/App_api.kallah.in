@@ -400,3 +400,30 @@ def customer_detail(session, customer_id):
         data['marketing_opt_in'] = bool(data['marketing_opt_in'])
         return {'authorization': authorization, 'customer': data}
 
+# Current branch assignments, not a platform-wide staff directory.
+def employees(session, *, search='', after_assignment_id='0', limit='30'):
+    after = sync._positive(after_assignment_id, 'after_assignment_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=100)
+    if not isinstance(search, str) or len(search) > 80 or any(ord(c) < 32 for c in search):
+        raise ApiError(400, 'INVALID_INPUT', 'Invalid employee search')
+    literal = '%' + search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+    stamp = datetime.now(timezone.utc).replace(tzinfo=None)
+    with sync.get_engine().begin() as db:
+        scope, authorization = require_action(db, session, 'employee.view')
+        rows = db.execute(text("""SELECT b.assignment_id,b.user_id,b.role_code,
+                u.email,u.status AS user_status
+            FROM org_user_branches b
+            JOIN org_users u ON u.tenant_id=b.tenant_id AND u.user_id=b.user_id
+            WHERE b.tenant_id=:tid AND b.branch_id=:bid
+              AND b.assignment_id>:after
+              AND b.status='active' AND u.status IN ('active','disabled')
+              AND b.access_from<=:now
+              AND (b.access_until IS NULL OR b.access_until>:now)
+              AND u.email LIKE :search ESCAPE '!'
+            ORDER BY b.assignment_id LIMIT :size"""),
+            {**scope, 'after': after, 'now': stamp, 'search': literal,
+             'size': size + 1}).mappings().all()
+        shown = [dict(row) for row in rows[:size]]
+        return {'authorization': authorization, 'employees': shown,
+                'next_after_assignment_id': int(shown[-1]['assignment_id']) if len(rows) > size else None}
+
