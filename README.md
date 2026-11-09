@@ -1,5 +1,8 @@
 # KALLAH API — Safe Publish (Activation + Gated Phase-0/Phase-1 Endpoints)
 
+> **Current feature-access documentation:** [effective Plan → Branch → Role/User backend contract](docs/implementation/09_Feature_Entitlement_Runtime_Contract.md). Admin permission preview and normal business read checks presently have **different defaults**, and branch OFF is not yet enforced by the normal Purchase helper. SQL 08 and production grants are separate approvals. This note does not deploy new code.
+
+
 Current scope: native device activation, Admin, owner-only DB/R2 diagnostics, plus an authenticated **readiness** route and opt-in experimental Phase-0 sync-probe / Phase-1 read-only Inventory routes. On `APP_ENV=production`, experimental sync and Inventory functions are **hard disabled** even if their flags are accidentally set. No business payments/stock/sales writes have been published. Pushing GitHub code does not deploy to MilesWeb. See [Publish deployment and verification](docs/implementation/08_Publish_Rollout_Gates.md).
 
 ## Mandatory hosting prerequisites

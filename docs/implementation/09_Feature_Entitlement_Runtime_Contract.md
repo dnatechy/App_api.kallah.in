@@ -1,0 +1,73 @@
+# KALLAH API — Effective business feature authorization implementation contract
+
+**2026-11-09 · API `Publish` · documentation only**
+
+Authoritative cross-repository specification: [POS feature access by Plan → Branch → Role/User](https://github.com/dnatechy/App_Kallah/blob/Dev_v01/docs/implementation/17_Feature_Plan_Branch_Role_Implementation.md), [Admin two-tab permission rollout](https://github.com/dnatechy/App_Kallah_Admin/blob/Dev_v01/docs/03_Feature_Branch_Role_Rollout.md).
+
+Source catalog/migrations are **not in Publish**: API `Dev_v01` [03 catalog](https://github.com/dnatechy/App_api.kallah.in/blob/Dev_v01/SQL/Testing%20Data/03_seed_15_modules_plan_tier_feature_catalog.sql), [07 branch switches](https://github.com/dnatechy/App_api.kallah.in/blob/Dev_v01/SQL/modification/07_branch_feature_overrides.sql), [08 action gates](https://github.com/dnatechy/App_api.kallah.in/blob/Dev_v01/SQL/modification/08_feature_tier_and_action_permissions.sql). The 08 migration has not been run on hosting by this work. It adjusts 12 codes to Mini and adds 12 granular permission codes; 366 features across 15 groups, first eligible tier counts 105/80/99/82.
+
+## Current implementation differences — **block production acceptance**
+
+- `app/modules/platform_admin/management.py` has `eligible_for_plan`, `plan_feature_enabled`, `branch_feature_enabled`, and `effective_permissions`. It currently treats **missing global entitlement = enabled** when the tier is otherwise eligible and **no explicit staff role row = allowed**; explicit OFF is enforced. The Admin service tests cover signed branch feature overrides and global/tier ceilings.
+- `app/core/business_access.py:require_business_read`, used by normal `/purchases` reads, currently INNER JOINs to `org_plan_entitlements e.is_enabled=1`, demands an explicit non-owner role grant, and **does not check** `org_branch_feature_overrides` or `min_plan_level`. This is inconsistent with Admin current effective preview.
+- Existing `/suppliers` CRUD route is QA/pilot gated; a normal `/supplier-directory` read-only candidate commit `78a0dfe14d659a1677e406a12b96d555f1a82dd6` was drafted against an older Publish parent. It is **not** an approved/deployed release and must be reviewed/rebased against latest Publish before use. Do not claim it is live or enable QA flags to emulate normal use.
+- Older owner/Diamond-only `/phase1` endpoints are experimental and may not be exposed to standard customers simply by removing build-mode checks. Existing hosted Purchase code-only deployment was verified only for unauthenticated route availability; signed/entitlement/real-data acceptance is separate.
+
+## Effective permission evaluator — implement and test once
+
+Inputs must be derived from verified current server scope, not client-selected tenant/branch/user IDs. For each feature: active authenticated session, device and license; current tenant, branch, user and time-effective role assignment; active plan; active feature; tier and global plan entitlement; branch override for `(tenant_id,branch_id,feature_id)`; most-specific role/user rule with deny-wins at equal priority; underlying operation safety invariants.
+
+- **Tier ceiling:** `min_plan_level` 1 Mini / 2 Silver / 3 Gold / 4 Diamond; missing/disabled plan, status, or above-tier capability = DENY.
+- **Plan entitlement:** explicit `is_enabled=0` always DENY. **Decision gate DEC-011:** decide whether missing row is inherited ON at tier level or missing-row DENY; align Admin and POS before production grants change. During migration prefer fail-closed; do not silently grant newly catalogued write codes merely because their tier is Mini.
+- **Branch feature:** no row inherits allowed plan result; 0 DENY including Owner; 1 ON only within plan/tier. System-owner recovery controls remain outside ordinary customer branch switches.
+- **Staff:** branch+user > branch+role > tenant+user > tenant+role; tie DENY. No grant can cross tenant, current assignment, expired license or disabled branch. DEC-011 must also resolve no-row role default (Admin allows; `business_access` denies).
+- **Owner:** intrinsically authorized only within the branch's effective licensed plan and feature; no role exception row for owner. Platform Admin identity is a separate trust domain and is not a tenant owner grant.
+- **Safety:** negative-stock prevention, immutable financial documents, payment confirmation truthfulness, audit, receipt-first idempotency, secure SQLCipher/offline grant validation are non-disableable regardless of catalog labels.
+
+Avoid copy/pasting divergent evaluators for Purchase/Supplier/Inventory/Sales/Cash. Do not relax production restrictions until the exact commercial default policy is reviewed, tested and approved. A `supplier.manage`-style broad grant must not automatically imply future `supplier.archive`; define a backward-compatibility transition with explicit tests. Feature catalog registration is not an API permission.
+
+### Suggested authenticated POS capability wire contract (proposal, not an existing endpoint)
+
+```json
+{
+  "tenant_id": 0,
+  "branch_id": 0,
+  "device_id": 0,
+  "user_id": 0,
+  "plan_code": "mini",
+  "policy_revision": "opaque-server-issued-revision",
+  "valid_until": "server-issued-expiry",
+  "features": [
+    {"feature_code": "purchase.view", "allowed": false, "reason_code": "ENTITLEMENT_OR_ROLE_DENIED"}
+  ]
+}
+```
+
+Values above illustrate only field names; the zeros are **not** real IDs and must never be accepted as scope claims. A capability snapshot is for **UI visibility**, not authorization or offline write grants. Source `/sync/capabilities` currently reports Phase 0 readiness, not verified 366-action effective POS permissions; choose a reviewed extension or additive secured endpoint. Include a server-side stable policy revision, expiry and explicit scope, protect against cache/branch/user swap and revoke on policy change.
+
+## API work breakdown — acceptance not yet earned
+
+1. **Policy decision + migration analysis:** secure default for absent global entitlement and absent role row approved; examine existing customer grants in a backed-up replica; decide grandfathering/version rollout with no unexpected privilege expansion.
+2. **Evaluator:** current access checks include plan tier, explicit entitlements, tenant+branch overrides and role precedence, owner exceptions, system flags, user/device/time validity; use the same function for Admin effective preview and normal POS reads/writes. Prevent disabled parent-view action access from alternative detail routes.
+3. **Capabilities:** authenticated per-device+user+branch code decisions, reason codes, revision, bounded validity and safe cache invalidation.
+4. **Normal domains:** Supplier create/edit/archive (tombstones), Purchase draft/edit/cancel/receive with exact stock IN, Inventory branch price/availability and stock audit, Sales drafts/receipts with exact stock OUT, Cash ledger/shift review and trusted UPI statuses. Recheck access at transaction commit and outbox replay. No QA override.
+5. **Quality:** deterministic tests against MySQL8 + MariaDB10.11 for Owner/staff/tier/branch/role/user, explicit and absent rows, revocation, cross-tenant leakage, concurrent feature edits, offline delayed writes, stock/payments idempotency, audit records and SQL rollback.
+6. **Rollout:** verify live installed 03 catalog and branch 07 schema; approved reviewed 08 manual SQL (not an automatic app migration); explicit production grants or user-approved tier defaults; code review+CI; separate API code-only publish/hosting approval with pinned SHA; phone-signed Admin approvals; then POS/Admin rollout and scoped UAT. No source commit proves hosted state.
+
+## Security regression table
+
+| Scenario | Expected result |
+|---|---|
+| Two branches, same plan; branch A OFF, B inherits | A denied for Owner and staff, B unaffected if licensed |
+| Branch ON but global plan OFF or above tier | DENY |
+| Staff branch-role deny vs tenant-role allow | DENY in that branch |
+| Staff branch-user allow vs branch-role deny | Only specifically assigned user allowed if plan+branch permit |
+| Owner branch OFF | DENY except genuine system-only recovery controls |
+| Revoked license/device/session, expired assignment | DENY even if cached UI still shows old button |
+| Cross-tenant supplier/purchase ID | No data disclosure, no mutation |
+| Customer feature disabled during queued offline operation | Never silently post on reconnect; conflict/manual review |
+| Posted bill retry/network timeout | Same receipt/operation ID; no duplicate cash/stock |
+| Security/audit/negative stock OFF requested | Mandatory invariant still enforced |
+
+**This document changes no application source, CI results, database rows, QA flags or hosting environment.** Phase0/1 and DEC-004/011 approvals remain pending. Before deployment, verify exact current branch SHA and separate operator acceptance.
+
