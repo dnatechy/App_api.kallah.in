@@ -21,7 +21,7 @@ STATEMENTS = {
                     FROM fin_expenses
                     WHERE tenant_id=:tid AND branch_id=:bid
                     ORDER BY expense_id DESC LIMIT :limit""",
-    'orders': """SELECT document_id,doc_number,doc_status,order_stage,grand_total_amount,document_at
+    'orders': """SELECT document_id,doc_number,doc_status,grand_total_amount,document_at
                   FROM ops_documents
                   WHERE tenant_id=:tid AND branch_id=:bid AND doc_type='order'
                   ORDER BY document_id DESC LIMIT :limit""",
@@ -60,7 +60,7 @@ def _record(module, row):
     if module in ('orders', 'returns'):
         return {'id': int(row['document_id']), 'title': row['doc_number'],
                 'code': row['doc_number'], 'status': row['doc_status'],
-                'details': row['order_stage'] if module == 'orders' else row['doc_type'],
+                'details': 'Order record' if module == 'orders' else row['doc_type'],
                 'date': _date(row['document_at']),
                 'amount_paise': paise(row['grand_total_amount'])}
     return {'id': int(str(row['summary_date']).replace('-', '')),
