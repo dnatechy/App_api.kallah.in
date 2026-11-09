@@ -64,6 +64,13 @@ def customer_directory():
     return success(service.customer_directory(g.auth_session, **query('after_customer_id', 'limit', 'search', 'status')))
 
 
+@blueprint.get('/business/directories/<module>')
+@require_authentication
+def business_module_directory(module):
+    from . import module_views
+    return success(module_views.read(g.auth_session, module, **query('limit')))
+
+
 @blueprint.get('/employees')
 @require_authentication
 def employees():

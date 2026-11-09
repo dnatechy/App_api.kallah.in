@@ -53,6 +53,56 @@ class CounterTests(unittest.TestCase):
             payload.update(session_id=cash['session_id'], expected_snapshot=cash['snapshot'])
         return self.op('sale_upi_pending' if pending else 'sale_cash', payload)
 
+    def test_other_five_module_directories_only_read_authorized_branch_records(self):
+        with self.engine.begin() as db:
+            db.execute(text("""CREATE TABLE ops_assets (
+                asset_id BIGINT,tenant_id BIGINT,branch_id BIGINT,
+                asset_code VARCHAR(50),asset_name VARCHAR(140),
+                category_code VARCHAR(40),asset_status VARCHAR(24),
+                purchase_cost DECIMAL(14,2),warranty_until DATE)"""))
+            db.execute(text("""CREATE TABLE fin_expenses (
+                expense_id BIGINT,tenant_id BIGINT,branch_id BIGINT,
+                expense_code VARCHAR(50),expense_name VARCHAR(120),
+                expense_status VARCHAR(24),amount DECIMAL(14,2),expense_at DATETIME)"""))
+            db.execute(text("""CREATE TABLE ana_branch_daily_summary (
+                tenant_id BIGINT,branch_id BIGINT,summary_date DATE,
+                sales_count BIGINT,sales_total_amount DECIMAL(14,2),
+                purchase_total_amount DECIMAL(14,2),
+                expense_paid_amount DECIMAL(14,2),refreshed_at DATETIME)"""))
+            db.execute(text("""INSERT INTO ops_assets VALUES
+                (100,7,11,'A-1','Branch boiler','equipment','active',5000,'2027-01-01'),
+                (101,7,12,'A-2','Foreign branch secret','equipment','active',6000,NULL)"""))
+            db.execute(text("""INSERT INTO fin_expenses VALUES
+                (100,7,11,'E-1','Cleaning supplies','paid',50,'2026-11-01'),
+                (101,8,11,'E-2','Foreign tenant secret','paid',100,'2026-11-01')"""))
+            db.execute(text("""INSERT INTO ana_branch_daily_summary VALUES
+                (7,11,'2026-11-01',2,75,1625,43,'2026-11-05'),
+                (7,12,'2026-11-01',999,9999,0,0,'2026-11-05')"""))
+            for fid, feature in enumerate(
+                ('assets.view','expense.view','orders.view','returns.view','reports.view'), 800):
+                db.execute(text("""INSERT INTO org_features
+                    (feature_id,feature_code,status,is_system_owner_only,min_plan_level)
+                    VALUES(:fid,:feature,'active',0,1)"""),
+                    {'fid': fid, 'feature': feature})
+                db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:fid,1)'),
+                           {'fid': fid})
+        for module in ('assets','expenses','orders','returns','reports'):
+            with self.subTest(module=module):
+                response = self.get('/business/directories/' + module + '?limit=10')
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['data']['authorization']['permission'],
+                                 {'assets':'assets.view','expenses':'expense.view','orders':'orders.view',
+                                  'returns':'returns.view','reports':'reports.view'}[module])
+        self.assertEqual(self.get('/business/directories/assets').json['data']['records'][0]['title'], 'Branch boiler')
+        self.assertEqual(self.get('/business/directories/expenses').json['data']['records'][0]['amount_paise'], 5000)
+        self.assertEqual(self.get('/business/directories/reports').json['data']['records'][0]['amount_paise'], 7500)
+        self.assertEqual(self.get('/business/directories/assets?tenant_id=8').status_code, 400)
+        self.assertEqual(self.get('/business/directories/unknown').status_code, 404)
+        with self.engine.begin() as db:
+            db.execute(text("""INSERT INTO org_branch_feature_overrides
+                VALUES(7,11,800,0)"""))
+        self.assertEqual(self.get('/business/directories/assets').status_code, 403)
+
     def test_employee_directory_current_branch_and_permission_guard(self):
         with self.engine.begin() as db:
             db.execute(text('ALTER TABLE org_user_branches ADD COLUMN assignment_id BIGINT'))
