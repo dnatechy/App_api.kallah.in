@@ -1,0 +1,360 @@
+"""Online, explicitly entitled counter operations. No offline or UPI override.
+
+Branch serialization, original actor/device receipts, exact money, current stock
+versions and immutable posted documents are shared across all commercial plans.
+"""
+import hashlib
+import json
+from datetime import datetime, timezone
+
+from sqlalchemy import text
+from app.core.business_access import require_business_read as require_action
+from app.core.business_catalog import product
+from app.core.errors import ApiError
+from app.modules.inventory import stock
+from app.modules.phase1 import service as finance
+from app.modules.suppliers.access import write_transaction
+from app.modules.sync import service as sync
+
+FEATURES = {
+    'branch_price': ('inventory.branch_price_update',),
+    'branch_availability': ('inventory.branch_availability_update',),
+    'cash_open': ('cash.shift_opening', 'cash.opening_balance'),
+    'cash_close': ('cash.shift_closing',),
+    'cash_in': ('cash.cash_in',),
+    'cash_out': ('cash.cash_out',),
+    'sale_cash': ('sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
+    'sale_upi_pending': ('sales.create', 'sales.post'),
+}
+
+
+def authorize(db, session, kind):
+    result = None
+    for feature in FEATURES[kind]:
+        result = require_action(db, session, feature)
+    return result
+
+
+def _cash_summary(db, scope, row):
+    entries = db.execute(text("""SELECT e.*,p.payment_method,p.payment_status,p.direction AS payment_direction,
+        p.amount AS payment_amount,d.doc_status FROM fin_cash_entries e
+        LEFT JOIN fin_payments p ON p.payment_id=e.source_payment_id AND p.tenant_id=e.tenant_id AND p.branch_id=e.branch_id
+        LEFT JOIN ops_documents d ON d.document_id=p.document_id AND d.tenant_id=e.tenant_id AND d.branch_id=e.branch_id
+        WHERE e.session_id=:sid AND e.tenant_id=:tid AND e.branch_id=:bid"""), {**scope, 'sid': row['session_id']}).mappings()
+    for entry in entries:
+        invalid = finance.paise(entry['amount']) <= 0 or entry['direction'] not in ('in', 'out')
+        if entry['entry_kind'] == 'payment':
+            invalid |= (entry['source_payment_id'] is None or entry['payment_method'] != 'cash' or
+                        entry['payment_status'] != 'confirmed' or entry['doc_status'] != 'posted' or
+                        entry['payment_direction'] != entry['direction'] or entry['payment_amount'] is None or
+                        finance.paise(entry['payment_amount']) != finance.paise(entry['amount']))
+        elif entry['entry_kind'] in ('manual_in', 'manual_out'):
+            invalid |= (entry['source_payment_id'] is not None or
+                        entry['direction'] != ('in' if entry['entry_kind'] == 'manual_in' else 'out') or
+                        not isinstance(entry['note'], str) or not entry['note'].strip())
+        else:
+            invalid = True
+        if invalid:
+            raise ApiError(409, 'CASH_RECONCILIATION_REQUIRED', 'Cash source records require authoritative review')
+    if finance.paise(row['opening_amount']) < 0:
+        raise ApiError(409, 'CASH_RECONCILIATION_REQUIRED', 'Opening balance requires review')
+    expected = finance.expected_cash(db, row)
+    counted = None if row['counted_close_amount'] is None else finance.paise(row['counted_close_amount'])
+    last = int(db.execute(text('SELECT COALESCE(MAX(cash_entry_id),0) FROM fin_cash_entries WHERE tenant_id=:tid AND branch_id=:bid AND session_id=:sid'),
+                          {**scope, 'sid': row['session_id']}).scalar())
+    summary = {'session_id': int(row['session_id']), 'status': row['session_status'],
+               'opening_paise': finance.paise(row['opening_amount']), 'expected_paise': expected,
+               'counted_paise': counted, 'variance_paise': None if counted is None else counted - expected,
+               'last_entry_id': last}
+    summary['snapshot'] = hashlib.sha256(json.dumps(summary, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return summary
+
+
+def cash_sessions(session, *, before_session_id='0', limit='30'):
+    before = sync._positive(before_session_id, 'before_session_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=50)
+    engine = sync.get_engine()
+    with write_transaction(engine) as db:
+        scope, authorization = require_action(db, session, 'cash.view')
+        sync._branch(db, scope, lock=True, engine=engine)
+        rows = db.execute(text("SELECT * FROM fin_cash_sessions WHERE tenant_id=:tid AND branch_id=:bid AND (:before=0 OR session_id<:before) ORDER BY session_id DESC LIMIT :size"),
+                          {**scope, 'before': before, 'size': size + 1}).mappings().all()
+        active = finance.active_cash(db, scope, required=False)
+        return {'authorization': authorization, 'sessions': [_cash_summary(db, scope, row) for row in rows[:size]],
+                'active_session': None if active is None else _cash_summary(db, scope, active),
+                'next_before_session_id': int(rows[size - 1]['session_id']) if len(rows) > size else None}
+
+
+def cash_entries(session, sid, *, after_entry_id='0', limit='50', snapshot=None):
+    sid = sync._positive(sid, 'session_id')
+    after = sync._positive(after_entry_id, 'after_entry_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=100)
+    engine = sync.get_engine()
+    with write_transaction(engine) as db:
+        scope, authorization = require_action(db, session, 'cash.ledger')
+        sync._branch(db, scope, lock=True, engine=engine)
+        row = db.execute(text('SELECT * FROM fin_cash_sessions WHERE tenant_id=:tid AND branch_id=:bid AND session_id=:sid'), {**scope, 'sid': sid}).mappings().first()
+        if row is None:
+            raise ApiError(404, 'CASH_SESSION_UNAVAILABLE', 'Cash session is outside this branch')
+        summary = _cash_summary(db, scope, row)
+        if (after and snapshot is None) or (snapshot is not None and snapshot != summary['snapshot']):
+            raise ApiError(409, 'CASH_SNAPSHOT_CHANGED', 'Cash changed; restart the ledger')
+        if after > summary['last_entry_id']:
+            raise ApiError(400, 'INVALID_INPUT', 'Cash cursor is outside this ledger')
+        rows = db.execute(text("""SELECT e.cash_entry_id,e.entry_kind,e.direction,e.amount,e.note,
+            e.source_payment_id,p.document_id,d.doc_number FROM fin_cash_entries e
+            LEFT JOIN fin_payments p ON p.payment_id=e.source_payment_id AND p.tenant_id=e.tenant_id AND p.branch_id=e.branch_id
+            LEFT JOIN ops_documents d ON d.document_id=p.document_id AND d.tenant_id=e.tenant_id AND d.branch_id=e.branch_id
+            WHERE e.session_id=:sid AND e.tenant_id=:tid AND e.branch_id=:bid AND e.cash_entry_id>:after
+            ORDER BY e.cash_entry_id LIMIT :size"""), {**scope, 'sid': sid, 'after': after, 'size': size + 1}).mappings().all()
+        entries = [{'entry_id': int(r['cash_entry_id']), 'kind': r['entry_kind'], 'direction': r['direction'],
+                    'amount_paise': finance.paise(r['amount']), 'note': r['note'], 'payment_id': r['source_payment_id'],
+                    'document_id': r['document_id'], 'document_number': r['doc_number']} for r in rows[:size]]
+        return {'authorization': authorization, 'session': summary, 'entries': entries,
+                'next_after_entry_id': entries[-1]['entry_id'] if len(rows) > size else None}
+
+
+def _current_cash(db, scope, payload):
+    row = finance.active_cash(db, scope, sync._positive(payload.get('session_id'), 'session_id'))
+    if payload.get('expected_snapshot') != _cash_summary(db, scope, row)['snapshot']:
+        raise ApiError(409, 'CASH_SNAPSHOT_CHANGED', 'Review the current cash session before posting')
+    return row
+
+
+def _cash(db, scope, opid, kind, payload):
+    if kind == 'cash_open':
+        return finance.cash_action(db, scope, opid, kind, payload)
+    row = _current_cash(db, scope, payload)
+    value = {key: item for key, item in payload.items() if key != 'expected_snapshot'}
+    if kind == 'cash_out' and finance.integer(value.get('amount_paise'), 'amount_paise', zero=False) > finance.expected_cash(db, row):
+        raise ApiError(409, 'NEGATIVE_CASH_BLOCKED', 'Cash out exceeds the current drawer balance')
+    return finance.cash_action(db, scope, opid, {'cash_in': 'cash_manual_in', 'cash_out': 'cash_manual_out'}.get(kind, kind), value)
+
+
+def _branch_product(db, scope, kind, payload):
+    field = 'selling_price_paise' if kind == 'branch_price' else 'is_available'
+    if set(payload) != {'product_id', 'expected_version', field}:
+        raise ApiError(400, 'INVALID_OPERATION', 'Exact branch product fields required')
+    pid = sync._positive(payload['product_id'], 'product_id')
+    expected = sync._positive(payload['expected_version'], 'expected_version')
+    row = product(db, scope, pid)
+    if row['record_version'] != expected:
+        raise ApiError(409, 'BRANCH_PRODUCT_VERSION_CONFLICT', 'Branch product changed; review its current version')
+    if kind == 'branch_price':
+        value = finance.money(finance.integer(payload[field], field))
+        column = 'selling_price'
+    else:
+        if type(payload[field]) is not bool:
+            raise ApiError(400, 'INVALID_OPERATION', 'Availability must be a boolean')
+        value, column = payload[field], 'is_available'
+    db.execute(text('UPDATE mst_branch_products SET ' + column + '=:value,record_version=record_version+1 WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid'),
+               {**scope, 'pid': pid, 'value': value})
+    return pid, expected + 1
+
+
+def _sale(db, scope, session, opid, kind, payload, engine):
+    pending = kind == 'sale_upi_pending'
+    expected_keys = {'lines', 'customer_id'} | (set() if pending else {'session_id', 'expected_snapshot'})
+    if set(payload) != expected_keys or not isinstance(payload['lines'], list) or not 1 <= len(payload['lines']) <= 100:
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Exact sale fields and 1 to 100 lines required')
+    customer = payload['customer_id']
+    if customer is not None:
+        require_action(db, session, 'sales.customer_attach')
+        require_action(db, session, 'customer.view')
+        customer = sync._positive(customer, 'customer_id')
+        if not db.execute(text("SELECT customer_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid AND status='active'"), {**scope, 'cid': customer}).first():
+            raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Active customer in this branch required')
+    cash = None if pending else _current_cash(db, scope, payload)
+    lines, seen, total = [], set(), 0
+    for raw in sorted(payload['lines'], key=lambda row: row.get('product_id', 0) if isinstance(row, dict) and type(row.get('product_id')) is int else 0):
+        if not isinstance(raw, dict) or set(raw) != {'product_id', 'quantity', 'unit_price_paise', 'balance_version', 'product_version'}:
+            raise ApiError(400, 'INVALID_DOCUMENT', 'Invalid sale item fields')
+        pid = sync._positive(raw['product_id'], 'product_id')
+        if pid in seen:
+            raise ApiError(400, 'INVALID_DOCUMENT', 'Combine duplicate product lines')
+        seen.add(pid)
+        current = product(db, scope, pid)
+        price = finance.integer(raw['unit_price_paise'], 'unit_price_paise')
+        if (current['selling_price'] is None or not current['is_available'] or
+                sync._positive(raw['product_version'], 'product_version') != current['record_version'] or
+                finance.paise(current['selling_price']) != price):
+            raise ApiError(409, 'PRICE_CHANGED', 'Use current available branch products and prices')
+        qty = stock.quantity(raw['quantity'], current['quantity_decimals'])
+        if qty <= 0 or qty * price % 1000:
+            raise ApiError(400, 'INVALID_QUANTITY', 'Use positive unit quantities without fractional paise')
+        amount = finance.integer(qty * price // 1000, 'line total')
+        total = finance.integer(total + amount, 'sale total')
+        before, version = stock._balance(db, scope, pid, engine, lock=True) if current['track_stock'] else (0, 0)
+        if sync._positive(raw['balance_version'], 'balance_version', allow_zero=True) != version:
+            raise ApiError(409, 'STOCK_VERSION_CONFLICT', 'Stock changed; review the current quantity')
+        if current['track_stock'] and before < qty:
+            raise ApiError(409, 'NEGATIVE_STOCK_BLOCKED', 'Insufficient verified stock')
+        lines.append((pid, qty, price, amount, current, version, before - qty))
+    if total <= 0:
+        raise ApiError(400, 'INVALID_AMOUNT', 'Sale total must be positive')
+    stamp = datetime.now(timezone.utc).replace(tzinfo=None)
+    doc = db.execute(text("""INSERT INTO ops_documents(tenant_id,branch_id,doc_type,doc_number,request_key,
+        doc_status,customer_id,created_by_user_id,document_note,subtotal_amount,grand_total_amount,document_at,posted_at)
+        VALUES(:tid,:bid,'sale',:number,:key,:status,:customer,:uid,:note,:total,:total,:stamp,:posted)"""),
+        {**scope, 'number': 'S-' + opid, 'key': 'sale:' + opid, 'status': 'draft' if pending else 'posted',
+         'customer': customer, 'note': 'UPI pending trusted provider verification' if pending else 'Cash received; zero tax/discount',
+         'total': finance.money(total), 'stamp': stamp, 'posted': None if pending else stamp}).lastrowid
+    events = []
+    for index, (pid, qty, price, amount, current, version, after) in enumerate(lines, 1):
+        line = db.execute(text("""INSERT INTO ops_document_items(document_id,tenant_id,branch_id,line_number,product_id,
+            product_name_snapshot,unit_symbol_snapshot,quantity,unit_price,line_subtotal,line_total)
+            VALUES(:doc,:tid,:bid,:line,:pid,:name,:unit,:qty,:price,:amount,:amount)"""),
+            {**scope, 'doc': doc, 'line': index, 'pid': pid, 'name': current['product_name'], 'unit': current['unit_symbol'],
+             'qty': stock.decimal_text(qty), 'price': finance.money(price), 'amount': finance.money(amount)}).lastrowid
+        if not pending and current['track_stock']:
+            db.execute(text("""INSERT INTO inv_stock_movements(document_id,document_line_id,tenant_id,branch_id,
+                product_id,movement_type,quantity_change) VALUES(:doc,:line,:tid,:bid,:pid,'sale_out',:qty)"""),
+                {**scope, 'doc': doc, 'line': line, 'pid': pid, 'qty': stock.decimal_text(-qty)})
+            db.execute(text('UPDATE inv_stock_balances SET on_hand_qty=:qty,balance_version=balance_version+1 WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid'),
+                       {**scope, 'pid': pid, 'qty': stock.decimal_text(after)})
+            events.append(('stock_balance', str(pid), version + 1))
+    payment = db.execute(text("""INSERT INTO fin_payments(document_id,tenant_id,branch_id,payment_request_key,
+        direction,payment_method,payment_status,amount,confirmed_at) VALUES(:doc,:tid,:bid,:opid,'in',:method,:status,:total,:stamp)"""),
+        {**scope, 'doc': doc, 'opid': opid, 'method': 'upi' if pending else 'cash', 'status': 'pending' if pending else 'confirmed',
+         'total': finance.money(total), 'stamp': None if pending else stamp}).lastrowid
+    if not pending:
+        db.execute(text("""INSERT INTO fin_cash_entries(session_id,tenant_id,branch_id,entry_key,entry_kind,
+            direction,amount,source_payment_id,entered_by_user_id) VALUES(:sid,:tid,:bid,:opid,'payment','in',:total,:payment,:uid)"""),
+            {**scope, 'sid': cash['session_id'], 'opid': opid, 'total': finance.money(total), 'payment': payment})
+        events.append(('cash_session', str(cash['session_id']), 1))
+    return doc, events
+
+
+def post(session, operation):
+    if not isinstance(operation, dict) or set(operation) != {'operation_id', 'local_sequence', 'actor_user_id', 'kind', 'payload'}:
+        raise ApiError(400, 'INVALID_OPERATION', 'Exact counter operation fields required')
+    kind, payload = operation['kind'], operation['payload']
+    if not isinstance(kind, str) or kind not in FEATURES or not isinstance(payload, dict):
+        raise ApiError(400, 'ACTION_UNSUPPORTED', 'This business action is not approved')
+    opid = sync._uuid(operation['operation_id'])
+    sequence = sync._positive(operation['local_sequence'], 'local_sequence')
+    actor = sync._positive(operation['actor_user_id'], 'actor_user_id')
+    digest = hashlib.sha256(json.dumps(operation, sort_keys=True, separators=(',', ':')).encode()).digest()
+    engine = sync.get_engine()
+    with write_transaction(engine) as db:
+        scope, _ = authorize(db, session, kind)
+        if actor != scope['uid']:
+            raise ApiError(403, 'ORIGINAL_ACTOR_REQUIRED', 'Original user must submit this counter operation')
+        branch = sync._branch(db, scope, lock=True, engine=engine)
+        authorize(db, session, kind)
+        args = {**scope, 'opid': opid, 'local_seq': sequence}
+        prior = sync._row(db, sync.OPERATION_SQL, args)
+        if prior:
+            if prior['device_id'] != scope['did'] or bytes(prior['request_sha256']) != digest or prior['result_code'] != 'BUSINESS_' + kind.upper():
+                raise ApiError(409, 'OPERATION_CONFLICT', 'Counter operation identity changed')
+            return _receipt(db, scope, opid)
+        if sync._row(db, sync.SEQUENCE_SQL, args):
+            raise ApiError(409, 'SEQUENCE_CONFLICT', 'Device sequence already used')
+        if kind.startswith('branch_'):
+            entity, version = _branch_product(db, scope, kind, payload)
+            entity_type, events = 'branch_product', []
+        elif kind.startswith('cash_'):
+            entity = _cash(db, scope, opid, kind, payload)
+            entity_type, version, events = 'cash_session', 1, []
+        else:
+            entity, events = _sale(db, scope, session, opid, kind, payload, engine)
+            entity_type, version = 'sale_document', 1
+        events.insert(0, (entity_type, str(entity), version))
+        change = int(branch['sync_revision'])
+        for event_type, key, record_version in events:
+            change += 1
+            db.execute(text("""INSERT INTO ops_sync_changes(tenant_id,branch_id,change_seq,entity_type,entity_key,
+                record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,:type,:key,:version,'upsert',:opid)"""),
+                {**args, 'change': change, 'type': event_type, 'key': key, 'version': record_version})
+        db.execute(text('UPDATE org_tenants SET sync_revision=:change WHERE tenant_id=:tid AND branch_id=:bid'), {**scope, 'change': change})
+        authorize(db, session, kind)
+        db.execute(text("""INSERT INTO ops_sync_operations(tenant_id,branch_id,device_id,user_id,operation_id,local_sequence,
+            request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
+            VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,'post','applied',:code,:key,:change)"""),
+            {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change})
+        return _receipt(db, scope, opid, replayed=False)
+
+
+def _receipt(db, scope, opid, *, replayed=True):
+    row = db.execute(text("SELECT * FROM ops_sync_operations WHERE tenant_id=:tid AND branch_id=:bid AND operation_id=:opid AND result_code LIKE 'BUSINESS_%'"), {**scope, 'opid': opid}).mappings().first()
+    if row is None:
+        raise ApiError(404, 'BUSINESS_RECEIPT_NOT_FOUND', 'No committed counter receipt exists')
+    if row['device_id'] != scope['did'] or row['user_id'] != scope['uid']:
+        raise ApiError(403, 'RECEIPT_NOT_ALLOWED', 'Counter receipt belongs to another actor or device')
+    kind = row['result_code'][9:].lower()
+    if kind not in FEATURES:
+        raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
+    return {'operation_id': opid, 'kind': kind, 'entity_id': int(row['result_entity_key']),
+            'entity_type': row['entity_type'], 'change_seq': int(row['last_change_seq']),
+            'request_sha256': bytes(row['request_sha256']).hex(),
+            'status': 'upi_pending' if kind == 'sale_upi_pending' else 'posted', 'replayed': replayed}
+
+
+def receipt(session, operation_id):
+    with write_transaction(sync.get_engine()) as db:
+        # Receipt lookup still revalidates the session even when no receipt exists.
+        from app.core.business_access import load_business_policy
+        scope, _, _ = load_business_policy(db, session)
+        result = _receipt(db, scope, sync._uuid(operation_id))
+        authorize(db, session, result['kind'])
+        return result
+
+
+def sales(session, *, before_document_id='0', limit='30', search='', status=''):
+    before = sync._positive(before_document_id, 'before_document_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=100)
+    if (not isinstance(search, str) or len(search) > 80 or any(ord(c) < 32 for c in search) or
+            status not in ('', 'draft', 'posted', 'cancelled', 'confirmed')):
+        raise ApiError(400, 'INVALID_INPUT', 'Invalid sales filter')
+    literal = '%' + search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+    with sync.get_engine().begin() as db:
+        scope, authorization = require_action(db, session, 'sales.history')
+        rows = db.execute(text("""SELECT * FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+            AND doc_type='sale' AND (:before=0 OR document_id<:before) AND (:status='' OR doc_status=:status)
+            AND doc_number LIKE :search ESCAPE '!' ORDER BY document_id DESC LIMIT :size"""),
+            {**scope, 'before': before, 'status': status, 'search': literal, 'size': size + 1}).mappings().all()
+        return {'authorization': authorization, 'documents': [_sale_document(db, scope, r) for r in rows[:size]],
+                'next_before_document_id': int(rows[size - 1]['document_id']) if len(rows) > size else None}
+
+
+def _sale_document(db, scope, row, *, detail=False):
+    from app.modules.purchases.service import _timestamp
+    result = {'document_id': int(row['document_id']), 'number': row['doc_number'], 'status': row['doc_status'],
+              'record_version': int(row['record_version']), 'customer_id': row['customer_id'],
+              'total_paise': finance.paise(row['grand_total_amount']), 'document_at': _timestamp(row['document_at']),
+              'posted_at': _timestamp(row['posted_at']), 'note': row['document_note']}
+    result['payments'] = [{'payment_id': int(r['payment_id']), 'method': r['payment_method'],
+                           'status': r['payment_status'], 'amount_paise': finance.paise(r['amount'])}
+                          for r in db.execute(text("SELECT * FROM fin_payments WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc AND direction='in' ORDER BY payment_id"),
+                                              {**scope, 'doc': row['document_id']}).mappings()]
+    if detail:
+        result['lines'] = finance.document_lines(db, scope, row['document_id'])
+        for column in ('subtotal_amount', 'item_discount_amount', 'bill_discount_amount', 'tax_amount'):
+            result[column.replace('_amount', '_paise')] = finance.paise(row[column])
+    return result
+
+
+def sale_detail(session, document_id):
+    with sync.get_engine().begin() as db:
+        scope, authorization = require_action(db, session, 'sales.receipt_view')
+        row = db.execute(text("SELECT * FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc AND doc_type='sale'"),
+                         {**scope, 'doc': sync._positive(document_id, 'document_id')}).mappings().first()
+        if row is None:
+            raise ApiError(404, 'SALE_NOT_FOUND', 'Sale is unavailable in this branch')
+        return {'authorization': authorization, 'document': _sale_document(db, scope, row, detail=True)}
+
+
+def customers(session, *, search='', after_customer_id='0', limit='30'):
+    after = sync._positive(after_customer_id, 'after_customer_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=100)
+    if not isinstance(search, str) or len(search) > 80 or any(ord(c) < 32 for c in search):
+        raise ApiError(400, 'INVALID_INPUT', 'Invalid customer search')
+    literal = '%' + search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
+    with sync.get_engine().begin() as db:
+        scope, authorization = require_action(db, session, 'customer.view')
+        require_action(db, session, 'sales.customer_attach')
+        rows = db.execute(text("""SELECT customer_id,customer_name FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
+            AND status='active' AND customer_id>:after AND customer_name LIKE :search ESCAPE '!'
+            ORDER BY customer_id LIMIT :size"""), {**scope, 'after': after, 'search': literal, 'size': size + 1}).mappings().all()
+        return {'authorization': authorization, 'customers': [dict(r) for r in rows[:size]],
+                'next_after_customer_id': int(rows[size - 1]['customer_id']) if len(rows) > size else None}

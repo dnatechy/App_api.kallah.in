@@ -229,6 +229,113 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual([tuple(row) for row in rows], [(11, 'tombstone'), (12, 'tombstone')])
             self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(), 0)
 
+    def test_z_normal_purchase_draft_edit_full_receive_with_real_mysql_locks(self):
+        with self.engine.begin() as db:
+            for code in ('purchase.view', 'purchase.create', 'purchase.draft_edit', 'purchase.draft_cancel',
+                         'purchase.receive_post', 'supplier.view', 'inventory.view'):
+                db.execute(text("""INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level)
+                    SELECT :code,:code,'Purchase',1 WHERE NOT EXISTS(
+                    SELECT 1 FROM org_features WHERE feature_code=:code)"""), {'code': code})
+                db.execute(text("""INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled)
+                    SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(
+                    SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)"""), {'code': code})
+            db.execute(text("""INSERT INTO mst_suppliers(supplier_id,tenant_id,supplier_code,supplier_name,status)
+                VALUES(2100,7,'NORMAL-PO','Synthetic normal purchase supplier','active')"""))
+            if not db.execute(text('SELECT product_id FROM inv_stock_balances WHERE tenant_id=7 AND branch_id=11 AND product_id=10')).first():
+                db.execute(text('INSERT INTO inv_stock_balances(tenant_id,branch_id,product_id,on_hand_qty,balance_version) VALUES(7,11,10,0,0)'))
+        sequence = 100
+        for plan in ('mini', 'silver', 'gold', 'diamond'):
+            with self.engine.begin() as db:
+                db.execute(text('UPDATE org_plans SET plan_code=:plan WHERE plan_id=2'), {'plan': plan})
+            def post(body):
+                return self.client.post('/api/v1/purchases/operations', json=body, headers=self.headers)
+            create = dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31,
+                action='draft_create', client_document_id=str(uuid4()), document_id=None, expected_version=0,
+                payload={'supplier_id': 2100, 'invoice': 'NORMAL-' + plan,
+                         'lines': [{'product_id': 10, 'quantity': '2', 'unit_price_paise': 1250}]})
+            sequence += 1
+            created = post(create)
+            self.assertEqual(created.status_code, 200, created.json)
+            doc = created.json['data']['document_id']
+            edit = {**create, 'operation_id': str(uuid4()), 'local_sequence': sequence,
+                    'action': 'draft_edit', 'document_id': doc, 'expected_version': 1,
+                    'payload': {**create['payload'], 'lines': [{'product_id': 10, 'quantity': '3', 'unit_price_paise': 1250}]}}
+            sequence += 1
+            self.assertEqual(post(edit).status_code, 200)
+            with self.engine.connect() as db:
+                before, version = db.execute(text('SELECT on_hand_qty,balance_version FROM inv_stock_balances WHERE tenant_id=7 AND branch_id=11 AND product_id=10')).first()
+                movements = db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar()
+            receive = {**create, 'operation_id': str(uuid4()), 'local_sequence': sequence,
+                       'action': 'receive_full', 'document_id': doc, 'expected_version': 2,
+                       'payload': {'stock_versions': [{'product_id': 10, 'balance_version': int(version)}]}}
+            sequence += 1
+            response = post(receive)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertTrue(post(receive).json['data']['replayed'])
+            with self.engine.connect() as db:
+                after = db.execute(text('SELECT on_hand_qty FROM inv_stock_balances WHERE tenant_id=7 AND branch_id=11 AND product_id=10')).scalar()
+                self.assertEqual(after - before, 3)
+                self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(), movements + 1)
+            detail = self.get('/' + str(doc)).json['data']['document']
+            self.assertEqual((detail['doc_status'], detail['grand_total_paise'], detail['record_version']), ('posted', 3750, 3))
+
+
+    def test_zz_normal_cash_sales_pending_upi_receipts_and_concurrent_stock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.modules.business_counter.service import FEATURES
+        with self.engine.begin() as db:
+            for code in set(f for values in FEATURES.values() for f in values) | {'cash.view', 'cash.ledger', 'sales.view', 'sales.history', 'sales.receipt_view', 'inventory.stock_history'}:
+                db.execute(text("""INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level)
+                    SELECT :code,:code,'Counter',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"""), {'code': code})
+                db.execute(text("""INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled)
+                    SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(
+                    SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)"""), {'code': code})
+        sequence = 1000
+        def get(path):
+            result = self.client.get('/api/v1' + path, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.json)
+            return result.json['data']
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(body):
+            return self.app.test_client().post('/api/v1/business/operations', json=body, headers=self.headers)
+        for plan in ('mini', 'silver', 'gold', 'diamond'):
+            with self.engine.begin() as db:
+                db.execute(text('UPDATE org_plans SET plan_code=:plan WHERE plan_id=2'), {'plan': plan})
+            opened = post(operation('cash_open', {'opening_paise': 5000}))
+            self.assertEqual(opened.status_code, 200, opened.json)
+            cash = get('/cash/sessions')['active_session']
+            product = get('/inventory/catalog?product_id=10')['products'][0]
+            line = dict(product_id=10, quantity='1', unit_price_paise=product['selling_price_paise'],
+                        balance_version=product['balance_version'], product_version=product['record_version'])
+            payload = dict(customer_id=None, lines=[line], session_id=cash['session_id'], expected_snapshot=cash['snapshot'])
+            first, other = operation('sale_cash', payload), operation('sale_cash', payload)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(post, [first, other]))
+            self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+            winner = first if results[0].status_code == 200 else other
+            self.assertTrue(post(winner).json['data']['replayed'])
+            current = get('/cash/sessions')['active_session']
+            self.assertEqual(current['expected_paise'], 5000 + product['selling_price_paise'])
+            updated = get('/inventory/catalog?product_id=10')['products'][0]
+            self.assertEqual(updated['balance_version'], product['balance_version'] + 1)
+            from decimal import Decimal
+            self.assertEqual(Decimal(updated['on_hand_quantity']), Decimal(product['on_hand_quantity']) - 1)
+            pending = operation('sale_upi_pending', {'customer_id': None, 'lines': [{**line, 'balance_version': updated['balance_version']}]})
+            response = post(pending)
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json['data']['status'], 'upi_pending')
+            self.assertEqual(get('/cash/sessions')['active_session']['expected_paise'], current['expected_paise'])
+            self.assertEqual(get('/inventory/catalog?product_id=10')['products'][0]['balance_version'], updated['balance_version'])
+            ledger = get('/cash/sessions/' + str(cash['session_id']) + '/entries')
+            self.assertEqual(len(ledger['entries']), 1)
+            close = post(operation('cash_close', {'session_id': current['session_id'], 'expected_snapshot': current['snapshot'], 'counted_paise': current['expected_paise']}))
+            self.assertEqual(close.status_code, 200, close.json)
+            closed = get('/cash/sessions')['sessions'][0]
+            self.assertEqual((closed['status'], closed['variance_paise']), ('closed', 0))
+
 
 if __name__ == '__main__':
     unittest.main()

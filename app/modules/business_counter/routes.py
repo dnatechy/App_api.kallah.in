@@ -1,0 +1,65 @@
+from flask import Blueprint, g, request
+from app.core.errors import ApiError
+from app.core.response import success
+from app.core.security import require_authentication
+from . import service
+
+blueprint = Blueprint('business_counter', __name__)
+
+
+def query(*keys):
+    if set(request.args) - set(keys) or any(len(request.args.getlist(k)) != 1 for k in request.args):
+        raise ApiError(400, 'INVALID_INPUT', 'Unsupported or repeated filter; current scope required')
+    return request.args.to_dict()
+
+
+@blueprint.post('/business/operations')
+@require_authentication
+def operation():
+    query()
+    return success(service.post(g.auth_session, request.get_json(silent=True)))
+
+
+@blueprint.get('/business/receipts/<operation_id>')
+@require_authentication
+def receipt(operation_id):
+    query()
+    return success(service.receipt(g.auth_session, operation_id))
+
+
+@blueprint.get('/cash/sessions')
+@require_authentication
+def cash_sessions():
+    return success(service.cash_sessions(g.auth_session, **query('before_session_id', 'limit')))
+
+
+@blueprint.get('/cash/sessions/<int:session_id>/entries')
+@require_authentication
+def cash_entries(session_id):
+    return success(service.cash_entries(g.auth_session, session_id, **query('after_entry_id', 'limit', 'snapshot')))
+
+
+@blueprint.get('/sales')
+@require_authentication
+def sales():
+    return success(service.sales(g.auth_session, **query('before_document_id', 'limit', 'search', 'status')))
+
+
+@blueprint.get('/sales/<int:document_id>')
+@require_authentication
+def sale(document_id):
+    query()
+    return success(service.sale_detail(g.auth_session, document_id))
+
+
+@blueprint.get('/sales/customers')
+@require_authentication
+def customers():
+    return success(service.customers(g.auth_session, **query('after_customer_id', 'limit', 'search')))
+
+
+@blueprint.get('/inventory/movements/<int:product_id>')
+@require_authentication
+def stock_movements(product_id):
+    from app.core.business_catalog import movements
+    return success(movements(g.auth_session, product_id, **query('before_movement_id', 'limit', 'expected_revision')))

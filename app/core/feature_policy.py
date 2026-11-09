@@ -63,6 +63,13 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
         return Decision(False, 'BRANCH_DISABLED', 'Feature disabled for this branch')
     if 'owner' in roles:
         return Decision(True, 'OWNER_WITHIN_PLAN_BRANCH', 'Implicit tenant Owner within enabled plan and branch')
+    if feature.get('feature_code') == 'purchase.receive_post':
+        return Decision(False, 'POSTING_POLICY_UNAPPROVED',
+                        'Staff purchase posting requires separately approved limits and policy')
+    if feature.get('feature_code') in ('purchase.create', 'purchase.draft_edit', 'purchase.draft_cancel'):
+        roles = set(roles) & {'manager', 'senior_employee'}
+        if not roles:
+            return Decision(False, 'ROLE_ACTION_RESTRICTED', 'Current role is limited to explicitly granted Purchase reads')
     matches = [r for r in rules
                if r['tenant_id'] == tenant_id and r['branch_id'] in (0, branch_id)
                and r['user_id'] in (0, user_id) and r['role_code'] in roles

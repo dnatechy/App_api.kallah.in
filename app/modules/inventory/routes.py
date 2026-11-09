@@ -9,6 +9,16 @@ from app.modules.sync import service as sync_service
 blueprint = Blueprint("inventory", __name__)
 
 
+@blueprint.get('/inventory/catalog')
+@require_authentication
+def normal_catalog():
+    from app.core.business_catalog import catalog
+    if set(request.args) - {'search', 'barcode', 'after_product_id', 'limit', 'product_id'} or any(
+            len(request.args.getlist(key)) != 1 for key in request.args):
+        raise ApiError(400, 'INVALID_CATALOG_QUERY', 'Unsupported product filter or scope override')
+    return success(catalog(g.auth_session, **request.args.to_dict()))
+
+
 @blueprint.get("/inventory/products")
 @require_authentication
 def branch_products():

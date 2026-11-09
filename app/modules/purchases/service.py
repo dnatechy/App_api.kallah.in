@@ -1,6 +1,7 @@
 """Scoped purchase reads over existing invoices; no posting or DDL side effects."""
 from datetime import date, datetime
 from decimal import Decimal
+import re
 
 from sqlalchemy import text
 
@@ -41,6 +42,11 @@ def _document(row):
     result.update(document_id=int(row["document_id"]), supplier_id=row["supplier_id"],
                   record_version=int(row["record_version"]), document_at=_timestamp(row["document_at"]),
                   posted_at=_timestamp(row["posted_at"]))
+    request_key = row['request_key'] or ''
+    client = request_key[9:] if request_key.startswith('purchase:') else ''
+    result['client_document_id'] = client if re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', client) else None
+    prefix = 'P-' + str(row['supplier_id']) + '-'
+    result['invoice_number'] = row['doc_number'][len(prefix):] if result['client_document_id'] and row['doc_number'].startswith(prefix) else None
     for column in ("subtotal_amount", "item_discount_amount", "bill_discount_amount", "tax_amount", "grand_total_amount"):
         result[column.replace("_amount", "_paise")] = paise(row[column])
     return result

@@ -23,3 +23,21 @@ def purchase(document_id):
     if request.args:
         raise ApiError(400, "INVALID_PURCHASE_QUERY", "Purchase details do not accept scope overrides")
     return success(service.purchase_detail(g.auth_session, document_id))
+
+
+@blueprint.post('/purchases/operations')
+@require_authentication
+def purchase_operation():
+    from . import workflow
+    if request.args:
+        raise ApiError(400, 'INVALID_PURCHASE_QUERY', 'Purchase operations use the current scope')
+    return success(workflow.post(g.auth_session, request.get_json(silent=True)))
+
+
+@blueprint.get('/purchases/receipts/<operation_id>')
+@require_authentication
+def purchase_receipt(operation_id):
+    from . import workflow
+    if request.args:
+        raise ApiError(400, 'INVALID_PURCHASE_QUERY', 'Purchase receipts use the current scope')
+    return success(workflow.receipt(g.auth_session, operation_id))
