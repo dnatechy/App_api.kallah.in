@@ -277,7 +277,9 @@ def listing(db, name, params):
             items.append(project(db, name, rows[0], rows))
     else:
         count = db.execute(select(func.count()).select_from(tbl).where(*clauses)).scalar_one()
-        rows = db.execute(select(tbl).where(*clauses).order_by(sort_col, tbl.c[order]).limit(size).offset((page - 1) * size)).mappings()
+        rows = db.execute(select(tbl).where(*clauses).order_by(
+            sort_col, *(tbl.c[k] for k in ((pk,) if isinstance(pk, str) else pk))
+        ).limit(size).offset((page - 1) * size)).mappings()
         items = [project(db, name, dict(row)) for row in rows]
     return {'items': items, 'page': page, 'page_size': size, 'total': count, 'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
 
