@@ -86,7 +86,7 @@ PLAN_LEVELS = {'mini': 1, 'silver': 2, 'gold': 3, 'diamond': 4}
 def eligible_for_plan(feature, plan):
     return (feature['status'] == 'active'
             and not feature['is_system_owner_only']
-            and PLAN_LEVELS.get(plan['plan_code'], 0) >= int(feature['min_plan_level']))
+            and PLAN_LEVELS.get(plan['plan_code'], 0) >= int(feature['min_plan_level'] or 1))
 
 
 def plan_feature_enabled(db, plan, feature):
