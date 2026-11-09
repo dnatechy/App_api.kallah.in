@@ -723,6 +723,8 @@ def validate(db, name, values, old=None):
             feature = locked(db, features, features.c.feature_id == fid)
             if feature['is_system_owner_only'] or feature['status'] != 'active':
                 c.fail('INVALID_ENTITLEMENT', 400, 'Only active non-owner features can be granted')
+            if PLAN_LEVELS.get(merged.get('plan_code'), 0) < int(feature['min_plan_level'] or 1):
+                c.fail('PLAN_DENIED', 409, 'Feature is above this commercial plan tier')
         cap = merged.get('device_limit', 1)
         if cap < 1 or cap > 100:
             c.fail('INVALID_LIMIT', 400, 'Device cap must be between 1 and 100')
