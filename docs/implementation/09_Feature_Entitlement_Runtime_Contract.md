@@ -1,5 +1,43 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Employment references and online self-attendance
+
+Normal employee profile reads require `employee.profile` plus parent view and
+a current time-effective assignment of the target in this branch. Explicit
+`employee.manage` + profile actions create/update the existing tenant-wide staff
+reference only: display name, international phone, joined date, employment type
+and HR status. No user account, password, login status, role, assignment, payroll
+or permission is changed. Profile creation requires an existing assigned user.
+Inactivation retains the profile and attendance; it is not account revocation.
+
+Profile writes lock the tenant user row across branches and compare a canonical
+server snapshot of the entire existing profile, including its stored update time.
+The snapshot is the CAS authority; no fictitious profile version column is added.
+Branch-local sync revisions and immutable original-actor/device/hash receipts
+retain the change audit. Profile metadata is shared across this tenant's branches;
+the caller still needs explicit current-branch actions and target assignment.
+
+`employee.attendance` reads only the current branch's bounded attendance history,
+including retained records for a staff member transferred out of this branch.
+Self clock state additionally requires `employee.clock_in_out`. Clock operations
+always derive the subject from the current actor; user/time/backdating fields are
+rejected. They require current online license/session/assignment and both action
+grants. A staff profile must already exist. A tenant-user lock prevents overlapping
+open shifts across branches; stale last-attendance IDs and server time regressions
+reject. New times/shift-date use server UTC **at delivery**, not device/save time.
+Second precision matches canonical DATETIME; same-second clock-out safely rejects
+until time progresses. Closed/void rows cannot be edited or reopened. Existing
+stored legacy times are not relabelled or converted. Other-branch open records
+require authorized review; this does not grant a branch-switch/repair bypass.
+
+Existing Phase3 staff/profile attendance tables are prerequisites. No schema or
+production execution is introduced; the narrow fixture copies canonical DDL only
+into newly owned test schemas. Five SQL/HTTP tests plus eleven real MariaDB cases
+cover profile CAS, entitlement/role/branch/session denial, two concurrent clock-ins,
+midnight, transfer history, atomic rollback and unchanged account provisioning.
+Durable clock delivery still needs receipt review after a lost response and cannot
+grant offline/backdated attendance, employee authentication, salary or payroll.
+
 ## 2026-11-10 — Fixed assets and maintenance (source; hosting excluded)
 
 Normal `/assets`, `/assets/<id>`, `/assets/<id>/purchase-details` and

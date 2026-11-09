@@ -58,6 +58,10 @@ class PurchaseMysqlTests(unittest.TestCase):
             for statement in re.sub(r'--[^\n]*', '', assets).split(';'):
                 if statement.strip():
                     db.execute(text(statement))
+            staff = (Path(__file__).parent / 'fixtures/staff.sql').read_text(encoding='utf-8')
+            for statement in re.sub(r'--[^\n]*', '', staff).split(';'):
+                if statement.strip():
+                    db.execute(text(statement))
         now = datetime.now(timezone.utc)
         seed, credentials = build_fixture(url.database, now + timedelta(days=2), now=now - timedelta(seconds=5))
         cls.fixture_credentials = credentials
@@ -394,6 +398,55 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual(db.execute(text('SELECT purchase_cost FROM ops_assets WHERE asset_id=:id'), {'id': aid}).scalar(), Decimal('123.45'))
             for table, count in baseline.items():
                 self.assertEqual(db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar(), count)
+
+
+    def test_zz_staff_profile_cas_concurrent_clock_and_immutable_attendance(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_employee_workflow import FIELDS, CODES
+        with self.engine.begin() as db:
+            for code in CODES:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Employees',:tier WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code, 'tier': 2 if code in ('employee.attendance', 'employee.clock_in_out') else 1})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)'), {'code': code})
+        sequence = 31000
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(body):
+            return self.app.test_client().post('/api/v1/business/operations', json=body, headers=self.headers)
+        def get(path):
+            result = self.client.get('/api/v1' + path, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.json)
+            return result.json['data']
+        profile = get('/employees/31/profile')
+        create = operation('employee_profile_create', dict(user_id=31, expected_snapshot=profile['snapshot'], fields=FIELDS))
+        self.assertEqual(post(create).status_code, 200)
+        self.assertTrue(post(create).json['data']['replayed'])
+        snapshot = get('/employees/31/profile')['snapshot']
+        edits = [operation('employee_profile_update', dict(user_id=31, expected_snapshot=snapshot, fields={**FIELDS, 'display_name': name})) for name in ('Synthetic staff one', 'Synthetic staff two')]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, edits))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        clocks = [operation('employee_clock_in', {'expected_last_attendance_id': 0}) for _ in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, clocks))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        winner = clocks[0] if results[0].status_code == 200 else clocks[1]
+        self.assertTrue(post(winner).json['data']['replayed'])
+        aid = get('/employees/clock')['open_attendance_id']
+        with patch('app.modules.business_counter.employees.datetime', wraps=datetime) as timer:
+            timer.now.return_value = datetime.now(timezone.utc) + timedelta(seconds=2)
+            close = operation('employee_clock_out', {'attendance_id': aid})
+            response = post(close)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertTrue(post(close).json['data']['replayed'])
+        self.assertEqual(post(operation('employee_clock_out', {'attendance_id': aid})).status_code, 409)
+        history = get('/employees/31/attendance')['attendance']
+        self.assertEqual((len(history), history[0]['attendance_status']), (1, 'closed'))
+        self.assertGreater(history[0]['clock_out_at'], history[0]['clock_in_at'])
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM org_user_branches WHERE user_id=31 AND role_code='owner'")).scalar(), 1)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_staff_profiles WHERE user_id=31')).scalar(), 1)
 
 
     def test_zzz_customer_two_licensed_devices_cas_consent_archive_and_bill_history(self):

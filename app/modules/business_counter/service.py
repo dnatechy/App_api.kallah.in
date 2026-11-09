@@ -34,6 +34,10 @@ FEATURES = {
     'asset_purchase_details': ('assets.manage', 'assets.purchase_details'),
     'asset_maintenance_create': ('assets.manage', 'assets.maintenance_log', 'assets.service_reminders'),
     'asset_maintenance_update': ('assets.manage', 'assets.maintenance_log', 'assets.service_reminders'),
+    'employee_profile_create': ('employee.manage', 'employee.profile'),
+    'employee_profile_update': ('employee.manage', 'employee.profile'),
+    'employee_clock_in': ('employee.attendance', 'employee.clock_in_out'),
+    'employee_clock_out': ('employee.attendance', 'employee.clock_in_out'),
 }
 
 
@@ -267,6 +271,10 @@ def post(session, operation):
             from .assets import change
             entity, version, events = change(db, scope, kind, payload, engine, session)
             entity_type = 'asset'
+        elif kind.startswith('employee_'):
+            from .employees import change
+            entity, version, entity_type = change(db, scope, kind, payload, engine, int(branch['sync_revision']) + 1)
+            events = []
         elif kind.startswith('branch_'):
             entity, version = _branch_product(db, scope, kind, payload)
             entity_type, events = 'branch_product', []
@@ -290,7 +298,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create') else 'delete' if kind == 'customer_archive' else 'update' if kind.startswith(('customer_', 'asset_', 'branch_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in') else 'delete' if kind == 'customer_archive' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'branch_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -304,7 +312,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if kind.startswith(('customer_', 'asset_')):
+    if kind.startswith(('customer_', 'asset_', 'employee_clock_')):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     if kind.startswith('asset_maintenance_'):

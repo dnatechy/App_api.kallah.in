@@ -84,6 +84,29 @@ def assets():
     return success(directory(g.auth_session, **query('after_asset_id', 'limit', 'search', 'status')))
 
 
+@blueprint.get('/employees/<int:user_id>/profile')
+@require_authentication
+def employee_profile(user_id):
+    from .employees import profile
+    query()
+    return success(profile(g.auth_session, user_id))
+
+
+@blueprint.get('/employees/<int:user_id>/attendance')
+@require_authentication
+def employee_attendance(user_id):
+    from .employees import attendance
+    return success(attendance(g.auth_session, user_id, **query('before_attendance_id', 'limit')))
+
+
+@blueprint.get('/employees/clock')
+@require_authentication
+def employee_clock():
+    from .employees import clock
+    query()
+    return success(clock(g.auth_session))
+
+
 @blueprint.get('/assets/<int:asset_id>')
 @require_authentication
 def asset_detail(asset_id):
