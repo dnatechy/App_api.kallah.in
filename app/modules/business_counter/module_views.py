@@ -12,8 +12,7 @@ from app.modules.sync import service as sync
 
 
 STATEMENTS = {
-    'assets': """SELECT asset_id,asset_code,asset_name,category_code,asset_status,
-                         purchase_cost,warranty_until
+    'assets': """SELECT asset_id,asset_code,asset_name,category_code,asset_status
                   FROM ops_assets
                   WHERE tenant_id=:tid AND branch_id=:bid
                   ORDER BY asset_id DESC LIMIT :limit""",
@@ -50,8 +49,7 @@ def _record(module, row):
     if module == 'assets':
         return {'id': int(row['asset_id']), 'title': row['asset_name'],
                 'code': row['asset_code'], 'status': row['asset_status'],
-                'details': row['category_code'], 'date': _date(row['warranty_until']),
-                'amount_paise': None if row['purchase_cost'] is None else paise(row['purchase_cost'])}
+                'details': row['category_code'], 'date': None, 'amount_paise': None}
     if module == 'expenses':
         return {'id': int(row['expense_id']), 'title': row['expense_name'],
                 'code': row['expense_code'], 'status': row['expense_status'],

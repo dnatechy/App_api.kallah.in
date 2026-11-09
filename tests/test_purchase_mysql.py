@@ -54,6 +54,10 @@ class PurchaseMysqlTests(unittest.TestCase):
             for statement in re.sub(r'--[^\n]*', '', policy).split(';'):
                 if statement.strip():
                     db.execute(text(statement))
+            assets = (Path(__file__).parent / 'fixtures/assets.sql').read_text(encoding='utf-8')
+            for statement in re.sub(r'--[^\n]*', '', assets).split(';'):
+                if statement.strip():
+                    db.execute(text(statement))
         now = datetime.now(timezone.utc)
         seed, credentials = build_fixture(url.database, now + timedelta(days=2), now=now - timedelta(seconds=5))
         cls.fixture_credentials = credentials
@@ -336,6 +340,60 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual(close.status_code, 200, close.json)
             closed = get('/cash/sessions')['sessions'][0]
             self.assertEqual((closed['status'], closed['variance_paise']), ('closed', 0))
+
+
+    def test_zz_assets_parent_cas_idempotent_maintenance_and_nonfinancial_retirement(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_assets_workflow import FIELDS, CODES
+        from decimal import Decimal
+        with self.engine.begin() as db:
+            for code in CODES:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) VALUES(:code,:code,'Assets',3)"), {'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code'), {'code': code})
+            baseline = {table: db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar() for table in ('inv_stock_movements', 'fin_expenses', 'fin_cash_entries')}
+        sequence = 20000
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(body):
+            return self.app.test_client().post('/api/v1/business/operations', json=body, headers=self.headers)
+        def get(path):
+            response = self.client.get('/api/v1' + path, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            return response.json['data']
+        created = operation('asset_create', dict(client_record_id=str(uuid4()), fields=FIELDS))
+        response = post(created)
+        self.assertEqual(response.status_code, 200, response.json)
+        aid = response.json['data']['entity_id']
+        self.assertTrue(post(created).json['data']['replayed'])
+        job = dict(asset_id=aid, expected_version=1, maintenance_type='inspection', maintenance_status='scheduled', scheduled_at='2026-12-01T11:20:00Z', maintenance_note='Synthetic inspection')
+        create_job = operation('asset_maintenance_create', job)
+        profile = operation('asset_update', dict(asset_id=aid, expected_version=1, client_record_id=created['payload']['client_record_id'], fields={**FIELDS, 'asset_name': 'Concurrent label'}))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, [create_job, profile]))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        if results[0].status_code == 409:
+            create_job = operation('asset_maintenance_create', {**job, 'expected_version': 2})
+            results[0] = post(create_job)
+        self.assertEqual(results[0].status_code, 200, results[0].json)
+        self.assertTrue(post(create_job).json['data']['replayed'])
+        mid = results[0].json['data']['maintenance_id']
+        version = get('/assets/' + str(aid))['asset']['record_version']
+        complete = operation('asset_maintenance_update', {**job, 'expected_version': version, 'maintenance_id': mid, 'maintenance_status': 'completed', 'scheduled_at': None, 'preserve_schedule': True})
+        self.assertEqual(post(complete).status_code, 200)
+        details = operation('asset_purchase_details', dict(asset_id=aid, expected_version=version + 1, supplier_id=None, purchased_on='2026-11-01', warranty_until='2027-11-01', purchase_cost_paise=12345))
+        self.assertEqual(post(details).status_code, 200)
+        retire = operation('asset_update', dict(asset_id=aid, expected_version=version + 2, client_record_id=created['payload']['client_record_id'], fields={**FIELDS, 'asset_status': 'retired'}))
+        self.assertEqual(post(retire).status_code, 200)
+        history = get('/assets/' + str(aid) + '/maintenance')['maintenance']
+        self.assertEqual((len(history), history[0]['maintenance_id'], history[0]['maintenance_status']), (1, mid, 'completed'))
+        self.assertTrue(history[0]['scheduled_at'].startswith('2026-12-01'))
+        self.assertEqual(get('/business/receipts/' + created['operation_id'])['record_version'], 1)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT purchase_cost FROM ops_assets WHERE asset_id=:id'), {'id': aid}).scalar(), Decimal('123.45'))
+            for table, count in baseline.items():
+                self.assertEqual(db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar(), count)
 
 
     def test_zzz_customer_two_licensed_devices_cas_consent_archive_and_bill_history(self):

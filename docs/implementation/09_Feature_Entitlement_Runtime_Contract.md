@@ -1,5 +1,44 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Fixed assets and maintenance (source; hosting excluded)
+
+Normal `/assets`, `/assets/<id>`, `/assets/<id>/purchase-details` and
+`/assets/<id>/maintenance` read actual current-branch records with bounded
+keyset pagination and literal search. Profile reads omit purchase cost/warranty;
+the legacy generic Assets directory also omits these protected details.
+Purchase/warranty reads independently require `assets.purchase_details`.
+
+`asset_create`/`asset_update` require `assets.manage` and its parent view.
+`asset_purchase_details` additionally requires `assets.purchase_details`; changing
+to a supplier requires current `supplier.view` and an active same-tenant supplier.
+Ordinary profile edits cannot erase hidden purchase fields. Costs use exact
+integer paise and are reference metadata, never an expense or payment.
+
+Maintenance create/update requires all of `assets.manage`,
+`assets.maintenance_log`, `assets.service_reminders` and their parent view.
+It reuses the branch-serialized counter transaction, immutable actor/device/hash
+receipt, and parent asset `record_version` CAS. Child and parent changes commit
+together; the receipt includes the immutable resulting parent version and child
+maintenance ID. Parent CAS prevents concurrent profile/job changes overwriting
+one another without introducing an unreviewed child schema migration.
+
+New jobs are scheduled/in-progress; they can progress to completed/cancelled.
+Final jobs are immutable, in-progress cannot regress to scheduled, and open jobs
+block retirement. Retirement retains every row/history; disposed assets remain
+read-only. New schedule input explicitly uses UTC; completion time is server UTC.
+Updates require explicit `preserve_schedule` (no replacement time when true),
+preserving legacy DATETIME without inventing its timezone. No hard delete,
+inventory movement, depreciation/disposal accounting, expense linking, payment,
+background automation, production grants or startup DDL is enabled.
+
+Schema prerequisites remain canonical Phase3 Assets/maintenance plus existing
+foundation02 UUID/version/branch-unique identity. A narrow test-only fixture copies
+that DDL into newly owned empty schemas. Five SQL/HTTP Assets regression cases and
+the tenth real MariaDB integration case cover grants/tier/scope, immutable history,
+concurrent parent CAS, exact cost, lost-response replay, late-receipt rollback and
+unchanged stock/cash/expense counts. Physical SQLCipher/offline/hosted acceptance
+remains pending. This extends the Customer checkpoint below.
+
 ## 2026-11-10 — Customer reference operations (source; hosting excluded)
 
 The latest user instruction authorizes tested GitHub Publish source updates,

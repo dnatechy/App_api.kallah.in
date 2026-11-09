@@ -35,6 +35,7 @@ uploads/
 *.pfx
 *.sql
 !tests/fixtures/business_policy.sql
+!tests/fixtures/assets.sql
 *.sql.gz
 !SQL/pilot/device_qa_license_forward_REVIEW_ONLY.sql
 !SQL/pilot/device_qa_license_rollback_REVIEW_ONLY.sql

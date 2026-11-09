@@ -77,6 +77,36 @@ def employees():
     return success(service.employees(g.auth_session, **query('after_assignment_id', 'limit', 'search')))
 
 
+@blueprint.get('/assets')
+@require_authentication
+def assets():
+    from .assets import directory
+    return success(directory(g.auth_session, **query('after_asset_id', 'limit', 'search', 'status')))
+
+
+@blueprint.get('/assets/<int:asset_id>')
+@require_authentication
+def asset_detail(asset_id):
+    from .assets import detail
+    query()
+    return success(detail(g.auth_session, asset_id))
+
+
+@blueprint.get('/assets/<int:asset_id>/purchase-details')
+@require_authentication
+def asset_purchase_details(asset_id):
+    from .assets import purchase_details
+    query()
+    return success(purchase_details(g.auth_session, asset_id))
+
+
+@blueprint.get('/assets/<int:asset_id>/maintenance')
+@require_authentication
+def asset_maintenance(asset_id):
+    from .assets import maintenance
+    return success(maintenance(g.auth_session, asset_id, **query('before_maintenance_id', 'limit')))
+
+
 @blueprint.get('/customers/<int:customer_id>')
 @require_authentication
 def customer_detail(customer_id):
