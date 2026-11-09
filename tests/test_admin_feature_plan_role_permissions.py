@@ -14,6 +14,12 @@ class PlanRolePermissionsTests(unittest.TestCase):
         self.f.setUp()
         self.f.mobile()
         with self.f.engine.begin() as db:
+            db.execute(insert(m.features).values(feature_id=100, feature_code='sales.view',
+                feature_name='Sales', feature_group='Sales & Billing', min_plan_level=1,
+                status='active', is_system_owner_only=0))
+            db.execute(insert(m.entitlements).values(plan_id=1, feature_id=100, is_enabled=1))
+            db.execute(insert(m.permissions).values(tenant_id=1, branch_id=0, user_id=0,
+                role_code='employee', feature_id=100, is_allowed=1))
             db.execute(insert(m.features).values(
                 feature_id=101, feature_code='sales.create', feature_name='Create Sale',
                 feature_group='Sales & Billing', min_plan_level=1,
@@ -71,11 +77,17 @@ class PlanRolePermissionsTests(unittest.TestCase):
     def approve(self, row):
         self.data(self.f.approve(row))
 
-    def test_default_on_above_tier_owner_only_and_role_toggle_round_trip(self):
+    def test_missing_grants_deny_and_signed_role_toggle_round_trip(self):
         rows = self.effective()
-        self.assertTrue(rows['101']['allowed'])  # No overrides needed.
+        self.assertFalse(rows['101']['allowed'])
+        self.assertEqual(rows['101']['reason_code'], 'PLAN_ENTITLEMENT_REQUIRED')
         self.assertFalse(rows['102']['allowed'])  # Above Mini tier.
         self.assertFalse(rows['103']['allowed'])  # Owner-only.
+
+        self.approve(self.create('entitlements', {
+            'plan_id': '1', 'feature_id': '101', 'is_enabled': True,
+        }))
+        self.assertEqual(self.effective()['101']['reason_code'], 'ROLE_GRANT_REQUIRED')
 
         target = '1~1~0~employee~101'
         self.approve(self.create('permissions', {
@@ -105,6 +117,11 @@ class PlanRolePermissionsTests(unittest.TestCase):
         }))
         self.assertFalse(self.effective()['101']['allowed'])
         self.approve(self.update('entitlements', target, {'is_enabled': True}))
+        self.assertFalse(self.effective()['101']['allowed'])  # Plan is not a staff grant.
+        self.approve(self.create('permissions', {
+            'tenant_id': '1', 'branch_id': '1', 'user_id': '0',
+            'role_code': 'employee', 'feature_id': '101', 'is_allowed': True,
+        }))
         self.assertTrue(self.effective()['101']['allowed'])
         with self.f.engine.connect() as db:
             self.assertEqual(len(db.execute(select(m.entitlements).where(
@@ -127,7 +144,8 @@ class PlanRolePermissionsTests(unittest.TestCase):
         self.assertEqual(len(result['items']), 1)
         self.assertEqual(result['items'][0]['role_code'], 'employee')
         result = self.data(self.call('/permissions?tenant_id=1&branch_id=0&user_id=0'))
-        self.assertEqual(result['items'], [])
+        self.assertEqual([r['feature_id'] for r in result['items']], ['100'])
+        self.assertTrue(all(r['user_id'] == '0' for r in result['items']))
 
 
 if __name__ == '__main__':

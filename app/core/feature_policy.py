@@ -1,0 +1,92 @@
+"""Shared online feature decisions. Catalog eligibility never creates a grant.
+
+Callers load current authenticated scope from their own trust domain. This
+module neither provisions permissions nor issues offline authority.
+"""
+from dataclasses import dataclass
+
+
+PLAN_LEVELS = {'mini': 1, 'silver': 2, 'gold': 3, 'diamond': 4}
+MODULES = frozenset(('dashboard', 'sales', 'purchase', 'supplier', 'customer',
+    'inventory', 'cash', 'assets', 'admin', 'expense', 'returns', 'employee',
+    'orders', 'branches', 'reports'))
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reason_code: str
+    reason: str
+
+
+def enabled(value):
+    return value is True or value == 1 or value == '1'
+
+
+def eligible_for_plan(feature, plan):
+    try:
+        floor = int(str(feature.get('min_plan_level')))
+    except (ValueError, TypeError):
+        return False
+    return bool(plan and feature.get('status') == 'active'
+                and not enabled(feature.get('is_system_owner_only'))
+                and 1 <= floor <= 4
+                and PLAN_LEVELS.get(plan.get('plan_code'), 0) >= floor)
+
+
+def plan_feature_enabled(feature, plan, entitlement):
+    return bool(plan and plan.get('status') == 'active'
+                and eligible_for_plan(feature, plan) and enabled(entitlement))
+
+
+def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
+             tenant_id, branch_id, user_id, scope_active=True):
+    """Plan -> branch -> current role/user; equal-priority denials win.
+
+    Only rules for the exact tenant, current branch or tenant scope, current
+    user or role scope, current role and exact feature can participate.
+    System recovery must use its separate trust flow, never this business gate.
+    """
+    if not scope_active or not roles:
+        return Decision(False, 'INACTIVE_SCOPE', 'Inactive scope or no current branch role')
+    if feature.get('status') != 'active':
+        return Decision(False, 'FEATURE_INACTIVE', 'Feature is inactive')
+    if enabled(feature.get('is_system_owner_only')):
+        return Decision(False, 'SYSTEM_CONTROL', 'System control requires its separate recovery flow')
+    if not plan or plan.get('status') != 'active':
+        return Decision(False, 'LICENSE_OR_PLAN_INACTIVE', 'No current active licensed plan')
+    if not eligible_for_plan(feature, plan):
+        return Decision(False, 'PLAN_TIER_DENIED', 'Feature is outside the licensed plan tier')
+    if not enabled(entitlement):
+        return Decision(False, 'PLAN_ENTITLEMENT_REQUIRED', 'An explicit enabled plan entitlement is required')
+    if branch_override is not None and not enabled(branch_override):
+        return Decision(False, 'BRANCH_DISABLED', 'Feature disabled for this branch')
+    if 'owner' in roles:
+        return Decision(True, 'OWNER_WITHIN_PLAN_BRANCH', 'Implicit tenant Owner within enabled plan and branch')
+    matches = [r for r in rules
+               if r['tenant_id'] == tenant_id and r['branch_id'] in (0, branch_id)
+               and r['user_id'] in (0, user_id) and r['role_code'] in roles
+               and r['feature_id'] == feature['feature_id']]
+    if not matches:
+        return Decision(False, 'ROLE_GRANT_REQUIRED', 'An explicit current branch role grant is required')
+    def rank(rule):
+        return int(rule['branch_id'] != 0) * 2 + int(rule['user_id'] != 0)
+    priority = max(map(rank, matches))
+    allowed = all(enabled(r['is_allowed']) for r in matches if rank(r) == priority)
+    return Decision(allowed, 'ROLE_GRANTED' if allowed else 'ROLE_DENIED',
+                    'Authoritative scoped rule (deny wins at equal priority)')
+
+
+def evaluate_catalog(features, plan, entitlements, branch_overrides, roles, rules, **scope):
+    decisions = {f['feature_code']: evaluate(f, plan, entitlements.get(f['feature_id']),
+        branch_overrides.get(f['feature_id']), roles, rules, **scope) for f in features}
+    # An action or alternate deep link cannot bypass its disabled module view.
+    for code, decision in list(decisions.items()):
+        module = code.split('.', 1)[0]
+        parent = module + '.view'
+        if decision.allowed and module in MODULES and code != parent:
+            gate = decisions.get(parent)
+            if gate is None or not gate.allowed:
+                decisions[code] = Decision(False, 'PARENT_FEATURE_DENIED',
+                                           'Parent module access is restricted')
+    return decisions

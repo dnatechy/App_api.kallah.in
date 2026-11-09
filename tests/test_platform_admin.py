@@ -196,7 +196,7 @@ class AdminSecurityTests(unittest.TestCase):
 
         # Existing plan form changes entitlements in the same reviewed transaction.
         with self.engine.begin() as db:
-            db.execute(insert(m.features).values(feature_id=1, feature_code='reports.view', feature_name='Reports', feature_group='reports', is_system_owner_only=0, status='active'))
+            db.execute(insert(m.features).values(feature_id=1, feature_code='reports.view', feature_name='Reports', feature_group='reports', min_plan_level=1, is_system_owner_only=0, status='active'))
         row = self.stage(phone=True, changes={'enabled_features':[1]})
         self.data(self.approve(row))
         self.assertEqual(self.data(self.call('/plans/1',method='GET',phone=True))['enabled_features'],[1])
@@ -209,7 +209,8 @@ class AdminSecurityTests(unittest.TestCase):
         with self.engine.connect() as db:
             self.assertEqual(len(db.execute(select(m.assignments)).all()),2)
         effective = self.data(self.call('/permissions/effective?branch_id=1&user_id=1',method='GET',phone=True))
-        self.assertTrue(effective['items'][0]['allowed'])  # Within-tier features default ON unless a scoped role rule denies them.
+        self.assertFalse(effective['items'][0]['allowed'])
+        self.assertEqual(effective['items'][0]['reason_code'], 'ROLE_GRANT_REQUIRED')
 
     def test_08_rotation_digest_commit_once_and_claimed_device_guard(self):
         self.mobile()

@@ -49,6 +49,11 @@ class PurchaseMysqlTests(unittest.TestCase):
             for statement in re.sub(r'--[^\n]*', '', source).split(';'):
                 if statement.strip():
                     db.execute(text(statement))
+            # Extend only this newly owned test schema, never historical DDL.
+            policy = (Path(__file__).parent / 'fixtures/business_policy.sql').read_text(encoding='utf-8')
+            for statement in re.sub(r'--[^\n]*', '', policy).split(';'):
+                if statement.strip():
+                    db.execute(text(statement))
         now = datetime.now(timezone.utc)
         seed, credentials = build_fixture(url.database, now + timedelta(days=2), now=now - timedelta(seconds=5))
         with cls.engine.begin() as db:
@@ -107,6 +112,8 @@ class PurchaseMysqlTests(unittest.TestCase):
             db.execute(text("UPDATE org_plans SET plan_code='diamond' WHERE plan_id=2"))
             db.execute(text("UPDATE org_plan_entitlements SET is_enabled=1"))
             db.execute(text('DELETE FROM org_tenant_role_permissions'))
+            db.execute(text('DELETE FROM org_branch_feature_overrides'))
+            db.execute(text('UPDATE org_features SET min_plan_level=1'))
 
     def get(self, suffix=''):
         return self.client.get('/api/v1/purchases'+suffix,headers=self.headers)
@@ -159,6 +166,7 @@ class PurchaseMysqlTests(unittest.TestCase):
                 db.execute(text("""INSERT INTO org_tenant_role_permissions(tenant_id,branch_id,user_id,role_code,feature_id,is_allowed)
                     SELECT 7,0,0,:role,feature_id,1 FROM org_features WHERE feature_code='purchase.view'"""),{'role':role})
             self.assertEqual(self.get().status_code,200)
+
             with self.engine.begin() as db:
                 db.execute(text("""INSERT INTO org_tenant_role_permissions(tenant_id,branch_id,user_id,role_code,feature_id,is_allowed)
                     SELECT 7,11,0,:role,feature_id,0 FROM org_features WHERE feature_code='purchase.view'"""),{'role':role})
@@ -167,6 +175,59 @@ class PurchaseMysqlTests(unittest.TestCase):
                 db.execute(text("""INSERT INTO org_tenant_role_permissions(tenant_id,branch_id,user_id,role_code,feature_id,is_allowed)
                     SELECT 7,11,31,:role,feature_id,1 FROM org_features WHERE feature_code='purchase.view'"""),{'role':role})
             self.assertEqual(self.get().status_code,200)
+
+    def test_branch_owner_tier_and_visibility_snapshot(self):
+        with self.engine.begin() as db:
+            db.execute(text("""INSERT INTO org_branch_feature_overrides(tenant_id,branch_id,feature_id,is_enabled)
+                SELECT 7,11,feature_id,0 FROM org_features WHERE feature_code='purchase.view'"""))
+        self.assertEqual(self.get('/2').status_code, 403)
+        snapshot = self.client.get('/api/v1/business/capabilities', headers=self.headers)
+        self.assertEqual(snapshot.status_code, 200, snapshot.json)
+        entry = next(f for f in snapshot.json['data']['features'] if f['feature_code'] == 'purchase.view')
+        self.assertEqual((entry['allowed'], entry['reason_code']), (False, 'BRANCH_DISABLED'))
+        with self.engine.begin() as db:
+            db.execute(text('UPDATE org_branch_feature_overrides SET is_enabled=1'))
+            db.execute(text("UPDATE org_plans SET plan_code='mini' WHERE plan_id=2"))
+            db.execute(text("UPDATE org_features SET min_plan_level=4 WHERE feature_code='purchase.view'"))
+        self.assertEqual(self.get('/2').status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_plans SET plan_code='diamond' WHERE plan_id=2"))
+        self.assertEqual(self.get('/2').status_code, 200)
+
+    def test_supplier_normal_crud_independent_actions_and_tenant_branch_tombstones(self):
+        from app.modules.suppliers.service import FIELDS
+        feature = 60001
+        with self.engine.begin() as db:
+            for code in ('supplier.create', 'supplier.update', 'supplier.archive'):
+                db.execute(text("""INSERT INTO org_features(feature_id,feature_code,feature_name,feature_group,min_plan_level)
+                    VALUES(:fid,:code,:code,'Supplier',1)"""), {'fid': feature, 'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) VALUES(2,:fid,1)'), {'fid': feature})
+                feature += 1
+            db.execute(text("""INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled)
+                SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code='supplier.view'
+                AND NOT EXISTS(SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)"""))
+        fields = {key: None for key in FIELDS}
+        fields.update(supplier_code='NORMAL-SYNTHETIC', supplier_name='Synthetic normal supplier', status='active')
+        operation = dict(operation_id=str(uuid4()), local_sequence=1, actor_user_id=31,
+            action='create', client_record_id=str(uuid4()), supplier_id=None, expected_version=0, fields=fields)
+        def post(body):
+            return self.client.post('/api/v1/supplier-directory/operations', json=body, headers=self.headers)
+        created = post(operation)
+        self.assertEqual(created.status_code, 200, created.json)
+        sid = created.json['data']['supplier_id']
+        self.assertTrue(post(operation).json['data']['replayed'])
+        archive = {**operation, 'operation_id': str(uuid4()), 'local_sequence': 2,
+                   'action': 'delete', 'supplier_id': sid, 'expected_version': 1}
+        self.assertEqual(post(archive).status_code, 200)
+        receipt = self.client.get('/api/v1/supplier-directory/receipts/' + archive['operation_id'], headers=self.headers)
+        self.assertEqual(receipt.status_code, 200, receipt.json)
+        self.assertEqual(receipt.json['data']['projection']['supplier']['status'], 'deleted')
+        self.assertEqual(self.client.get('/api/v1/supplier-directory/' + str(sid), headers=self.headers).status_code, 404)
+        with self.engine.connect() as db:
+            rows = db.execute(text("SELECT branch_id,change_kind FROM ops_sync_changes WHERE origin_operation_id=:opid ORDER BY branch_id"),
+                              {'opid': archive['operation_id']}).all()
+            self.assertEqual([tuple(row) for row in rows], [(11, 'tombstone'), (12, 'tombstone')])
+            self.assertEqual(db.execute(text('SELECT count(*) FROM inv_stock_movements')).scalar(), 0)
 
 
 if __name__ == '__main__':

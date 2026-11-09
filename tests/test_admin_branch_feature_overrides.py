@@ -4,7 +4,7 @@ Ephemeral SQLite double; no production database or hosting writes.
 """
 import unittest
 from datetime import timedelta
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 import test_platform_admin as security
 from app.modules.platform_admin import management as m, crypto as c
@@ -16,6 +16,12 @@ class BranchFeatureOverridesTests(unittest.TestCase):
         self.f.setUp()
         self.f.mobile()
         with self.f.engine.begin() as db:
+            db.execute(insert(m.features).values(feature_id=100, feature_code='sales.view',
+                feature_name='Sales', feature_group='Sales', min_plan_level=1,
+                status='active', is_system_owner_only=0))
+            db.execute(insert(m.entitlements).values(plan_id=1, feature_id=100, is_enabled=1))
+            db.execute(insert(m.permissions).values(tenant_id=1, branch_id=0, user_id=0,
+                role_code='employee', feature_id=100, is_allowed=1))
             db.execute(insert(m.features).values(
                 feature_id=101, feature_code='sales.create', feature_name='Create sale',
                 feature_group='Sales', min_plan_level=1, status='active',
@@ -53,6 +59,11 @@ class BranchFeatureOverridesTests(unittest.TestCase):
             db.execute(insert(m.assignments).values(
                 assignment_id=303, tenant_id=1, branch_id=1, user_id=202,
                 role_code='owner', status='active', access_from=m.utc()))
+            # Synthetic explicit grants; branch changes must not mutate them.
+            db.execute(insert(m.entitlements).values(plan_id=1, feature_id=101,
+                is_enabled=1, updated_at=m.utc()))
+            db.execute(insert(m.permissions).values(tenant_id=1, branch_id=0, user_id=0,
+                role_code='employee', feature_id=101, is_allowed=1, updated_at=m.utc()))
 
     def tearDown(self):
         self.f.tearDown()
@@ -119,7 +130,9 @@ class BranchFeatureOverridesTests(unittest.TestCase):
                 m.branch_features.c.feature_id == 101)).mappings().all()
             self.assertEqual(len(stored), 1)
             self.assertEqual(stored[0]['is_enabled'], 1)
-            self.assertEqual(db.execute(select(m.entitlements)).all(), [])
+            entitlements = db.execute(select(m.entitlements)).mappings().all()
+            self.assertEqual(len(entitlements), 2)
+            self.assertTrue(all(e['is_enabled'] == 1 for e in entitlements))
 
     def test_tier_owner_scope_duplicate_and_plan_denial(self):
         for feature_id, code in [('102', 'PLAN_DENIED'), ('103', 'OWNER_IMPLICIT')]:
@@ -151,8 +164,8 @@ class BranchFeatureOverridesTests(unittest.TestCase):
 
     def test_branch_enable_cannot_override_explicit_global_plan_disable(self):
         with self.f.engine.begin() as db:
-            db.execute(insert(m.entitlements).values(
-                plan_id=1, feature_id=101, is_enabled=0, updated_at=m.utc()))
+            db.execute(update(m.entitlements).where(m.entitlements.c.plan_id == 1,
+                m.entitlements.c.feature_id == 101).values(is_enabled=0, updated_at=m.utc()))
         self.assertFalse(self.effective(1)['101']['allowed'])
         self.assertFalse(self.effective(2)['101']['allowed'])
         response = self.request('/approvals', 'POST', {

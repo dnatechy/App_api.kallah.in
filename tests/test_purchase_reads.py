@@ -3,6 +3,7 @@
 Fixtures are synthetic; these tests are not evidence about the hosted invoice.
 """
 import unittest
+from datetime import datetime, timezone
 
 from sqlalchemy import text
 
@@ -21,6 +22,9 @@ class PurchaseReadTests(unittest.TestCase):
             for ddl in finance_fixture.DDL:
                 db.execute(text(ddl))
             db.execute(text("ALTER TABLE org_users ADD COLUMN locked_until DATETIME"))
+            db.execute(text("ALTER TABLE org_features ADD COLUMN min_plan_level INT NOT NULL DEFAULT 1"))
+            db.execute(text("""CREATE TABLE org_branch_feature_overrides(tenant_id BIGINT,
+                branch_id BIGINT,feature_id BIGINT,is_enabled INT,PRIMARY KEY(branch_id,feature_id))"""))
             db.execute(text("""CREATE TABLE org_tenant_role_permissions(tenant_id BIGINT,
                 branch_id BIGINT,user_id BIGINT,role_code VARCHAR(24),feature_id BIGINT,is_allowed INT)"""))
             for column in ("item_discount_amount DECIMAL(14,2) DEFAULT 0", "bill_discount_amount DECIMAL(14,2) DEFAULT 0",
@@ -29,7 +33,7 @@ class PurchaseReadTests(unittest.TestCase):
             for column in ("line_discount_amount DECIMAL(14,2) DEFAULT 0", "line_tax_amount DECIMAL(14,2) DEFAULT 0",
                            "tax_rate_pct DECIMAL(7,3) DEFAULT 0"):
                 db.execute(text("ALTER TABLE ops_document_items ADD COLUMN " + column))
-            db.execute(text("INSERT INTO org_features VALUES(500,'purchase.view','active',0)"))
+            db.execute(text("INSERT INTO org_features(feature_id,feature_code,status,is_system_owner_only) VALUES(500,'purchase.view','active',0)"))
             db.execute(text("INSERT INTO org_plan_entitlements VALUES(2,500,1)"))
             db.execute(text("""INSERT INTO mst_suppliers(supplier_id,tenant_id,supplier_code,supplier_name,status,record_version)
                 VALUES(2002,7,'FIXTURE','Fixture Depot','deleted',1),
@@ -106,6 +110,105 @@ class PurchaseReadTests(unittest.TestCase):
                 self.assertEqual(self.get().status_code, 200)
                 self.sql("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'" + role + "',500,0)")
                 self.assertEqual(self.get().status_code, 403)
+
+    def test_live_branch_switch_and_tier_block_owner_and_detail_routes(self):
+        self.sql("INSERT INTO org_branch_feature_overrides VALUES(7,11,500,0)")
+        for suffix in ('', '/2'):
+            self.assertEqual(self.get(suffix).status_code, 403)
+        self.sql("UPDATE org_branch_feature_overrides SET is_enabled=1")
+        self.assertEqual(self.get('/2').status_code, 200)
+        self.sql("UPDATE org_plans SET plan_code='mini'")
+        self.sql("UPDATE org_features SET min_plan_level=4 WHERE feature_id=500")
+        self.assertEqual(self.get('/2').status_code, 403)
+        self.sql("UPDATE org_plans SET plan_code='diamond'")
+        self.assertEqual(self.get('/2').status_code, 200)
+        self.sql("DELETE FROM org_plan_entitlements WHERE feature_id=500")
+        self.assertEqual(self.get('/2').status_code, 403)
+
+    def capabilities(self):
+        return self.client.get('/api/v1/business/capabilities', headers={'Authorization': 'Bearer fixture'})
+
+    def test_capabilities_are_scoped_bounded_stable_and_rechecked(self):
+        first = self.capabilities()
+        self.assertEqual(first.status_code, 200, first.json)
+        data = first.json['data']
+        self.assertEqual(data['scope'], dict(tenant_id=7, branch_id=11, device_id=21, user_id=31))
+        self.assertFalse(data['offline_authority'])
+        ttl = (datetime.fromisoformat(data['valid_until']) - datetime.now(timezone.utc)).total_seconds()
+        self.assertGreater(ttl, 0)
+        self.assertLessEqual(ttl, 60)
+        self.assertEqual(data['policy_revision'], self.capabilities().json['data']['policy_revision'])
+        feature = lambda d: next(f for f in d['features'] if f['feature_code'] == 'purchase.view')
+        self.assertTrue(feature(data)['allowed'])
+        self.sql('INSERT INTO org_branch_feature_overrides VALUES(7,11,500,0)')
+        denied = self.capabilities().json['data']
+        self.assertFalse(feature(denied)['allowed'])
+        self.assertEqual(feature(denied)['reason_code'], 'BRANCH_DISABLED')
+        self.assertNotEqual(data['policy_revision'], denied['policy_revision'])
+        self.assertEqual(self.get('/2').status_code, 403)
+        self.assertEqual(first.headers['Cache-Control'], 'no-store')
+        self.assertEqual(self.client.get('/api/v1/business/capabilities').status_code, 401)
+        self.assertEqual(self.client.get('/api/v1/business/capabilities?branch_id=12',
+            headers={'Authorization': 'Bearer fixture'}).status_code, 400)
+
+    def test_missing_policy_schema_fails_closed_with_safe_error(self):
+        self.sql('ALTER TABLE org_branch_feature_overrides RENAME TO unavailable_branch_policy')
+        for response in (self.get('/2'), self.capabilities()):
+            self.assertEqual(response.status_code, 503, response.json)
+            self.assertEqual(response.json['error']['code'], 'BUSINESS_POLICY_UNAVAILABLE')
+            self.assertNotIn('SELECT', str(response.json))
+
+    def test_admin_preview_and_real_pos_route_have_matching_decisions(self):
+        import test_platform_admin as admin_fixture
+        from app.modules.platform_admin import management as m
+        from sqlalchemy import insert, update
+        admin = admin_fixture.AdminSecurityTests()
+        admin.setUp()
+        self.addCleanup(admin.tearDown)
+        with admin.engine.begin() as db:
+            db.execute(insert(m.features).values(feature_id=500, feature_code='purchase.view',
+                feature_name='Purchase', feature_group='Purchase', min_plan_level=1,
+                is_system_owner_only=0, status='active'))
+            db.execute(insert(m.entitlements).values(plan_id=1, feature_id=500, is_enabled=1))
+            db.execute(insert(m.users).values(user_id=201, tenant_id=1, email='fixture@qa.invalid',
+                password_hash='!unusable', status='active'))
+            db.execute(insert(m.assignments).values(assignment_id=301, tenant_id=1, branch_id=1,
+                user_id=201, role_code='owner', status='active', access_from=m.utc()))
+        cases = [('owner', 1, None, 1, False), ('owner', None, None, 1, False),
+                 ('owner', 1, 0, 1, False), ('owner', 1, 1, 4, False),
+                 ('employee', 1, None, 1, False), ('employee', 1, None, 1, True)]
+        for role, entitlement, branch, floor, grant in cases:
+            with self.subTest(role=role, entitlement=entitlement, branch=branch, floor=floor, grant=grant):
+                self.sql("UPDATE org_plans SET plan_code='mini'")
+                self.sql("UPDATE org_user_branches SET role_code='" + role + "'")
+                self.sql('DELETE FROM org_plan_entitlements WHERE feature_id=500')
+                self.sql('DELETE FROM org_branch_feature_overrides')
+                self.sql('DELETE FROM org_tenant_role_permissions')
+                self.sql('UPDATE org_features SET min_plan_level=' + str(floor) + ' WHERE feature_id=500')
+                if entitlement is not None:
+                    self.sql('INSERT INTO org_plan_entitlements VALUES(2,500,' + str(entitlement) + ')')
+                if branch is not None:
+                    self.sql('INSERT INTO org_branch_feature_overrides VALUES(7,11,500,' + str(branch) + ')')
+                if grant:
+                    self.sql("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'employee',500,1)")
+                with admin.engine.begin() as db:
+                    db.execute(update(m.assignments).values(role_code=role))
+                    db.execute(update(m.features).values(min_plan_level=floor))
+                    db.execute(m.entitlements.delete())
+                    db.execute(m.branch_features.delete())
+                    db.execute(m.permissions.delete())
+                    if entitlement is not None:
+                        db.execute(insert(m.entitlements).values(plan_id=1, feature_id=500, is_enabled=entitlement))
+                    if branch is not None:
+                        db.execute(insert(m.branch_features).values(tenant_id=1, branch_id=1, feature_id=500, is_enabled=branch))
+                    if grant:
+                        db.execute(insert(m.permissions).values(tenant_id=1, branch_id=1, user_id=201,
+                            role_code='employee', feature_id=500, is_allowed=1))
+                    preview = m.effective_permissions(db, {'branch_id': 1, 'user_id': 201})['items'][0]
+                response = self.get('/2')
+                self.assertEqual(preview['allowed'], response.status_code == 200, (preview, response.json))
+                if not preview['allowed']:
+                    self.assertEqual(preview['reason_code'], response.json['error']['details']['reason_code'])
 
     def test_foreign_and_wrong_role_grants_are_not_effective(self):
         self.sql("UPDATE org_user_branches SET role_code='employee'")

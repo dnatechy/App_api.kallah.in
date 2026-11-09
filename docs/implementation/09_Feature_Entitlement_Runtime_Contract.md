@@ -1,12 +1,46 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
-**2026-11-09 · API `Publish` · documentation only**
+**2026-11-09 · API `Publish` · source implementation checkpoint, unreleased**
+
+## Current source checkpoint — shared policy and normal Supplier delivery
+
+`app/core/feature_policy.py` now supplies one evaluator to Admin effective preview,
+normal Purchase reads, Supplier reads and granular Supplier mutations. Missing plan
+entitlements and staff rules DENY. Tier ceiling, branch OFF including Owner,
+branch-user > branch-role > tenant-user > tenant-role, tie DENY and parent `.view`
+gates are enforced. Tenant Owner recovery remains a separate Admin trust path.
+No production grants, subscriptions or SQL were changed.
+
+Authenticated GET `/api/v1/business/capabilities` returns scope, feature decisions,
+reasons, stable effective-policy revision and at most 60-second validity bounded
+by session/license/current-assignment expiry. It explicitly provides no offline
+authority. Missing policy schema returns safe 503; there is no default-ON fallback.
+
+The previously orphaned Supplier candidate `78a0dfe` was read from GitHub and
+reviewed against current Publish, without switching or replacing branches.
+Normal `/supplier-directory` list/details now use this shared policy. Additive
+POST `/supplier-directory/operations` and GET `/supplier-directory/receipts/<id>`
+reuse existing transaction/idempotency mechanics with exact `supplier.create`,
+`supplier.update`, `supplier.archive` grants. Legacy QA gates remain intact.
+Archive preserves records/history, emits tombstones to each active branch in the
+tenant and supports receipt-first reconciliation of a deleted supplier projection.
+
+Checks: Python suite 168 run, 160 passed / 8 environment-gated skips; separate
+fresh owned loopback MariaDB 10.11.14 schema 6/6 passed, including real activation,
+current policy, exact invoice data, Supplier receipts and branch tombstones.
+MySQL8 CI, new API publication/deployment, hosted schema preflight and physical
+device acceptance remain pending. No live database or business transaction ran.
+
+This checkpoint supersedes the prior behavior described below. Normal Supplier
+draft queueing is currently online-authorized; restart delivery is durable, but
+offline staff authority and full Phase0/1 are NOT ACCEPTED. Next work: normal
+Purchase drafts/receiving, Inventory, Sales and Cash under this same evaluator.
 
 Authoritative cross-repository specification: [POS feature access by Plan → Branch → Role/User](https://github.com/dnatechy/App_Kallah/blob/Dev_v01/docs/implementation/17_Feature_Plan_Branch_Role_Implementation.md), [Admin two-tab permission rollout](https://github.com/dnatechy/App_Kallah_Admin/blob/Dev_v01/docs/03_Feature_Branch_Role_Rollout.md).
 
 Source catalog/migrations are **not in Publish**: API `Dev_v01` [03 catalog](https://github.com/dnatechy/App_api.kallah.in/blob/Dev_v01/SQL/Testing%20Data/03_seed_15_modules_plan_tier_feature_catalog.sql), [07 branch switches](https://github.com/dnatechy/App_api.kallah.in/blob/Dev_v01/SQL/modification/07_branch_feature_overrides.sql), [08 action gates](https://github.com/dnatechy/App_api.kallah.in/blob/Dev_v01/SQL/modification/08_feature_tier_and_action_permissions.sql). The 08 migration has not been run on hosting by this work. It adjusts 12 codes to Mini and adds 12 granular permission codes; 366 features across 15 groups, first eligible tier counts 105/80/99/82.
 
-## Current implementation differences — **block production acceptance**
+## Prior source behavior at 4a4f6f9 — historical defects repaired locally above
 
 - `app/modules/platform_admin/management.py` has `eligible_for_plan`, `plan_feature_enabled`, `branch_feature_enabled`, and `effective_permissions`. It currently treats **missing global entitlement = enabled** when the tier is otherwise eligible and **no explicit staff role row = allowed**; explicit OFF is enforced. The Admin service tests cover signed branch feature overrides and global/tier ceilings.
 - `app/core/business_access.py:require_business_read`, used by normal `/purchases` reads, currently INNER JOINs to `org_plan_entitlements e.is_enabled=1`, demands an explicit non-owner role grant, and **does not check** `org_branch_feature_overrides` or `min_plan_level`. This is inconsistent with Admin current effective preview.

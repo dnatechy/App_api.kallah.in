@@ -13,6 +13,7 @@ from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, Strin
                         DateTime, LargeBinary, select, update, insert, func, and_, or_)
 from . import crypto as c, tables as a
 from . import license_key_vault as vault
+from app.core import feature_policy
 
 meta = MetaData()
 
@@ -79,16 +80,13 @@ STATUSES = {
 }
 
 
-# The 03 feature-catalog migration adds the minimum plan tier. A missing
-# entitlement is now the tier's default ON; explicit is_enabled=0 is OFF.
-# Owner-only recovery controls remain outside ordinary paid-plan features.
-PLAN_LEVELS = {'mini': 1, 'silver': 2, 'gold': 3, 'diamond': 4}
+# Tier eligibility is a ceiling, not a commercial grant. DEC-011's current
+# implementation baseline requires explicit plan and staff grants.
+PLAN_LEVELS = feature_policy.PLAN_LEVELS
 
 
 def eligible_for_plan(feature, plan):
-    return (feature['status'] == 'active'
-            and not feature['is_system_owner_only']
-            and PLAN_LEVELS.get(plan['plan_code'], 0) >= int(feature['min_plan_level'] or 1))
+    return feature_policy.eligible_for_plan(feature, plan)
 
 
 def plan_feature_enabled(db, plan, feature):
@@ -97,7 +95,7 @@ def plan_feature_enabled(db, plan, feature):
     explicit = db.execute(select(entitlements.c.is_enabled).where(
         entitlements.c.plan_id == plan['plan_id'],
         entitlements.c.feature_id == feature['feature_id'])).scalar_one_or_none()
-    return explicit != 0  # Missing = default enabled by approved tier matrix.
+    return feature_policy.plan_feature_enabled(feature, plan, explicit)
 
 
 def branch_feature_enabled(db, branch_id, feature_id):
@@ -1193,10 +1191,12 @@ def effective_permissions(db, params):
     user = locked(db, users, and_(users.c.user_id == user_id, users.c.tenant_id == branch['tenant_id']))
     stamp = utc()
     roles = list(db.execute(select(assignments.c.role_code).where(
+        assignments.c.tenant_id == branch['tenant_id'],
         assignments.c.branch_id == bid, assignments.c.user_id == user_id,
         assignments.c.status == 'active', assignments.c.access_from <= stamp,
         or_(assignments.c.access_until.is_(None), assignments.c.access_until > stamp))).scalars())
-    lic = db.execute(select(licenses).where(licenses.c.branch_id == bid)).mappings().first()
+    lic = db.execute(select(licenses).where(licenses.c.branch_id == bid,
+        licenses.c.tenant_id == branch['tenant_id'])).mappings().first()
     scope_active = (branch['tenant_status'] == 'active' and branch['branch_status'] == 'active'
                     and user['status'] == 'active'
                     and (not user['locked_until'] or user['locked_until'] <= stamp) and bool(roles))
@@ -1221,27 +1221,21 @@ def effective_permissions(db, params):
         permissions.c.branch_id.in_([0, bid]),
         permissions.c.user_id.in_([0, user_id]))).mappings())
     result = []
-    for feature in db.execute(select(features).order_by(features.c.feature_id)).mappings():
-        allowed, reason = False, 'Inactive scope, identity, feature or no current branch role'
-        if scope_active and feature['status'] == 'active':
-            if feature['is_system_owner_only']:
-                allowed, reason = 'owner' in roles, 'Tenant Owner system control'
-            elif not plan or not eligible_for_plan(feature, plan) or explicit.get(feature['feature_id'], 1) != 1:
-                reason = 'Missing active license, feature above tier or plan disabled'
-            elif branch_switches.get(feature['feature_id'], 1) != 1:
-                reason = 'Feature disabled for this branch'
-            elif 'owner' in roles:
-                allowed, reason = True, 'Implicit tenant Owner with plan and branch feature enabled'
-            else:
-                matches = [r for r in overrides if r['feature_id'] == feature['feature_id'] and r['role_code'] in roles]
-                matches.sort(key=lambda r: (int(r['branch_id'] != 0)*2 + int(r['user_id'] != 0)), reverse=True)
-                if matches:
-                    top = int(matches[0]['branch_id'] != 0)*2 + int(matches[0]['user_id'] != 0)
-                    allowed = all(r['is_allowed'] == 1 for r in matches if int(r['branch_id'] != 0)*2 + int(r['user_id'] != 0) == top)
-                    reason = 'Authoritative scoped override (deny wins at equal priority)'
-                else:
-                    allowed, reason = True, 'Default allowed within active plan (no role restriction)'
+    catalog = list(db.execute(select(features).order_by(features.c.feature_id)).mappings())
+    decisions = feature_policy.evaluate_catalog(catalog, plan, explicit, branch_switches,
+        roles, overrides, tenant_id=branch['tenant_id'], branch_id=bid,
+        user_id=user_id, scope_active=scope_active)
+    for feature in catalog:
+        decision = decisions[feature['feature_code']]
+        # Existing tenant Owner recovery is a separate Admin preview, never a
+        # commercial POS grant and never controlled by branch feature switches.
+        if (scope_active and feature['status'] == 'active'
+                and feature_policy.enabled(feature['is_system_owner_only'])):
+            decision = feature_policy.Decision('owner' in roles, 'SYSTEM_OWNER_CONTROL',
+                                               'Tenant Owner system control')
         result.append({'feature_id':str(feature['feature_id']), 'feature_name':feature['feature_name'],
-                       'feature_group':feature['feature_group'], 'allowed':allowed, 'reason':reason})
+                       'feature_code':feature['feature_code'], 'feature_group':feature['feature_group'],
+                       'allowed':decision.allowed, 'reason':decision.reason,
+                       'reason_code':decision.reason_code})
     return {'items': result, 'roles': roles, 'branch_id': str(bid),
             'user_id': str(user_id), 'calculated_at': wire(stamp)}
