@@ -46,7 +46,7 @@ branches = table('org_tenants', 'branch_id tenant_id tenant_code tenant_name bus
 users = table('org_users', 'user_id tenant_id email password_hash status locked_until created_at updated_at', 'user_id')
 assignments = table('org_user_branches', 'assignment_id user_id tenant_id branch_id role_code status access_from access_until created_at updated_at', 'assignment_id')
 plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_limit_bytes media_storage_limit_bytes media_file_limit status created_at updated_at', 'plan_id')
-features = table('org_features', 'feature_id feature_code feature_name feature_group is_system_owner_only status updated_at', 'feature_id')
+features = table('org_features', 'feature_id feature_code feature_name feature_group min_plan_level is_system_owner_only status updated_at', 'feature_id')
 entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
 permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
 licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest activation_key_wrapped status valid_from valid_until created_at updated_at', 'license_id')
@@ -75,6 +75,27 @@ STATUSES = {
  'licenses': {'draft', 'active', 'suspended', 'expired', 'revoked', 'deleted'},
  'devices': {'active', 'disabled', 'revoked', 'deleted'},
 }
+
+
+# The 03 feature-catalog migration adds the minimum plan tier. A missing
+# entitlement is now the tier's default ON; explicit is_enabled=0 is OFF.
+# Owner-only recovery controls remain outside ordinary paid-plan features.
+PLAN_LEVELS = {'mini': 1, 'silver': 2, 'gold': 3, 'diamond': 4}
+
+
+def eligible_for_plan(feature, plan):
+    return (feature['status'] == 'active'
+            and not feature['is_system_owner_only']
+            and PLAN_LEVELS.get(plan['plan_code'], 0) >= int(feature['min_plan_level']))
+
+
+def plan_feature_enabled(db, plan, feature):
+    if plan['status'] != 'active' or not eligible_for_plan(feature, plan):
+        return False
+    explicit = db.execute(select(entitlements.c.is_enabled).where(
+        entitlements.c.plan_id == plan['plan_id'],
+        entitlements.c.feature_id == feature['feature_id'])).scalar_one_or_none()
+    return explicit != 0  # Missing = default enabled by approved tier matrix.
 
 
 def utc():
@@ -222,7 +243,7 @@ def listing(db, name, params):
                             assignments.c.access_until > at)))
     for key in ('tenant_id', 'branch_id', 'plan_id', 'user_id'):
         if params.get(key) and key in tbl.c:
-            clauses.append(tbl.c[key] == number(params[key]))
+            clauses.append(tbl.c[key] == number(params[key], zero=name == 'permissions' and key in ('branch_id', 'user_id')))
     if name == 'tenants' and params.get('business_type'):
         clauses.append(tbl.c.business_type == str(params['business_type'])[:40])
     status_field = 'tenant_status' if name == 'tenants' else 'branch_status' if name == 'branches' else 'status'
@@ -742,6 +763,10 @@ def validate(db, name, values, old=None):
     if name in ('permissions', 'entitlements'):
         required(merged, 'feature_id')
         feature = locked(db, features, features.c.feature_id == merged['feature_id'])
+        if name == 'entitlements':
+            required(merged, 'plan_id', 'is_enabled')
+            if merged['is_enabled'] and not eligible_for_plan(feature, plan):
+                c.fail('PLAN_DENIED', 409, 'Feature is not available within this plan tier')
         if name == 'permissions':
             required(merged, 'branch_id', 'user_id', 'role_code', 'is_allowed')
             if merged['role_code'] == 'owner' or feature['is_system_owner_only']:
@@ -749,13 +774,20 @@ def validate(db, name, values, old=None):
             if merged['user_id']:
                 locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
             if merged['is_allowed']:
-                scope = select(branches.c.branch_id).where(branches.c.tenant_id == merged['tenant_id'])
+                scope = select(branches.c.branch_id).where(
+                    branches.c.tenant_id == merged['tenant_id'],
+                    branches.c.tenant_status == 'active',
+                    branches.c.branch_status == 'active')
                 if merged['branch_id']:
                     scope = scope.where(branches.c.branch_id == merged['branch_id'])
                 for bid in db.execute(scope).scalars():
-                    entitlement = db.execute(select(entitlements.c.is_enabled).join(licenses, licenses.c.plan_id == entitlements.c.plan_id).where(licenses.c.branch_id == bid, licenses.c.status == 'active', entitlements.c.feature_id == merged['feature_id'])).scalar_one_or_none()
-                    if entitlement != 1:
-                        c.fail('PLAN_DENIED', 409, 'Every scoped branch must have the enabled plan entitlement')
+                    lic = db.execute(select(licenses).where(
+                        licenses.c.branch_id == bid, licenses.c.status == 'active')).mappings().first()
+                    if not lic:
+                        c.fail('PLAN_DENIED', 409, 'A current active branch plan is required')
+                    scoped_plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+                    if not plan_feature_enabled(db, scoped_plan, feature):
+                        c.fail('PLAN_DENIED', 409, 'Feature is disabled for this branch plan')
     return merged
 
 
@@ -1116,32 +1148,44 @@ def dashboard(db):
             'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
 
 
+
 def effective_permissions(db, params):
     bid, user_id = number(params.get('branch_id')), number(params.get('user_id'))
     branch = locked(db, branches, branches.c.branch_id == bid)
     user = locked(db, users, and_(users.c.user_id == user_id, users.c.tenant_id == branch['tenant_id']))
     stamp = utc()
-    roles = list(db.execute(select(assignments.c.role_code).where(assignments.c.branch_id == bid,
-        assignments.c.user_id == user_id, assignments.c.status == 'active',
-        assignments.c.access_from <= stamp, or_(assignments.c.access_until.is_(None), assignments.c.access_until > stamp))).scalars())
+    roles = list(db.execute(select(assignments.c.role_code).where(
+        assignments.c.branch_id == bid, assignments.c.user_id == user_id,
+        assignments.c.status == 'active', assignments.c.access_from <= stamp,
+        or_(assignments.c.access_until.is_(None), assignments.c.access_until > stamp))).scalars())
     lic = db.execute(select(licenses).where(licenses.c.branch_id == bid)).mappings().first()
     scope_active = (branch['tenant_status'] == 'active' and branch['branch_status'] == 'active'
-                    and user['status'] == 'active' and (not user['locked_until'] or user['locked_until'] <= stamp) and bool(roles))
-    enabled = set()
-    if lic and lic['status'] == 'active' and lic['valid_until'] and lic['valid_until'] > stamp and (not lic['valid_from'] or lic['valid_from'] <= stamp):
-        plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
-        if plan['status'] == 'active':
-            enabled = set(db.execute(select(entitlements.c.feature_id).where(entitlements.c.plan_id == lic['plan_id'], entitlements.c.is_enabled == 1)).scalars())
-    overrides = list(db.execute(select(permissions).where(permissions.c.tenant_id == branch['tenant_id'],
-        permissions.c.branch_id.in_([0,bid]), permissions.c.user_id.in_([0,user_id]))).mappings())
+                    and user['status'] == 'active'
+                    and (not user['locked_until'] or user['locked_until'] <= stamp) and bool(roles))
+    plan = None
+    if (lic and lic['status'] == 'active' and lic['valid_until']
+            and lic['valid_until'] > stamp
+            and (not lic['valid_from'] or lic['valid_from'] <= stamp)):
+        current = locked(db, plans, plans.c.plan_id == lic['plan_id'])
+        if current['status'] == 'active':
+            plan = current
+    explicit = {}
+    if plan:
+        explicit = dict(db.execute(select(
+            entitlements.c.feature_id, entitlements.c.is_enabled
+        ).where(entitlements.c.plan_id == plan['plan_id'])).all())
+    overrides = list(db.execute(select(permissions).where(
+        permissions.c.tenant_id == branch['tenant_id'],
+        permissions.c.branch_id.in_([0, bid]),
+        permissions.c.user_id.in_([0, user_id]))).mappings())
     result = []
     for feature in db.execute(select(features).order_by(features.c.feature_id)).mappings():
         allowed, reason = False, 'Inactive scope, identity, feature or no current branch role'
         if scope_active and feature['status'] == 'active':
             if feature['is_system_owner_only']:
                 allowed, reason = 'owner' in roles, 'Tenant Owner system control'
-            elif feature['feature_id'] not in enabled:
-                reason = 'Missing active license / plan entitlement'
+            elif not plan or not eligible_for_plan(feature, plan) or explicit.get(feature['feature_id'], 1) != 1:
+                reason = 'Missing active license, feature above tier or plan disabled'
             elif 'owner' in roles:
                 allowed, reason = True, 'Implicit tenant Owner with plan entitlement'
             else:
@@ -1152,7 +1196,8 @@ def effective_permissions(db, params):
                     allowed = all(r['is_allowed'] == 1 for r in matches if int(r['branch_id'] != 0)*2 + int(r['user_id'] != 0) == top)
                     reason = 'Authoritative scoped override (deny wins at equal priority)'
                 else:
-                    reason = 'Missing scoped override'
+                    allowed, reason = True, 'Default allowed within active plan (no role restriction)'
         result.append({'feature_id':str(feature['feature_id']), 'feature_name':feature['feature_name'],
                        'feature_group':feature['feature_group'], 'allowed':allowed, 'reason':reason})
-    return {'items':result, 'roles':roles, 'branch_id':str(bid), 'user_id':str(user_id), 'calculated_at':wire(stamp)}
+    return {'items': result, 'roles': roles, 'branch_id': str(bid),
+            'user_id': str(user_id), 'calculated_at': wire(stamp)}
