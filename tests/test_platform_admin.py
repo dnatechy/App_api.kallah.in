@@ -237,9 +237,7 @@ class AdminSecurityTests(unittest.TestCase):
                 install_key_digest=b'y' * 32, status='active', platform='android',
                 activation_claimed_at=claimed_at, installation_instance_id=instance,
                 updated_at=m.utc()))
-        staged = self.stage('rotate-key', 'devices', changes={}, phone=True)
-        self.assertEqual(staged.status_code, 200, staged.get_json())
-        pending = self.data(staged)
+        pending = self.stage('rotate-key', 'devices', changes={}, phone=True)
         self.assertNotIn('one_time_key', str(pending))
         with self.engine.connect() as db:
             before = db.execute(select(m.devices).where(
@@ -274,12 +272,18 @@ class AdminSecurityTests(unittest.TestCase):
                 device_id=2, tenant_id=1, branch_id=1, license_id=1,
                 install_key_digest=b'z' * 32, status='active', platform='android',
                 updated_at=m.utc()))
-        pending = self.data(self.stage('rotate-key', 'devices', '2', {}, phone=True))
+        pending = self.stage('rotate-key', 'devices', '2', {}, phone=True)
         self.data(self.approve(pending))
         with self.engine.begin() as db:
             db.execute(update(m.devices).where(m.devices.c.device_id == 2)
                        .values(installation_instance_id=c.uid()))
-        bad = self.stage('rotate-key', 'devices', '2', {}, phone=True)
+        revision = self.data(self.call('/devices/2', method='GET', phone=True))['revision']
+        bad = self.call('/approvals', {
+            'idempotency_key': c.uid(), 'resource': 'devices',
+            'operation': 'rotate-key', 'target_id': '2',
+            'expected_revision': revision, 'changes': {},
+            'reason': 'Review incomplete binding',
+        }, phone=True)
         self.assertEqual(bad.status_code, 409, bad.get_json())
         self.assertEqual(bad.get_json()['error']['code'], 'RECOVERY_REQUIRED')
 
@@ -291,12 +295,18 @@ class AdminSecurityTests(unittest.TestCase):
                 install_key_digest=b'x' * 32, status='active', platform='android',
                 activation_claimed_at=m.utc(), installation_instance_id=c.uid(),
                 updated_at=m.utc()))
-        row = self.data(self.stage('rotate-key', 'devices', '3', {}, phone=True))
+        row = self.stage('rotate-key', 'devices', '3', {}, phone=True)
         with self.engine.begin() as db:
             db.execute(update(m.devices).where(m.devices.c.device_id == 3)
                        .values(status='revoked', revoked_at=m.utc()))
         self.assertEqual(self.approve(row).status_code, 409)
-        revoked = self.stage('rotate-key', 'devices', '3', {}, phone=True)
+        revision = self.data(self.call('/devices/3', method='GET', phone=True))['revision']
+        revoked = self.call('/approvals', {
+            'idempotency_key': c.uid(), 'resource': 'devices',
+            'operation': 'rotate-key', 'target_id': '3',
+            'expected_revision': revision, 'changes': {},
+            'reason': 'Review revoked binding',
+        }, phone=True)
         self.assertEqual(revoked.status_code, 409)
         self.assertEqual(revoked.get_json()['error']['code'], 'RECOVERY_REQUIRED')
         with self.engine.connect() as db:
