@@ -1,5 +1,33 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Audited complete CSV, branch devices and open maintenance
+
+POST /reports/{sales,payments,purchases,expenses,items,cashbook,attendance}/export
+accepts an exact snapshot and optional paired dates. It reuses the bounded source
+reader (31 dates/5000 rows), requires reports.export AND every underlying source
+permission/module parent, and reauthorizes before commit. CSV includes ALL source
+rows rather than just displayed pages, exact decimal IDs/paise, source totals and
+provenance. Formula-like cells are escaped, UTF-8 output is limited to 2 MB, and
+SHA-256 plus an immutable org_audit_logs generation event accompany the no-store
+response. Changed snapshots, missing permissions or audit failures return no CSV.
+No financial, stock, payment, entitlement or outbox records are written. This is
+an export-generation audit, not evidence of delivery, settlement or profit.
+
+GET /branches/devices requires branches.branch_device_list and branches.view.
+It returns current-branch registration labels/platform/status/recorded times,
+with bounded ascending device-ID pages. Installation digests, instance IDs, keys
+and license identifiers are excluded. Registration status does not establish
+online presence or current licensing. Rebind/revoke/provisioning remain signed
+Platform Admin workflows; no mutation endpoint or inferred grant is introduced.
+
+GET /assets/maintenance-queue requires assets.service_reminders plus
+assets.maintenance_log and assets.view. Current-branch scheduled/in-progress jobs
+join assets on tenant/branch/identity, use descending bounded ID pages and retain
+open work on retired assets. No expense amounts, notes, overdue timezone policy,
+automatic notification or financial posting is inferred. Both reads reauthorize
+after querying. Existing canonical audit/device/asset tables suffice; no new SQL
+migration or production seed is needed for these source additions.
+
 ## 2026-11-10 — Display preferences and source cash/attendance Reports
 
 GET /branches/preferences/{contact,hours,receipt} returns only that section of the

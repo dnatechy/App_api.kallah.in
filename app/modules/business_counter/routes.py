@@ -1,4 +1,4 @@
-from flask import Blueprint, g, request
+from flask import Blueprint, g, request, make_response
 from app.core.errors import ApiError
 from app.core.response import success
 from app.core.security import require_authentication
@@ -144,6 +144,17 @@ def stock_report():
                            **query('after_product_id', 'limit')))
 
 
+@blueprint.post('/reports/<kind>/export')
+@require_authentication
+def report_export(kind):
+    from .report_export import read
+    query()
+    response = make_response(success(read(g.auth_session, kind, request.get_json(silent=True))))
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Pragma'] = 'no-cache'
+    return response
+
+
 @blueprint.get('/administration/activity')
 @require_authentication
 def business_activity():
@@ -173,6 +184,13 @@ def asset_detail(asset_id):
     from .assets import detail
     query()
     return success(detail(g.auth_session, asset_id))
+
+
+@blueprint.get('/assets/maintenance-queue')
+@require_authentication
+def maintenance_queue():
+    from .maintenance_queue import read
+    return success(read(g.auth_session, **query('before_maintenance_id', 'limit')))
 
 
 @blueprint.get('/assets/<int:asset_id>/purchase-details')
@@ -211,6 +229,13 @@ def branch_preferences(section):
     from .preferences import read
     query()
     return success(read(g.auth_session, section))
+
+
+@blueprint.get('/branches/devices')
+@require_authentication
+def branch_devices():
+    from .branch_devices import read
+    return success(read(g.auth_session, **query('after_device_id', 'limit')))
 
 
 @blueprint.get('/returns')

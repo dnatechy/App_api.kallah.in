@@ -194,7 +194,7 @@ def _sources(db, scope, kind, start, end):
     return records, totals, event
 
 
-def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0', limit='50', snapshot=None):
+def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0', limit='50', snapshot=None, export_payload=False):
     if kind not in contracts:
         raise ApiError(404, 'REPORT_UNAVAILABLE', 'Unsupported source report')
     custom = date_from is not None or date_to is not None
@@ -224,6 +224,11 @@ def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0',
         if position > len(records):
             raise ApiError(400, 'INVALID_REPORT_SNAPSHOT', 'Cursor is outside this source snapshot')
         _, authorization = _authorize(db, session, kind, custom, contracts)
+        if export_payload:
+            from .report_export import create
+            result = create(db, scope, authorization, metadata, records, digest, datetime.now(timezone.utc).isoformat())
+            _authorize(db, session, kind, custom, contracts)
+            return result
         return {'authorization': authorization, **metadata, 'snapshot': digest,
                 'generated_at_utc': datetime.now(timezone.utc).isoformat(), 'cached': False,
                 'records': records[position:position + size],

@@ -808,5 +808,46 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual(result.json['data']['totals'],expected)
 
 
+    def test_zzzz_audited_full_report_export_and_safe_device_registrations(self):
+        import hashlib
+        codes=('reports.view','reports.daily_sales','reports.date_range','reports.export','sales.view','sales.history',
+               'branches.view','branches.branch_device_list','assets.view','assets.maintenance_log','assets.service_reminders')
+        with self.engine.begin() as db:
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'ExportDevice',:tier WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code,'tier':2 if code in ('reports.export','branches.branch_device_list') else 1})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+            financial_before=[db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')]
+            audit_before=db.execute(text("SELECT COUNT(*) FROM org_audit_logs WHERE event_code='REPORT_EXPORT_SALES'")).scalar()
+        report=self.client.get('/api/v1/reports/sales?date_from=2091-01-01&date_to=2091-01-01&limit=1',headers=self.headers)
+        self.assertEqual(report.status_code,200,report.json)
+        payload={'snapshot':report.json['data']['snapshot'],'date_from':'2091-01-01','date_to':'2091-01-01'}
+        result=self.client.post('/api/v1/reports/sales/export',json=payload,headers=self.headers)
+        self.assertEqual(result.status_code,200,result.json)
+        data=result.json['data']
+        self.assertEqual(data['content_sha256'],hashlib.sha256(data['csv'].encode()).hexdigest())
+        self.assertEqual(data['source_count'],report.json['data']['source_count'])
+        self.assertIn('ITEMS-SYNTHETIC',data['csv'])
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM org_audit_logs WHERE event_code='REPORT_EXPORT_SALES'")).scalar(),audit_before+1)
+            financial_after=[db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')]
+            self.assertEqual(financial_after,financial_before)
+            audit=db.execute(text('SELECT * FROM org_audit_logs WHERE audit_id=:id'),{'id':data['audit_id']}).mappings().one()
+            self.assertEqual((audit['tenant_id'],audit['branch_id'],audit['actor_user_id'],audit['device_id']),
+                             (7,11,31,self.fixture_credentials['devices'][0]['device_id']))
+        devices=self.client.get('/api/v1/branches/devices',headers=self.headers)
+        self.assertEqual(devices.status_code,200,devices.json)
+        rows=devices.json['data']['devices']
+        self.assertTrue(any(row['device_id']==self.fixture_credentials['devices'][0]['device_id'] and row['current_device'] for row in rows))
+        for row in rows:
+            self.assertEqual((row['tenant_id'],row['branch_id']),(7,11))
+            self.assertFalse(set(row)&{'install_key_digest','installation_instance_id','activation_key','license_id','sqlite_key_hex'})
+        queue=self.client.get('/api/v1/assets/maintenance-queue',headers=self.headers)
+        self.assertEqual(queue.status_code,200,queue.json)
+        for row in queue.json['data']['jobs']:
+            self.assertEqual((row['tenant_id'],row['branch_id']),(7,11))
+            self.assertIn(row['maintenance_status'],('scheduled','in_progress'))
+            self.assertNotIn('maintenance_note',row)
+
+
 if __name__ == '__main__':
     unittest.main()
