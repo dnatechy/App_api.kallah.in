@@ -1,5 +1,34 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Stock report and committed POS activity
+
+`GET /reports/stock` requires reports.stock_on_hand and inventory.view, including
+both module parents and the current licensed assignment/plan/branch/role policy.
+It reuses the actual active branch catalog and stock-ledger reconciliation.
+Missing baselines or mismatched balances return unknown quantity/version with
+stock_reconciled=false, never zero. Products retain their individual units;
+there is no mixed-unit total, valuation or implied full-branch snapshot. Bounded
+ascending product keyset pages are current reads and can change between pages.
+Only limit/after_product_id filters are accepted. Shared catalog reads now use
+READ COMMITTED and recheck all required grants before returning.
+
+`GET /administration/activity` requires admin.activity_log and admin.view.
+Descending operation_row_id pages expose only current tenant/branch applied
+BUSINESS_ receipts: action, original actor/device, entity reference, operation UUID,
+change sequence and stored timestamp. No payload, hash, configuration, keys or
+platform-admin log is returned. Rejected attempts, signed Admin actions and other
+posting channels are outside this explicitly labelled coverage. UUID knowledge
+does not relax the existing original-user/device receipt restrictions. It is not
+a settlement report. Current grants are rechecked before returning; queries cannot
+select another tenant/branch. These reads create no business or financial rows.
+
+Validation: full Python225 run/217 pass/8 gated skips; focused inspection3/3;
+newly owned disposable MariaDB17/17, including actual committed branch edits,
+stock reads, activity metadata and branch grant revocation. Existing financial,
+authorization, migration safety, rollback and concurrency assertions remain.
+MySQL8/current exact-source CI must be verified after publication. No schema,
+dependency, production grants/data, hosting or activated device changes.
+
 ## 2026-11-10 — Author-owned unposted Expense requests
 
 Normal `/expenses` and `/expenses/<id>` read real current-branch references under

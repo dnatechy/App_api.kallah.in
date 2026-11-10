@@ -136,6 +136,21 @@ def source_report(kind):
     return success(read(g.auth_session, kind, **query('date_from', 'date_to', 'offset', 'limit', 'snapshot')))
 
 
+@blueprint.get('/reports/stock')
+@require_authentication
+def stock_report():
+    from app.core.business_catalog import catalog
+    return success(catalog(g.auth_session, _features=('reports.stock_on_hand', 'inventory.view'),
+                           **query('after_product_id', 'limit')))
+
+
+@blueprint.get('/administration/activity')
+@require_authentication
+def business_activity():
+    from .activity import read
+    return success(read(g.auth_session, **query('before_record_id', 'limit')))
+
+
 @blueprint.get('/dashboard/sources/<kind>')
 @require_authentication
 def dashboard_source(kind):

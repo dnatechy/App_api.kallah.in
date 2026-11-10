@@ -27,7 +27,8 @@ def product(db, scope, product_id):
     return row
 
 
-def catalog(session, *, search='', barcode='', after_product_id='0', limit='40', product_id=None):
+def catalog(session, *, search='', barcode='', after_product_id='0', limit='40', product_id=None,
+            _features=('inventory.view',)):
     if (not isinstance(search, str) or len(search) > 80 or
             not isinstance(barcode, str) or len(barcode) > 80 or
             any(ord(c) < 32 for c in search + barcode)):
@@ -37,8 +38,11 @@ def catalog(session, *, search='', barcode='', after_product_id='0', limit='40',
     count = _integer(limit, 40, 100, 1)
     selected = _integer(product_id, 0, 9007199254740991, 1) if product_id is not None else 0
     literal = search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_')
-    with sync.get_engine().begin() as db:
-        scope, authorization = require_business_read(db, session, 'inventory.view')
+    from app.modules.suppliers.access import write_transaction
+    with write_transaction(sync.get_engine()) as db:
+        scope, authorization = require_business_read(db, session, _features[0])
+        for feature in _features[1:]:
+            require_business_read(db, session, feature)
         rows = db.execute(text(PRODUCT_SQL + """ AND p.product_id>:after
             AND (:pid=0 OR p.product_id=:pid)
             AND (:barcode='' OR p.barcode=:barcode)
@@ -63,7 +67,9 @@ def catalog(session, *, search='', barcode='', after_product_id='0', limit='40',
             else:
                 item.update(on_hand_quantity=None, balance_version=0, stock_reconciled=True)
             items.append(item)
-        return {'authorization': authorization, 'products': items,
+        for feature in _features:
+            require_business_read(db, session, feature)
+        return {'authorization': authorization, 'tenant_id': scope['tid'], 'branch_id': scope['bid'], 'products': items,
                 'next_after_product_id': items[-1]['product_id'] if len(rows) > count else None}
 
 

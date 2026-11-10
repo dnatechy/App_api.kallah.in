@@ -719,5 +719,36 @@ class PurchaseMysqlTests(unittest.TestCase):
         self.assertEqual(references.json['data']['expenses'][0]['expense_status'], 'draft')
 
 
+    def test_zz_operational_stock_and_committed_activity(self):
+        codes = ('reports.view', 'reports.stock_on_hand', 'inventory.view', 'admin.view', 'admin.activity_log',
+                 'branches.view', 'branches.branch_profile', 'branches.manage')
+        with self.engine.begin() as db:
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Inspection',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text("INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1"), {'code': code})
+        stock = self.client.get('/api/v1/reports/stock?limit=1', headers=self.headers)
+        self.assertEqual(stock.status_code, 200, stock.json)
+        self.assertEqual(stock.json['data']['authorization']['permission'], 'reports.stock_on_hand')
+        self.assertEqual(stock.json['data']['products'][0]['branch_id'], 11)
+        self.assertIs(type(stock.json['data']['products'][0]['stock_reconciled']), bool)
+        before = self.client.get('/api/v1/branches/profile', headers=self.headers).json['data']['profile']
+        operation = dict(operation_id=str(uuid4()), local_sequence=990001, actor_user_id=31,
+                         kind='branch_profile_update', payload={'expected_version': before['sync_revision'], 'branch_name': 'Synthetic activity branch'})
+        applied = self.client.post('/api/v1/business/operations', json=operation, headers=self.headers)
+        self.assertEqual(applied.status_code, 200, applied.json)
+        result = self.client.get('/api/v1/administration/activity?limit=1', headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.json)
+        row = result.json['data']['records'][0]
+        self.assertEqual((row['operation_id'], row['action'], row['actor_user_id']), (operation['operation_id'], 'branch_profile_update', 31))
+        self.assertNotIn('request_sha256', row)
+        self.assertNotIn('payload', row)
+        self.assertIsNotNone(row['recorded_at'])
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_branch_feature_overrides(tenant_id,branch_id,feature_id,is_enabled) SELECT 7,11,feature_id,0 FROM org_features WHERE feature_code='admin.activity_log' ON DUPLICATE KEY UPDATE is_enabled=0"))
+        self.assertEqual(self.client.get('/api/v1/administration/activity', headers=self.headers).status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM org_branch_feature_overrides WHERE tenant_id=7 AND branch_id=11 AND feature_id=(SELECT feature_id FROM org_features WHERE feature_code='admin.activity_log')"))
+
+
 if __name__ == '__main__':
     unittest.main()
