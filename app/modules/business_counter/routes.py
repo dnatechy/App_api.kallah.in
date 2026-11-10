@@ -205,6 +205,14 @@ def branch_profile():
     return success(read(g.auth_session))
 
 
+@blueprint.get('/branches/preferences/<section>')
+@require_authentication
+def branch_preferences(section):
+    from .preferences import read
+    query()
+    return success(read(g.auth_session, section))
+
+
 @blueprint.get('/returns')
 @require_authentication
 def return_register():

@@ -1,5 +1,40 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Display preferences and source cash/attendance Reports
+
+GET /branches/preferences/{contact,hours,receipt} returns only that section of the
+current activated branch. A missing preference row is explicitly unconfigured
+(version0/null values), not a seeded business. Migration09 is a separate manual
+prerequisite; a missing/mismatched table never manufactures settings or grants.
+branch_contact_update and branch_hours_update require their corresponding read
+feature plus branches.manage. pos_receipt_update requires admin.receipt_template
+plus admin.manage. Shared plan/role/user/branch/license/session and module-parent
+gates apply on initial authorization, after the branch lock and before commit.
+Exact fields, expected version, branch-wide serialization, original actor/device
+hash receipts and immutable change versions protect creation/edit/clear/replay.
+One shared preference version prevents cross-section lost updates. Failures roll
+back settings, revision, audit and receipt together. No tax/payment/license/role
+settings are accepted. Contact/address, hours text and receipt footer are display
+metadata only. Sales receipt reads expose only the current footer as separate
+branding; no posted invoice values are modified and no Admin read grant follows.
+
+GET /reports/cashbook requires reports.cashbook + cash.ledger and their parents.
+It sums bounded validated cash entries by entry_at, separately in/out. Sessions,
+directions, manual-entry reasons and same-scope confirmed cash/posted-Sale payment
+links must reconcile. Unsupported/void/foreign/broken sources fail closed. Opening
+cash, counted variances, period closing balances, settlement and profit are not
+inferred. GET /reports/attendance requires reports.employee + employee.attendance
+and parents. It returns closed intervals selected by clock-in date, retains exact
+cross-midnight elapsed seconds and historical user IDs, excludes open/void records
+and reveals no contacts/notes. It does not calculate payroll/overtime. Both reuse
+the existing 31-date/5000-record exact snapshot and changed-source paging checks.
+
+Checks: Python232 run/224 pass/8 gated skips; targeted preference4/4 and Reports3/3;
+fresh owned MariaDB19/19 including cross-section CAS, actual source Reports, scoped
+FKs and positive-version CHECK (asserted MySQL/MariaDB constraint codes). Source
+migration09 DDL matches the integration fixture. No production SQL, data, grants,
+hosting or activated device changes. Exact-source CI remains a publication check.
+
 ## 2026-11-10 — Stock report and committed POS activity
 
 `GET /reports/stock` requires reports.stock_on_hand and inventory.view, including

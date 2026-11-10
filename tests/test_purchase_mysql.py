@@ -63,6 +63,11 @@ class PurchaseMysqlTests(unittest.TestCase):
                 if statement.strip():
                     db.execute(text(statement))
         now = datetime.now(timezone.utc)
+        with cls.engine.begin() as db:
+            preferences = (Path(__file__).parent / 'fixtures/branch_preferences.sql').read_text(encoding='utf-8')
+            for statement in re.sub(r'--[^\n]*', '', preferences).split(';'):
+                if statement.strip():
+                    db.execute(text(statement))
         seed, credentials = build_fixture(url.database, now + timedelta(days=2), now=now - timedelta(seconds=5))
         cls.fixture_credentials = credentials
         with cls.engine.begin() as db:
@@ -748,6 +753,59 @@ class PurchaseMysqlTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/v1/administration/activity', headers=self.headers).status_code, 403)
         with self.engine.begin() as db:
             db.execute(text("DELETE FROM org_branch_feature_overrides WHERE tenant_id=7 AND branch_id=11 AND feature_id=(SELECT feature_id FROM org_features WHERE feature_code='admin.activity_log')"))
+
+
+    def test_zz_preferences_cross_section_cas_and_display_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from sqlalchemy.exc import DBAPIError, IntegrityError
+        codes=('branches.view','branches.manage','branches.branch_contact','branches.branch_business_hours',
+               'admin.view','admin.manage','admin.receipt_template','sales.view','sales.receipt_view')
+        with self.engine.begin() as db:
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Preferences',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+        read=lambda section:self.client.get('/api/v1/branches/preferences/'+section,headers=self.headers)
+        version=read('receipt').json['data']['preferences']['record_version']
+        def op(kind,fields,expected): return dict(operation_id=str(uuid4()),local_sequence=secrets.randbelow(100000000)+100000000,
+            actor_user_id=31,kind=kind,payload={'expected_version':expected,'fields':fields})
+        edits=[op('pos_receipt_update',{'receipt_footer':'Synthetic footer'},version),
+               op('branch_hours_update',{'opening_hours':'Synthetic display schedule'},version)]
+        def post(body):
+            with self.app.test_client() as client: return client.post('/api/v1/business/operations',json=body,headers=self.headers)
+        with ThreadPoolExecutor(max_workers=2) as pool: results=list(pool.map(post,edits))
+        self.assertEqual(sorted(r.status_code for r in results),[200,409])
+        version+=1
+        footer=op('pos_receipt_update',{'receipt_footer':'Reviewed current footer'},version)
+        self.assertEqual(post(footer).status_code,200)
+        self.assertTrue(post(footer).json['data']['replayed'])
+        original=self.client.get('/api/v1/sales/5',headers=self.headers)
+        self.assertEqual(original.status_code,200,original.json)
+        self.assertEqual(original.json['data']['document']['current_receipt_footer'],'Reviewed current footer')
+        with self.assertRaises(DBAPIError) as constraint_error,self.engine.begin() as db:
+            db.execute(text('INSERT INTO org_branch_preferences(branch_id,tenant_id,record_version,updated_by_user_id) VALUES(12,7,0,31)'))
+        self.assertIn(constraint_error.exception.orig.args[0], (3819,4025))
+        with self.assertRaises(IntegrityError),self.engine.begin() as db:
+            db.execute(text('INSERT INTO org_branch_preferences(branch_id,tenant_id,record_version,updated_by_user_id) VALUES(12,8,1,31)'))
+
+    def test_zzz_reporting_cashbook_and_closed_attendance_sources(self):
+        codes=('reports.view','reports.cashbook','reports.employee','reports.date_range','cash.view','cash.ledger','employee.view','employee.attendance')
+        with self.engine.begin() as db:
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Reporting',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+            sid=db.execute(text("INSERT INTO fin_cash_sessions(tenant_id,branch_id,opened_by_user_id,opening_amount,session_status) VALUES(7,11,31,500,'closed')")).lastrowid
+            for direction,amount in (('in','12.34'),('out','2.00')):
+                db.execute(text("""INSERT INTO fin_cash_entries(session_id,tenant_id,branch_id,entry_key,entry_kind,direction,amount,note,entered_by_user_id,entry_at)
+                    VALUES(:sid,7,11,:key,:kind,:direction,:amount,'Synthetic reason',31,'2092-01-01 10:00:00')"""),
+                    {'sid':sid,'key':str(uuid4()),'kind':'manual_'+direction,'direction':direction,'amount':amount})
+            db.execute(text("INSERT INTO org_staff_profiles(user_id,tenant_id,display_name) SELECT 31,7,'Synthetic report staff' WHERE NOT EXISTS(SELECT 1 FROM org_staff_profiles WHERE user_id=31)"))
+            db.execute(text("""INSERT INTO org_staff_attendance(tenant_id,branch_id,user_id,shift_date,clock_in_at,clock_out_at,attendance_status)
+                VALUES(7,11,31,'2092-01-01','2092-01-01 23:30:00','2092-01-02 00:30:01','closed')"""))
+        for kind,expected in [('cashbook',{'cash_entry_count':'2','cash_in_paise':'1234','cash_out_paise':'200'}),
+                              ('attendance',{'closed_shift_count':'1','elapsed_seconds':'3601'})]:
+            result=self.client.get('/api/v1/reports/'+kind+'?date_from=2092-01-01&date_to=2092-01-01',headers=self.headers)
+            self.assertEqual(result.status_code,200,result.json)
+            self.assertEqual(result.json['data']['totals'],expected)
 
 
 if __name__ == '__main__':

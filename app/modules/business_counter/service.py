@@ -17,6 +17,9 @@ from app.modules.suppliers.access import write_transaction
 from app.modules.sync import service as sync
 
 FEATURES = {
+    'branch_contact_update': ('branches.branch_contact', 'branches.manage'),
+    'branch_hours_update': ('branches.branch_business_hours', 'branches.manage'),
+    'pos_receipt_update': ('admin.receipt_template', 'admin.manage'),
     'branch_profile_update': ('branches.manage', 'branches.branch_profile'),
     'asset_maintenance_expense_link': ('assets.manage', 'assets.maintenance_log', 'assets.repair_expenses', 'expense.view'),
     'branch_price': ('inventory.branch_price_update',),
@@ -295,6 +298,10 @@ def post(session, operation):
             from .expenses import change
             entity, version = change(db, scope, kind, payload, engine)
             entity_type, events = 'expense', []
+        elif kind in ('branch_contact_update', 'branch_hours_update', 'pos_receipt_update'):
+            from .preferences import change as preferences_change
+            entity, version = preferences_change(db, scope, kind, payload)
+            entity_type, events = 'branch_preferences', []
         elif kind == 'branch_profile_update':
             from .branches import change as branch_change
             entity, version = branch_change(db, scope, payload, branch)
@@ -322,7 +329,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -336,7 +343,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')):
+    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     sale_document_id = None
@@ -398,13 +405,20 @@ def _sale_document(db, scope, row, *, detail=False):
 
 
 def sale_detail(session, document_id):
-    with sync.get_engine().begin() as db:
+    with write_transaction(sync.get_engine()) as db:
         scope, authorization = require_action(db, session, 'sales.receipt_view')
         row = db.execute(text("SELECT * FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc AND doc_type='sale'"),
                          {**scope, 'doc': sync._positive(document_id, 'document_id')}).mappings().first()
         if row is None:
             raise ApiError(404, 'SALE_NOT_FOUND', 'Sale is unavailable in this branch')
-        return {'authorization': authorization, 'document': _sale_document(db, scope, row, detail=True)}
+        result = _sale_document(db, scope, row, detail=True)
+        # Current display footer is separate from the immutable invoice values.
+        # Sales receipt access exposes branding, not Admin settings or grants.
+        footer = db.execute(text('SELECT receipt_footer FROM org_branch_preferences WHERE tenant_id=:tid AND branch_id=:bid'),scope).scalar()
+        from .preferences import fields
+        result['current_receipt_footer'] = fields('receipt', {'receipt_footer': footer})['receipt_footer']
+        require_action(db, session, 'sales.receipt_view')
+        return {'authorization': authorization, 'document': result}
 
 
 def customers(session, *, search='', after_customer_id='0', limit='30'):

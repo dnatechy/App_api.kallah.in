@@ -19,6 +19,10 @@ class PurchaseReadTests(unittest.TestCase):
         self.app.config.update(APP_ENV="production", KALLAH_PHASE1_QA_ENABLED=False,
                                KALLAH_PHASE1_SUPPLIER_ENABLED=False, KALLAH_PHASE01_PILOT_ENABLED=False)
         with self.engine.begin() as db:
+            db.execute(text('''CREATE TABLE org_branch_preferences(branch_id BIGINT PRIMARY KEY,tenant_id BIGINT NOT NULL,
+                contact_phone VARCHAR(20),contact_email VARCHAR(254),address_line VARCHAR(255),opening_hours VARCHAR(500),
+                receipt_footer VARCHAR(255),record_version BIGINT NOT NULL DEFAULT 1,updated_by_user_id BIGINT NOT NULL,
+                CHECK(record_version>0))'''))
             for ddl in finance_fixture.DDL:
                 db.execute(text(ddl))
             db.execute(text("ALTER TABLE org_users ADD COLUMN locked_until DATETIME"))

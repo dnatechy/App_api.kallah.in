@@ -23,6 +23,8 @@ CONTRACTS = {
     'purchases': ('reports.purchase', 'purchase.history'),
     'expenses': ('reports.expense', 'expense.view'),
     'items': ('reports.item_sales', 'sales.history', 'sales.receipt_view'),
+    'cashbook': ('reports.cashbook', 'cash.ledger'),
+    'attendance': ('reports.employee', 'employee.attendance'),
 }
 DASHBOARD_CONTRACTS = {
     'sales': ('dashboard.today_sales', 'sales.history'),
@@ -115,6 +117,61 @@ def _sources(db, scope, kind, start, end):
             elif r['status'] == 'confirmed' and r['document_status'] != 'posted':
                 totals['unposted_confirmed_count'] = str(int(totals['unposted_confirmed_count']) + 1)
         event = 'payment_at'
+    elif kind == 'cashbook':
+        rows = db.execute(text("""SELECT e.cash_entry_id,e.session_id,e.entry_kind,e.direction,e.amount,e.entry_at,
+            e.source_payment_id,e.source_expense_id,e.entered_by_user_id,e.note,s.session_status,
+            p.payment_id,p.payment_method,p.payment_status,p.direction AS payment_direction,p.amount AS payment_amount,
+            p.document_id,d.doc_type,d.doc_status
+            FROM fin_cash_entries e
+            LEFT JOIN fin_cash_sessions s ON s.session_id=e.session_id AND s.tenant_id=e.tenant_id AND s.branch_id=e.branch_id
+            LEFT JOIN fin_payments p ON p.payment_id=e.source_payment_id AND p.tenant_id=e.tenant_id AND p.branch_id=e.branch_id
+            LEFT JOIN ops_documents d ON d.document_id=p.document_id AND d.tenant_id=e.tenant_id AND d.branch_id=e.branch_id
+            WHERE e.tenant_id=:tid AND e.branch_id=:bid AND e.entry_at>=:start AND e.entry_at<:end
+            ORDER BY e.cash_entry_id LIMIT :size"""), args).mappings().all()
+        records = []
+        totals = {'cash_entry_count': str(len(rows)), 'cash_in_paise': '0', 'cash_out_paise': '0'}
+        for row in rows:
+            amount = paise(row['amount'])
+            valid = row['session_status'] in ('open', 'closed') and row['direction'] in ('in', 'out') and amount > 0
+            if row['entry_kind'] == 'payment':
+                valid &= (row['payment_id'] is not None and row['source_expense_id'] is None and
+                          row['payment_method'] == 'cash' and row['payment_status'] == 'confirmed' and
+                          row['payment_direction'] == row['direction'] and row['payment_amount'] is not None and
+                          paise(row['payment_amount']) == amount and row['doc_type'] == 'sale' and row['doc_status'] == 'posted')
+            elif row['entry_kind'] in ('manual_in', 'manual_out'):
+                valid &= (row['source_payment_id'] is None and row['source_expense_id'] is None and
+                          row['direction'] == ('in' if row['entry_kind'] == 'manual_in' else 'out') and
+                          isinstance(row['note'], str) and bool(row['note'].strip()))
+            else:
+                valid = False
+            if not valid:
+                raise ApiError(409, 'REPORT_RECONCILIATION_REQUIRED', 'Cash entry source requires review; no balance is inferred')
+            key = 'cash_' + row['direction'] + '_paise'
+            totals[key] = str(int(totals[key]) + amount)
+            records.append({'id': int(row['cash_entry_id']), 'reference': 'Cash entry #' + str(row['cash_entry_id']),
+                'recorded_at': _timestamp(row['entry_at']), 'status': row['session_status'], 'amount_paise': str(amount),
+                'direction': row['direction'], 'entry_kind': row['entry_kind'], 'session_id': int(row['session_id']),
+                'actor_user_id': int(row['entered_by_user_id']), 'document_id': row['document_id']})
+        event = 'entry_at'
+    elif kind == 'attendance':
+        rows = db.execute(text("""SELECT attendance_id,user_id,clock_in_at,clock_out_at
+            FROM org_staff_attendance WHERE tenant_id=:tid AND branch_id=:bid AND attendance_status='closed'
+            AND clock_in_at>=:start AND clock_in_at<:end ORDER BY attendance_id LIMIT :size"""), args).mappings().all()
+        records = []
+        for row in rows:
+            try:
+                started, ended = (datetime.fromisoformat(_timestamp(row[k])) for k in ('clock_in_at', 'clock_out_at'))
+                delta = ended - started
+                seconds = delta.days * 86400 + delta.seconds
+                if seconds <= 0 or delta.microseconds:
+                    raise ValueError('Invalid recorded interval')
+            except (TypeError, ValueError):
+                raise ApiError(409, 'REPORT_RECONCILIATION_REQUIRED', 'Closed attendance interval requires review') from None
+            records.append({'id': int(row['attendance_id']), 'reference': 'Attendance #' + str(row['attendance_id']),
+                'recorded_at': _timestamp(row['clock_in_at']), 'clock_out_at': _timestamp(row['clock_out_at']),
+                'status': 'closed', 'user_id': int(row['user_id']), 'elapsed_seconds': str(seconds)})
+        totals = {'closed_shift_count': str(len(records)), 'elapsed_seconds': str(sum(int(r['elapsed_seconds']) for r in records))}
+        event = 'clock_in_at'
     else:
         rows = db.execute(text("""SELECT expense_id,expense_code,expense_at,expense_status,amount
             FROM fin_expenses WHERE tenant_id=:tid AND branch_id=:bid
@@ -132,7 +189,7 @@ def _sources(db, scope, kind, start, end):
         event = 'expense_at'
     if len(records) > MAX_RECORDS:
         raise ApiError(413, 'REPORT_WINDOW_TOO_LARGE', 'More than 5000 source records; choose a smaller date window')
-    if any(int(r['amount_paise']) < 0 for r in records):
+    if kind != 'attendance' and any(int(r['amount_paise']) < 0 for r in records):
         raise ApiError(409, 'REPORT_RECONCILIATION_REQUIRED', 'Negative source amount requires review')
     return records, totals, event
 
