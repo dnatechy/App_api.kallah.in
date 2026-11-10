@@ -313,3 +313,18 @@ grants, bounds and source-state anomalies have synthetic automated coverage;
 fresh owned MySQL/MariaDB tests exercise canonical report queries. Hosting/UAT
 remains separate and production SQL/grants are unchanged.
 
+## 2026-11-10 — Dashboard source parity
+
+GET /dashboard/sources/{sales,payments,expenses} uses exactly the Reports source
+query, bounded snapshot, date basis, validation and integer-string sums. Independent
+dashboard.today_sales/today_collections/today_expenses actions and underlying
+Sales-history/Expense-view grants apply with their current parent views. Reports
+access is neither inferred nor required by a separately entitled Dashboard action.
+These routes accept no query/scope/date/export input; only the explicitly labelled
+default UTC calendar date applied to unconverted stored timestamps is available.
+No tax/COGS/profit/dues or Expense payment authority is inferred. Full source
+reconciliation and same-period snapshot equality are tested on disposable SQL.
+Flutter uses its lifecycle/expiry gate, clears old metrics while inactive, shows
+failed/restricted data without fake zero and preserves the two-column layout.
+No periodic financial history polling or new cache/offline grant was added.
+

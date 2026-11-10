@@ -615,7 +615,8 @@ class PurchaseMysqlTests(unittest.TestCase):
 
 
     def test_zz_source_reports_exact_snapshot_and_pending_collection_reconciliation(self):
-        features = ('reports.view', 'reports.daily_sales', 'reports.payment_summary', 'reports.date_range', 'sales.view', 'sales.history')
+        features = ('reports.view', 'reports.daily_sales', 'reports.payment_summary', 'reports.date_range', 'sales.view', 'sales.history',
+                    'dashboard.view', 'dashboard.today_sales', 'dashboard.today_collections')
         with self.engine.begin() as db:
             for code in features:
                 db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,status,min_plan_level) SELECT :code,:code,'Reports','active',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
@@ -640,6 +641,18 @@ class PurchaseMysqlTests(unittest.TestCase):
         collections = get('payments')
         self.assertEqual(collections['totals']['confirmed_in_paise'], '2')
         self.assertEqual(collections['totals']['pending_in_paise'], '1998')
+        from app.modules.business_counter import reports
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2090, 1, 1, 12, 0, tzinfo=timezone.utc)
+        with patch.object(reports, 'datetime', Clock):
+            for kind in ('sales', 'payments'):
+                actual = self.client.get('/api/v1/dashboard/sources/' + kind, headers=self.headers)
+                self.assertEqual(actual.status_code, 200, actual.json)
+                expected = self.client.get('/api/v1/reports/' + kind, headers=self.headers).json['data']
+                for key in ('totals', 'snapshot', 'date_from', 'date_to', 'source_count'):
+                    self.assertEqual(actual.json['data'][key], expected[key])
         with self.engine.begin() as db:
             db.execute(text("UPDATE fin_payments SET payment_status='failed' WHERE payment_request_key='REPORT-PAY-0pending'"))
         changed = self.client.get('/api/v1/reports/payments?date_from=2090-01-01&date_to=2090-01-01&snapshot=' + collections['snapshot'], headers=self.headers)

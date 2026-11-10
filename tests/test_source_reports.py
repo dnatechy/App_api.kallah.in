@@ -1,5 +1,6 @@
 """Source reconciliation, bounded snapshots and current report authorization."""
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 from sqlalchemy import text
 import test_expense_workflow as fixture
@@ -113,3 +114,45 @@ class SourceReportTests(unittest.TestCase):
         with self.engine.begin() as db:
             db.execute(text("UPDATE org_user_branches SET role_code='employee'"))
         self.assertEqual(self.client.get('/api/v1/reports/sales', headers=self.headers).status_code, 403)
+
+    def dashboard_features(self):
+        with self.engine.begin() as db:
+            for fid, code in enumerate(('dashboard.view', 'dashboard.today_sales', 'dashboard.today_collections', 'dashboard.today_expenses'), 8200):
+                db.execute(text("INSERT INTO org_features(feature_id,feature_code,status,is_system_owner_only,min_plan_level) VALUES(:id,:code,'active',0,1)"), {'id': fid, 'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:id,1)'), {'id': fid})
+
+    def test_dashboard_same_source_totals_period_and_snapshot_without_report_grant_inference(self):
+        self.dashboard_features()
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 11, 1, 23, 59, 59, tzinfo=timezone.utc)
+        with patch.object(reports, 'datetime', Clock):
+            for kind in ('sales', 'payments', 'expenses'):
+                result = self.client.get('/api/v1/dashboard/sources/' + kind, headers=self.headers)
+                self.assertEqual(result.status_code, 200, result.json)
+                actual = result.json['data']
+                normal = self.client.get('/api/v1/reports/' + kind, headers=self.headers).json['data']
+                for key in ('totals', 'date_from', 'date_to', 'source_count', 'snapshot', 'time_basis', 'event_field'):
+                    self.assertEqual(actual[key], normal[key], (kind, key))
+            with self.engine.begin() as db:
+                db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=8100'))
+            self.assertEqual(self.client.get('/api/v1/dashboard/sources/sales', headers=self.headers).status_code, 200)
+            self.assertEqual(self.client.get('/api/v1/reports/sales', headers=self.headers).status_code, 403)
+            with self.engine.begin() as db:
+                db.execute(text("UPDATE org_plans SET plan_code='mini'"))
+            self.assertEqual(self.client.get('/api/v1/dashboard/sources/expenses', headers=self.headers).status_code, 200)
+
+    def test_dashboard_rejects_ungated_sources_scope_custom_dates_and_branch_denies(self):
+        self.dashboard_features()
+        self.assertEqual(self.client.get('/api/v1/dashboard/sources/purchases', headers=self.headers).status_code, 404)
+        self.assertEqual(self.client.get('/api/v1/dashboard/sources/sales?date_from=2026-11-01', headers=self.headers).status_code, 400)
+        for code in ('dashboard.view', 'dashboard.today_sales', 'sales.view', 'sales.history'):
+            with self.engine.begin() as db:
+                db.execute(text("UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=(SELECT feature_id FROM org_features WHERE feature_code=:code)"), {'code': code})
+            self.assertEqual(self.client.get('/api/v1/dashboard/sources/sales', headers=self.headers).status_code, 403)
+            with self.engine.begin() as db:
+                db.execute(text('UPDATE org_plan_entitlements SET is_enabled=1'))
+        with self.engine.begin() as db:
+            db.execute(text('INSERT INTO org_branch_feature_overrides VALUES(7,11,8201,0)'))
+        self.assertEqual(self.client.get('/api/v1/dashboard/sources/sales', headers=self.headers).status_code, 403)

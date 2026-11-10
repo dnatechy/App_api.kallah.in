@@ -136,6 +136,14 @@ def source_report(kind):
     return success(read(g.auth_session, kind, **query('date_from', 'date_to', 'offset', 'limit', 'snapshot')))
 
 
+@blueprint.get('/dashboard/sources/<kind>')
+@require_authentication
+def dashboard_source(kind):
+    from .reports import dashboard
+    query()
+    return success(dashboard(g.auth_session, kind))
+
+
 @blueprint.get('/expenses/<int:expense_id>')
 @require_authentication
 def expense_detail(expense_id):
