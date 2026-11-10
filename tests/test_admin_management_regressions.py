@@ -4,6 +4,7 @@ import unittest
 from datetime import timedelta
 import test_platform_admin as security
 from sqlalchemy import insert, update, select, func
+from werkzeug.security import check_password_hash, generate_password_hash
 from app.modules.platform_admin import management as m, tables as t, crypto as c
 
 
@@ -77,6 +78,61 @@ class ManagementRegressionTests(unittest.TestCase):
                     self.assertNotIn('password_hash',record)
                     self.assertEqual(result['credential_setup'],'password_configured_active_no_email_sent')
                 if name=='permissions': self.assertEqual(record['branch_id'],'0')
+
+    def test_password_only_user_reset_requires_signed_approval_and_preserves_identity(self):
+        old_password = 'SyntheticOldPassword123!'
+        new_password = 'SyntheticNewPassword123!'
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=91, tenant_id=1, email='staff-reset@qa.example.invalid',
+                password_hash=generate_password_hash(old_password, method='scrypt'),
+                status='active'))
+        staged = self.data(self.stage('users', {'password': new_password}, '91'))
+        self.assertEqual(staged['status'], 'pending')
+        self.assertEqual(staged['change']['changes'], {'password_configured': True})
+        self.assertNotIn(new_password, json.dumps(staged))
+        self.assertNotIn('_password_hash', json.dumps(staged))
+        self.assertEqual(self.count(t.audit, t.audit.c.event=='change.committed'), 0)
+        with self.f.engine.connect() as db:
+            before = db.execute(select(m.users).where(m.users.c.user_id==91)).mappings().one()
+        self.assertTrue(check_password_hash(before['password_hash'], old_password))
+        self.assertFalse(check_password_hash(before['password_hash'], new_password))
+
+        completed = self.data(self.f.approve(staged))
+        self.assertEqual(completed['status'], 'completed')
+        with self.f.engine.connect() as db:
+            after = db.execute(select(m.users).where(m.users.c.user_id==91)).mappings().one()
+        self.assertFalse(check_password_hash(after['password_hash'], old_password))
+        self.assertTrue(check_password_hash(after['password_hash'], new_password))
+        self.assertEqual((after['email'], after['status'], after['tenant_id']),
+                         ('staff-reset@qa.example.invalid', 'active', 1))
+        self.assertNotIn('password_hash', self.data(self.call('/users/91', method='GET')))
+        self.assertNotIn(new_password, json.dumps(completed))
+        self.assertEqual(self.count(t.audit, t.audit.c.event=='change.committed',
+                                    t.audit.c.target_id==staged['approval_id']), 1)
+
+    def test_password_only_reset_rejects_bad_password_immutable_fields_and_stale_revision(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.users).values(
+                user_id=92, tenant_id=1, email='second-reset@qa.example.invalid',
+                password_hash=generate_password_hash('OriginalPassword123!', method='scrypt'),
+                status='active'))
+        self.error(self.stage('users', {'password': 'short'}, '92'), 400, 'PASSWORD_REQUIRED')
+        self.error(self.stage('users', {'password': 'ValidNewPassword123!',
+                                        'tenant_id': '4'}, '92'), 400, 'INVALID_FIELDS')
+        self.error(self.stage('users', {'status': 'active'}, '92'), 400, 'INVALID_FIELDS')
+        staged = self.data(self.stage('users', {'password': 'ValidNewPassword123!'}, '92'))
+        with self.f.engine.begin() as db:
+            db.execute(update(m.users).where(m.users.c.user_id==92)
+                       .values(status='disabled'))
+        self.error(self.f.approve(staged), 409, 'STALE_REVISION')
+        with self.f.engine.connect() as db:
+            user = db.execute(select(m.users).where(m.users.c.user_id==92)).mappings().one()
+        self.assertEqual(user['status'], 'disabled')
+        self.assertTrue(check_password_hash(user['password_hash'], 'OriginalPassword123!'))
+        self.assertFalse(check_password_hash(user['password_hash'], 'ValidNewPassword123!'))
+        self.assertEqual(self.count(t.audit, t.audit.c.event=='change.committed',
+                                    t.audit.c.target_id==staged['approval_id']), 0)
 
     def test_02_disabled_plan_denies_create_and_enable_but_allows_revoke(self):
         self.seed_device(1,'disabled')

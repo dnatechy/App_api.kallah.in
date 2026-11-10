@@ -942,7 +942,13 @@ def prepare(db, body):
                 c.fail('PASSWORD_REQUIRED', 400, 'Enter a password of 10–128 characters')
             password_hash = generate_password_hash(password, method='scrypt')
             submitted = {k: v for k, v in submitted.items() if k != 'password'}
-        changes = normalize(name, submitted, operation == 'create')
+        # Password is a virtual, write-only user field. An existing user's
+        # password-only reset legitimately has no ordinary editable columns.
+        # Do not relax the allowlist for any other empty or immutable draft.
+        if name == 'users' and operation == 'update' and password_hash is not None and not submitted:
+            changes = {}
+        else:
+            changes = normalize(name, submitted, operation == 'create')
         if password_hash is not None:
             changes['_password_hash'] = password_hash
             if name == 'users' and operation == 'create':
