@@ -680,5 +680,44 @@ class PurchaseMysqlTests(unittest.TestCase):
         self.assertEqual({row['document_id'] for row in data['records']}, {did})
 
 
+    def test_zz_management_branch_cas_and_retained_expense_reference(self):
+        from concurrent.futures import ThreadPoolExecutor
+        codes = ('branches.view','branches.branch_profile','branches.manage','assets.view','assets.manage',
+            'assets.maintenance_log','assets.service_reminders','assets.repair_expenses','expense.view','expense.create')
+        with self.engine.begin() as db:
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Management',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text("INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1"), {'code': code})
+        sequence = 800000
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(op):
+            with self.app.test_client() as client:
+                return client.post('/api/v1/business/operations', json=op, headers=self.headers)
+        before = self.client.get('/api/v1/branches/profile', headers=self.headers).json['data']['profile']
+        edits = [operation('branch_profile_update', {'expected_version': before['sync_revision'], 'branch_name': 'Synthetic branch ' + str(i)}) for i in range(2)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, edits))
+        self.assertEqual(sorted(r.status_code for r in results), [200,409])
+        from test_assets_workflow import FIELDS
+        from test_expense_workflow import FIELDS as EXPENSE
+        expense = post(operation('expense_create', {'client_record_id': str(uuid4()), 'fields': {**EXPENSE, 'expense_code': 'MGMT-EXPENSE'}}))
+        self.assertEqual(expense.status_code, 200, expense.json)
+        asset = post(operation('asset_create', {'client_record_id': str(uuid4()), 'fields': {**FIELDS, 'asset_code': 'MGMT-ASSET'}}))
+        self.assertEqual(asset.status_code, 200, asset.json)
+        aid = asset.json['data']['entity_id']
+        job = post(operation('asset_maintenance_create', {'asset_id': aid, 'expected_version': 1, 'maintenance_type': 'repair', 'maintenance_status': 'scheduled', 'scheduled_at': None, 'maintenance_note': None}))
+        self.assertEqual(job.status_code, 200, job.json)
+        link = operation('asset_maintenance_expense_link', {'asset_id': aid, 'expected_version': 2, 'maintenance_id': job.json['data']['maintenance_id'], 'expense_id': expense.json['data']['entity_id']})
+        self.assertEqual(post(link).status_code, 200)
+        self.assertTrue(post(link).json['data']['replayed'])
+        references = self.client.get('/api/v1/assets/' + str(aid) + '/expenses', headers=self.headers)
+        self.assertEqual(references.status_code, 200, references.json)
+        self.assertEqual(len(references.json['data']['expenses']), 1)
+        self.assertEqual(references.json['data']['expenses'][0]['expense_status'], 'draft')
+
+
 if __name__ == '__main__':
     unittest.main()

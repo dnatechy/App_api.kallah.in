@@ -82,10 +82,9 @@ class CounterTests(unittest.TestCase):
                 ('assets.view','expense.view','orders.view','returns.view','reports.view'), 800):
                 db.execute(text("""INSERT INTO org_features
                     (feature_id,feature_code,status,is_system_owner_only,min_plan_level)
-                    VALUES(:fid,:feature,'active',0,1)"""),
+                    SELECT :fid,:feature,'active',0,1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:feature)"""),
                     {'fid': fid, 'feature': feature})
-                db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:fid,1)'),
-                           {'fid': fid})
+                db.execute(text('INSERT INTO org_plan_entitlements SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)'), {'code': feature})
         for module in ('assets','expenses','orders','returns'):
             with self.subTest(module=module):
                 response = self.get('/business/directories/' + module + '?limit=10')

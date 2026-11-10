@@ -64,6 +64,8 @@ def change(db, scope, kind, payload, engine, session):
         exact |= {'client_record_id', 'fields'}
     elif kind == 'asset_purchase_details':
         exact |= {'supplier_id', 'purchased_on', 'purchase_cost_paise', 'warranty_until'}
+    elif kind == 'asset_maintenance_expense_link':
+        exact |= {'maintenance_id', 'expense_id'}
     elif kind in ('asset_maintenance_create', 'asset_maintenance_update'):
         exact |= {'maintenance_type', 'maintenance_status', 'scheduled_at', 'maintenance_note'}
         if kind.endswith('_update'):
@@ -114,6 +116,19 @@ def change(db, scope, kind, payload, engine, session):
             cost = finance.money(finance.integer(cost, 'purchase_cost_paise'))
         db.execute(text('UPDATE ops_assets SET supplier_id=:supplier,purchased_on=:purchased,purchase_cost=:cost,warranty_until=:warranty WHERE tenant_id=:tid AND branch_id=:bid AND asset_id=:id'),
                    {**scope, 'id': aid, 'supplier': supplier, 'purchased': purchased, 'cost': cost, 'warranty': warranty})
+    elif kind == 'asset_maintenance_expense_link':
+        mid = sync._positive(payload['maintenance_id'], 'maintenance_id')
+        eid = sync._positive(payload['expense_id'], 'expense_id')
+        job = db.execute(text('SELECT * FROM ops_asset_maintenance WHERE tenant_id=:tid AND branch_id=:bid AND asset_id=:id AND maintenance_id=:mid' + sync._lock_clause(engine)), {**scope, 'id': aid, 'mid': mid}).mappings().first()
+        if job is None:
+            raise ApiError(404, 'MAINTENANCE_UNAVAILABLE', 'Maintenance is outside this asset and branch')
+        if row['asset_status'] == 'retired' or job['maintenance_status'] not in ('scheduled', 'in_progress') or job['expense_id'] is not None:
+            raise ApiError(409, 'MAINTENANCE_IMMUTABLE', 'Only an open, unlinked job can gain an Expense reference')
+        expense = db.execute(text('SELECT expense_status FROM fin_expenses WHERE tenant_id=:tid AND branch_id=:bid AND expense_id=:eid' + sync._lock_clause(engine)), {**scope, 'eid': eid}).mappings().first()
+        if expense is None or expense['expense_status'] == 'void':
+            raise ApiError(404, 'EXPENSE_UNAVAILABLE', 'A non-void same-branch Expense reference is required')
+        db.execute(text('UPDATE ops_asset_maintenance SET expense_id=:eid WHERE tenant_id=:tid AND branch_id=:bid AND asset_id=:id AND maintenance_id=:mid'), {**scope, 'id': aid, 'mid': mid, 'eid': eid})
+        events.append(('asset_maintenance', str(mid), expected + 1))
     else:
         if row['asset_status'] == 'retired':
             raise ApiError(409, 'ASSET_RETIRED', 'Re-activate the asset before maintenance')
@@ -208,3 +223,25 @@ def maintenance(session, asset_id, *, before_maintenance_id='0', limit='30'):
                 'maintenance': [{**{k: r[k] for k in ('maintenance_id', 'maintenance_type', 'maintenance_status', 'maintenance_note', 'expense_id')},
                                  'scheduled_at': _timestamp(r['scheduled_at']), 'completed_at': _timestamp(r['completed_at'])} for r in rows[:size]],
                 'next_before_maintenance_id': int(rows[size - 1]['maintenance_id']) if len(rows) > size else None}
+
+
+def expenses(session, asset_id, *, after_expense_id='0', limit='30'):
+    from .expenses import _projection
+    from app.modules.suppliers.access import write_transaction
+    after = sync._positive(after_expense_id, 'after_expense_id', allow_zero=True)
+    size = sync._positive(limit, 'limit', maximum=100)
+    with write_transaction(sync.get_engine()) as db:
+        scope, authorization = require_business_read(db, session, 'assets.repair_expenses')
+        require_business_read(db, session, 'expense.view')
+        require_business_read(db, session, 'assets.maintenance_log')
+        aid = sync._positive(asset_id, 'asset_id')
+        _row(db, scope, aid)
+        rows = db.execute(text('''SELECT e.* FROM fin_expenses e WHERE e.tenant_id=:tid AND e.branch_id=:bid AND e.expense_id>:after
+            AND EXISTS(SELECT 1 FROM ops_asset_maintenance m WHERE m.tenant_id=e.tenant_id AND m.branch_id=e.branch_id
+                AND m.expense_id=e.expense_id AND m.asset_id=:aid) ORDER BY e.expense_id LIMIT :size'''),
+            {**scope, 'aid': aid, 'after': after, 'size': size + 1}).mappings().all()
+        records = [_projection(db, scope, r) for r in rows[:size]]
+        for feature in ('assets.repair_expenses', 'expense.view', 'assets.maintenance_log'):
+            require_business_read(db, session, feature)
+        return {'authorization': authorization, 'asset_id': aid, 'expenses': records,
+                'next_after_expense_id': int(rows[size - 1]['expense_id']) if len(rows) > size else None}

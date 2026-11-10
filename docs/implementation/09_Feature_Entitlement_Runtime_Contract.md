@@ -341,3 +341,42 @@ and returns, not net sales, profit or COGS. Original header report totals remain
 independent of item joins. Corrupt quantity/missing context fails reconciliation.
 No migration, source mutation, unit conversion or financial policy is introduced.
 
+## 2026-11-10 — Development batch: Branch profile, Expense references, Returns inspection
+
+GET /branches/profile requires branches.branch_profile/current parent and returns
+only activated-branch IDs, display name/code/status and sync revision. Operation
+branch_profile_update requires branches.manage + branch_profile; exact payload is
+expected_version and branch_name. The existing branch lock and sync revision CAS
+coordinate competing edits. Name update, ordered branch_profile event and original
+actor/device/hash receipt commit together. No tenant identity, branch code/status,
+license, assignments, permissions, timezone, prices or historical document changes.
+The POS Administration link uses the same separately granted Branch workflow;
+it neither impersonates Platform Admin nor enables missing production grants.
+
+asset_maintenance_expense_link requires assets.manage/maintenance_log/repair_expenses
+and expense.view, all parents current. Exact asset/job/Expense IDs and asset version
+are mandatory. Only an open unlinked job on a non-retired/non-disposed asset can
+gain a non-void same-branch Expense reference. Existing links/final jobs are never
+replaced/deleted. Parent CAS and immutable maintenance-ID receipts protect retries.
+GET /assets/<id>/expenses requires repair_expenses + maintenance_log + expense.view;
+EXISTS projects each original Expense once even when multiple jobs reference it.
+These are reference relationships, not allocations or new expenses/payments/cash/
+stock. A subsequently voided draft remains visible as a retained void reference.
+
+GET /returns and /returns/<id> inspect actual branch return documents. Details
+additionally need returns.original_receipt and Sales-receipt/Purchase-view grants.
+Original header must be posted, same branch/tenant and correct source type before
+any original line quantity is exposed. Original line/product/unit linkage is
+checked; per-line evidence explicitly does not establish aggregate outstanding
+quantity, refundable balance, payment confirmation or restock permission. No new
+return/refund/credit/restock write handler is enabled while DEC-007 is unresolved.
+New read transactions use READ COMMITTED/final current authorization on MySQL.
+
+Flutter reuses the fixed-key encrypted counter outbox, separate Save/Send, scope
+and lifecycle gates. Saves pin session/scope across asynchronous capability/bind
+steps, and local counter_save verifies the expected bound scope. Branch receipts
+cannot match product-price receipts; link receipts must match the exact job ID.
+No new dependency, production migration/data/grant, deployment or phone install.
+Targeted SQL/UI/durable-delivery and canonical disposable concurrency tests cover
+the new flows. Full batch checks and remaining acceptance are recorded in App13/18.
+

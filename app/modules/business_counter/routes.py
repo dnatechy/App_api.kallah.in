@@ -175,6 +175,36 @@ def asset_maintenance(asset_id):
     return success(maintenance(g.auth_session, asset_id, **query('before_maintenance_id', 'limit')))
 
 
+@blueprint.get('/assets/<int:asset_id>/expenses')
+@require_authentication
+def asset_expenses(asset_id):
+    from .assets import expenses
+    return success(expenses(g.auth_session, asset_id, **query('after_expense_id', 'limit')))
+
+
+@blueprint.get('/branches/profile')
+@require_authentication
+def branch_profile():
+    from .branches import read
+    query()
+    return success(read(g.auth_session))
+
+
+@blueprint.get('/returns')
+@require_authentication
+def return_register():
+    from .returns import read
+    return success(read(g.auth_session, **query('before_document_id', 'limit')))
+
+
+@blueprint.get('/returns/<int:return_id>')
+@require_authentication
+def return_details(return_id):
+    from .returns import read
+    query()
+    return success(read(g.auth_session, return_id))
+
+
 @blueprint.get('/customers/<int:customer_id>')
 @require_authentication
 def customer_detail(customer_id):

@@ -17,6 +17,8 @@ from app.modules.suppliers.access import write_transaction
 from app.modules.sync import service as sync
 
 FEATURES = {
+    'branch_profile_update': ('branches.manage', 'branches.branch_profile'),
+    'asset_maintenance_expense_link': ('assets.manage', 'assets.maintenance_log', 'assets.repair_expenses', 'expense.view'),
     'branch_price': ('inventory.branch_price_update',),
     'branch_availability': ('inventory.branch_availability_update',),
     'cash_open': ('cash.shift_opening', 'cash.opening_balance'),
@@ -293,6 +295,10 @@ def post(session, operation):
             from .expenses import change
             entity, version = change(db, scope, kind, payload, engine)
             entity_type, events = 'expense', []
+        elif kind == 'branch_profile_update':
+            from .branches import change as branch_change
+            entity, version = branch_change(db, scope, payload, branch)
+            entity_type, events = 'branch_profile', []
         elif kind.startswith('branch_'):
             entity, version = _branch_product(db, scope, kind, payload)
             entity_type, events = 'branch_product', []
@@ -330,7 +336,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')):
+    if kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     sale_document_id = None
