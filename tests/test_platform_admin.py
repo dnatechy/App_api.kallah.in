@@ -262,8 +262,12 @@ class AdminSecurityTests(unittest.TestCase):
             self.assertNotIn(rotated, approval)
         self.assertNotIn(rotated, str(self.data(self.call(
             '/devices/1', method='GET', phone=True))))
-        # Signed proof cannot replay a committed rotation.
-        self.assertEqual(self.approve(pending).status_code, 409)
+        # Completed approvals cannot request another signed challenge.
+        replay = self.call('/approvals/' + pending['approval_id'] + '/challenge',
+                           {'decision': 'approve', 'reason': 'Replay attempt'},
+                           phone=True)
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.get_json()['error']['code'], 'APPROVAL_UNAVAILABLE')
 
     def test_08b_unclaimed_device_key_rotation_and_incomplete_binding_denied(self):
         self.mobile()
