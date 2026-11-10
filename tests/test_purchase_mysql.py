@@ -400,6 +400,47 @@ class PurchaseMysqlTests(unittest.TestCase):
                 self.assertEqual(db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar(), count)
 
 
+    def test_zz_expense_author_draft_cas_void_with_no_stock_payment_or_cash(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_expense_workflow import FIELDS
+        with self.engine.begin() as db:
+            for code in ('expense.view', 'expense.create', 'expense.expense_search'):
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Expense',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,f.feature_id,1 FROM org_features f WHERE f.feature_code=:code AND NOT EXISTS(SELECT 1 FROM org_plan_entitlements e WHERE e.plan_id=2 AND e.feature_id=f.feature_id)'), {'code': code})
+            before = {table: db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar() for table in ('fin_payments', 'fin_cash_entries', 'inv_stock_movements')}
+        sequence = 61000
+        def operation(kind, payload):
+            nonlocal sequence
+            sequence += 1
+            return dict(operation_id=str(uuid4()), local_sequence=sequence, actor_user_id=31, kind=kind, payload=payload)
+        def post(body):
+            return self.app.test_client().post('/api/v1/business/operations', json=body, headers=self.headers)
+        def get(path):
+            response = self.client.get('/api/v1' + path, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.json)
+            return response.json['data']
+        create = operation('expense_create', dict(client_record_id=str(uuid4()), fields=FIELDS))
+        response = post(create)
+        self.assertEqual(response.status_code, 200, response.json)
+        eid = response.json['data']['entity_id']
+        self.assertTrue(post(create).json['data']['replayed'])
+        edits = [operation('expense_update', dict(expense_id=eid, expected_version=1, client_record_id=create['payload']['client_record_id'], preserve_expense_time=True, fields={**FIELDS, 'expense_name': name, 'expense_at': None})) for name in ('Synthetic request one', 'Synthetic request two')]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(post, edits))
+        self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
+        detail = get('/expenses/' + str(eid))['expense']
+        self.assertTrue(detail['editable_draft'])
+        self.assertEqual((detail['record_version'], detail['amount_paise']), (2, 12345))
+        self.assertTrue(detail['expense_at'].startswith('2026-11-10T10:00:00'))
+        self.assertEqual(post(operation('expense_void', dict(expense_id=eid, expected_version=2))).status_code, 200)
+        self.assertEqual(get('/expenses/' + str(eid))['expense']['expense_status'], 'void')
+        self.assertEqual(get('/business/receipts/' + create['operation_id'])['record_version'], 1)
+        with self.engine.connect() as db:
+            for table, count in before.items():
+                self.assertEqual(db.execute(text('SELECT COUNT(*) FROM ' + table)).scalar(), count)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM fin_expenses WHERE client_record_id=:client'), {'client': create['payload']['client_record_id']}).scalar(), 1)
+
+
     def test_zz_orders_cash_handoff_cas_exactly_one_sale_and_stock_payment(self):
         from concurrent.futures import ThreadPoolExecutor
         from app.modules.business_counter.service import FEATURES

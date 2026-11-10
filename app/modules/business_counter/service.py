@@ -45,6 +45,9 @@ FEATURES = {
     'order_prepare': ('orders.manage', 'orders.status_update', 'orders.preparation_queue'),
     'order_ready': ('orders.manage', 'orders.status_update', 'orders.preparation_queue'),
     'order_convert_cash': ('orders.manage', 'orders.order_detail', 'orders.order_to_invoice', 'inventory.view', 'sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
+    'expense_create': ('expense.create',),
+    'expense_update': ('expense.create',),
+    'expense_void': ('expense.create',),
 }
 
 
@@ -286,6 +289,10 @@ def post(session, operation):
             from .orders import change
             entity, version, events = change(db, scope, session, opid, kind, payload, engine)
             entity_type = 'order_document'
+        elif kind.startswith('expense_'):
+            from .expenses import change
+            entity, version = change(db, scope, kind, payload, engine)
+            entity_type, events = 'expense', []
         elif kind.startswith('branch_'):
             entity, version = _branch_product(db, scope, kind, payload)
             entity_type, events = 'branch_product', []
@@ -309,7 +316,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'branch_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -323,7 +330,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_')):
+    if kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     sale_document_id = None

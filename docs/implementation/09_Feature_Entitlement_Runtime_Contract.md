@@ -1,5 +1,35 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Author-owned unposted Expense requests
+
+Normal `/expenses` and `/expenses/<id>` read real current-branch references under
+expense.view. Search/status filtering separately requires expense.expense_search.
+Expense.create permits creating a zero-tax unposted request and editing/voiding
+only the same original author's new unposted draft. There is no catalog
+expense.manage grant to infer broader editing authority. UI/handler both restrict
+other authors, legacy records, approved/paid/void states, nonzero tax, paid fields
+and any cash-linked record. Void retains the row; nothing financial is hard-deleted.
+
+Existing foundation UUID/version/branch uniqueness and shared counter transport
+provide version conflicts, exact actor/device/hash replay, ordered audit changes
+and immutable receipt versions. Codes/category/name/payee/note, positive exact
+paise and an explicit UTC reference time are validated. Ordinary edits can preserve
+the existing stored DATETIME explicitly (preserve_expense_time=true and no
+replacement time), without relabelling legacy timezone or erasing hidden fields.
+Recorded amount/status is reference data, not proof of a confirmed payment.
+
+Approval limits, tax/settlement/split rules and Expense payment posting are not
+approved, so no approve/pay handler or fake button is enabled. Draft creation,
+edit/void never posts stock, payment or cash entries. No grants, production SQL,
+schema execution or existing device data is changed. The canonical Expense table
+and foundation02 columns already exist in the owned integration fixture; no new
+migration/dependency was introduced.
+
+Five SQL/HTTP tests plus thirteen real MariaDB cases cover author/state/scope/
+grant/tier denial, corrupt cash-linked draft restriction, immutable receipts,
+concurrent edits, preserved time, rollback and unchanged stock/payment/cash counts.
+Full approval/payment/native/hosted acceptance remains blocked, not passed.
+
 ## 2026-11-10 — General Orders and atomic cash-sale handoff
 
 Normal `/orders` queue and `/orders/<id>` detail require their distinct actions

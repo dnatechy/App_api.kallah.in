@@ -122,6 +122,21 @@ def order_detail(order_id):
     return success(read(g.auth_session, order_id))
 
 
+@blueprint.get('/expenses')
+@require_authentication
+def expenses():
+    from .expenses import read
+    return success(read(g.auth_session, **query('before_expense_id', 'status', 'search', 'limit')))
+
+
+@blueprint.get('/expenses/<int:expense_id>')
+@require_authentication
+def expense_detail(expense_id):
+    from .expenses import read
+    query()
+    return success(read(g.auth_session, expense_id))
+
+
 @blueprint.get('/assets/<int:asset_id>')
 @require_authentication
 def asset_detail(asset_id):
