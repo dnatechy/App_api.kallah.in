@@ -328,3 +328,16 @@ Flutter uses its lifecycle/expiry gate, clears old metrics while inactive, shows
 failed/restricted data without fake zero and preserves the two-column layout.
 No periodic financial history polling or new cache/offline grant was added.
 
+## 2026-11-10 — Original posted item Sales evidence
+
+GET /reports/items additionally supports reports.item_sales with current
+sales.history and sales.receipt_view plus both parent views. Posted same-branch
+Sale lines are joined to their scoped source headers, ordered/paged by line_id
+and protected by the same bounded period/snapshot contract. Draft/pending bills,
+returns and foreign lines are excluded. Exact positive three-decimal quantities
+retain historical product/unit snapshots; quantities from different units are
+never combined. The exact line-total sum is labelled before bill-level adjustments
+and returns, not net sales, profit or COGS. Original header report totals remain
+independent of item joins. Corrupt quantity/missing context fails reconciliation.
+No migration, source mutation, unit conversion or financial policy is introduced.
+

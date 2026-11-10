@@ -659,5 +659,26 @@ class PurchaseMysqlTests(unittest.TestCase):
         self.assertEqual(changed.status_code, 409)
 
 
+    def test_zz_source_item_sales_scoped_exact_lines_and_original_units(self):
+        with self.engine.begin() as db:
+            for code in ('reports.view', 'reports.item_sales', 'reports.date_range', 'sales.view', 'sales.history', 'sales.receipt_view'):
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Reports',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text("INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1"), {'code': code})
+            did = db.execute(text("""INSERT INTO ops_documents(tenant_id,branch_id,doc_type,doc_number,request_key,
+                doc_status,created_by_user_id,subtotal_amount,grand_total_amount,document_at,posted_at)
+                VALUES(7,11,'sale','ITEMS-SYNTHETIC','ITEMS-SYNTHETIC','posted',31,10,10,'2091-01-01 00:00:00','2091-01-01 00:00:00')""")).lastrowid
+            for number, quantity, price in ((1, '1.250', '4.00'), (2, '2.500', '2.00')):
+                db.execute(text("""INSERT INTO ops_document_items(document_id,tenant_id,branch_id,line_number,product_id,
+                    product_name_snapshot,unit_symbol_snapshot,quantity,unit_price,line_subtotal,line_total)
+                    VALUES(:id,7,11,:number,10,'Synthetic item','kg',:quantity,:price,5,5)"""),
+                    {'id': did, 'number': number, 'quantity': quantity, 'price': price})
+        result = self.client.get('/api/v1/reports/items?date_from=2091-01-01&date_to=2091-01-01', headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.json)
+        data = result.json['data']
+        self.assertEqual(data['totals'], {'posted_line_count': '2', 'line_total_paise': '1000'})
+        self.assertEqual([row['quantity'] for row in data['records']], ['1.250', '2.500'])
+        self.assertEqual({row['document_id'] for row in data['records']}, {did})
+
+
 if __name__ == '__main__':
     unittest.main()

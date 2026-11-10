@@ -1,7 +1,7 @@
 """Bounded, uncached source reports. Stored DATETIME is never reinterpreted.
 
 Each total covers the entire returned snapshot (at most 5,000 source records),
-not one display page. No joins to document lines, cached summaries or profit math.
+not one display page. Header totals never join lines; no cache or profit math.
 """
 import hashlib
 import json
@@ -12,6 +12,7 @@ from sqlalchemy import text
 from app.core.business_access import require_business_read
 from app.core.errors import ApiError
 from app.modules.phase1.service import paise
+from app.modules.inventory import stock
 from app.modules.purchases.service import _timestamp
 from app.modules.suppliers.access import write_transaction
 from app.modules.sync import service as sync
@@ -21,6 +22,7 @@ CONTRACTS = {
     'payments': ('reports.payment_summary', 'sales.history'),
     'purchases': ('reports.purchase', 'purchase.history'),
     'expenses': ('reports.expense', 'expense.view'),
+    'items': ('reports.item_sales', 'sales.history', 'sales.receipt_view'),
 }
 DASHBOARD_CONTRACTS = {
     'sales': ('dashboard.today_sales', 'sales.history'),
@@ -65,6 +67,31 @@ def _sources(db, scope, kind, start, end):
                     'status': 'posted', 'amount_paise': str(paise(r['grand_total_amount']))} for r in rows]
         totals = {'posted_document_count': str(len(records)),
                   'posted_gross_paise': str(sum(int(r['amount_paise']) for r in records))}
+        event = 'document_at'
+    elif kind == 'items':
+        rows = db.execute(text("""SELECT i.line_id,i.document_id,i.product_id,i.product_name_snapshot,
+            i.unit_symbol_snapshot,i.quantity,i.line_total,d.doc_number,d.document_at
+            FROM ops_document_items i JOIN ops_documents d ON d.document_id=i.document_id
+              AND d.tenant_id=i.tenant_id AND d.branch_id=i.branch_id
+            WHERE i.tenant_id=:tid AND i.branch_id=:bid AND d.doc_type='sale' AND d.doc_status='posted'
+              AND d.document_at>=:start AND d.document_at<:end ORDER BY i.line_id LIMIT :size"""), args).mappings().all()
+        records = []
+        for row in rows:
+            try:
+                quantity = stock.quantity(str(row['quantity']))
+            except ApiError:
+                raise ApiError(409, 'REPORT_RECONCILIATION_REQUIRED', 'Stored line quantity requires review') from None
+            if quantity <= 0 or not row['product_name_snapshot'] or not row['unit_symbol_snapshot']:
+                raise ApiError(409, 'REPORT_RECONCILIATION_REQUIRED', 'Stored line context requires review')
+            records.append({'id': int(row['line_id']), 'document_id': int(row['document_id']),
+                'product_id': int(row['product_id']), 'product_name': row['product_name_snapshot'],
+                'quantity': stock.decimal_text(quantity), 'unit': row['unit_symbol_snapshot'],
+                'reference': row['doc_number'], 'recorded_at': _timestamp(row['document_at']),
+                'status': 'posted', 'amount_paise': str(paise(row['line_total']))})
+        totals = {'posted_line_count': str(len(records)),
+                  'line_total_paise': str(sum(int(r['amount_paise']) for r in records))}
+        # Bill-level discount allocations, returns, COGS and unit conversions are
+        # separate policies. Never sum incompatible unit quantities as a KPI.
         event = 'document_at'
     elif kind == 'payments':
         # This report is Sales collections only. Purchases/returns require their

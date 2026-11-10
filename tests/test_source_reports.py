@@ -156,3 +156,38 @@ class SourceReportTests(unittest.TestCase):
         with self.engine.begin() as db:
             db.execute(text('INSERT INTO org_branch_feature_overrides VALUES(7,11,8201,0)'))
         self.assertEqual(self.client.get('/api/v1/dashboard/sources/sales', headers=self.headers).status_code, 403)
+
+    def item_lines(self):
+        with self.engine.begin() as db:
+            for fid, code in ((8300, 'reports.item_sales'), (8301, 'sales.receipt_view')):
+                db.execute(text("INSERT INTO org_features(feature_id,feature_code,status,is_system_owner_only,min_plan_level) VALUES(:id,:code,'active',0,1)"), {'id': fid, 'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:id,1)'), {'id': fid})
+            for number, document, tenant, branch, quantity, amount in ((1,6,7,11,'1.250','1.25'), (2,6,7,11,'2.500','8.76'),
+                    (3,6,8,11,'9','900'), (1,7,7,11,'1','90'), (1,8,7,12,'1','900')):
+                db.execute(text("""INSERT INTO ops_document_items(document_id,tenant_id,branch_id,line_number,product_id,
+                    product_name_snapshot,unit_symbol_snapshot,quantity,line_total)
+                    VALUES(:doc,:tid,:bid,:number,10,'Synthetic posted item','kg',:qty,:amount)"""),
+                    {'doc': document, 'tid': tenant, 'bid': branch, 'number': number, 'qty': quantity, 'amount': amount})
+
+    def test_item_sales_uses_scoped_posted_lines_and_preserves_unit_quantities_without_header_multiplication(self):
+        self.item_lines()
+        result = self.get('items')
+        self.assertEqual(result.status_code, 200, result.json)
+        data = result.json['data']
+        self.assertEqual(data['totals'], {'posted_line_count': '2', 'line_total_paise': '1001'})
+        self.assertEqual([row['quantity'] for row in data['records']], ['1.250', '2.500'])
+        self.assertEqual({row['document_id'] for row in data['records']}, {6})
+        self.assertEqual({row['unit'] for row in data['records']}, {'kg'})
+        self.assertEqual(self.get('sales').json['data']['totals']['posted_gross_paise'], '163501')
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE ops_document_items SET quantity=-1 WHERE document_id=6 AND tenant_id=7"))
+        self.assertEqual(self.get('items').status_code, 409)
+
+    def test_item_report_does_not_bypass_receipt_permission_or_its_own_action(self):
+        self.item_lines()
+        for fid in (8300, 8301):
+            with self.engine.begin() as db:
+                db.execute(text('UPDATE org_plan_entitlements SET is_enabled=0 WHERE feature_id=:id'), {'id': fid})
+            self.assertEqual(self.get('items').status_code, 403)
+            with self.engine.begin() as db:
+                db.execute(text('UPDATE org_plan_entitlements SET is_enabled=1'))
