@@ -128,6 +128,7 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
                 "installation_key": "ABCD-EFGH-JKLM-NPQR",
                 "installation_instance_id": self.instance_id,
                 "activation_request_id": self.request_id,
+                "registered_device_id": 42,
             })
 
         self.assertTrue(response["activated"])
@@ -151,6 +152,46 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
         self.assertEqual(len(args["install_digest"]), 32)
         self.assertEqual(len(args["license_digest"]), 32)
         self.assertNotIn("synthetic-password", str(args))
+
+    def test_other_registered_device_keys_fail_before_claim_or_session(self):
+        with (
+            patch.object(service.auth, "require_test_mode"),
+            patch.object(service, "get_engine", return_value=self.engine),
+            patch.object(service, "check_password_hash", return_value=True),
+        ):
+            with self.assertRaises(ApiError) as raised:
+                service.activate({
+                    "email": "owner@example.invalid",
+                    "password": "synthetic-password",
+                    "platform": "android",
+                    "activation_key": "K7MP-9XQR-4TBN-6WYZ",
+                    "installation_key": "ABCD-EFGH-JKLM-NPQR",
+                    "installation_instance_id": self.instance_id,
+                    "activation_request_id": self.request_id,
+                    "registered_device_id": 99,
+                })
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(raised.exception.code, "DEVICE_REGISTRATION_MISMATCH")
+        # Only the original scoped identity lookup is permitted on rejection.
+        self.assertEqual(len(self.db.queries), 1)
+        self.assertIn("d.install_key_digest=:install_digest", self.db.queries[0][0])
+
+    def test_invalid_registered_device_type_rejected(self):
+        with patch.object(service.auth, "require_test_mode"):
+            with self.assertRaises(ApiError) as raised:
+                service.activate({
+                    "email": "owner@example.invalid",
+                    "password": "synthetic-password",
+                    "platform": "android",
+                    "activation_key": "K7MP-9XQR-4TBN-6WYZ",
+                    "installation_key": "ABCD-EFGH-JKLM-NPQR",
+                    "installation_instance_id": self.instance_id,
+                    "activation_request_id": self.request_id,
+                    "registered_device_id": True,
+                })
+        self.assertEqual(raised.exception.status, 400)
+        self.assertEqual(raised.exception.code, "INVALID_INPUT")
+        self.assertEqual(self.db.queries, [])
 
     def test_status_returns_current_name_for_authorized_activated_device(self):
         self.actor["tenant_name"] = "Kavitha Tea Shop - Updated"

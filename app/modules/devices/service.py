@@ -94,6 +94,15 @@ def activate(data: dict):
     license_digest = normalize_key(data.get("activation_key"))
     instance_id = _as_uuid(data.get("installation_instance_id"), "installation_instance_id")
     request_id = _as_uuid(data.get("activation_request_id"), "activation_request_id")
+    # A returning installation names its stored server device identity. This is
+    # optional for first activation, but must never authorize re-binding.
+    registered_device_id = data.get("registered_device_id")
+    if registered_device_id is not None and (
+        type(registered_device_id) is not int
+        or registered_device_id <= 0
+        or registered_device_id > 9223372036854775807
+    ):
+        raise ApiError(400, "INVALID_INPUT", "Invalid registered device identity")
     now = _utc_now()
 
     with get_engine().begin() as db:
@@ -124,6 +133,15 @@ def activate(data: dict):
         else:
             outcome = None
         if outcome is None:
+            # Reject foreign keys *before* creating a device claim, session, or
+            # SQLite key. Password has already been verified; no ID enumeration.
+            if (registered_device_id is not None
+                and actor["device_id"] != registered_device_id):
+                raise ApiError(
+                    409, "DEVICE_REGISTRATION_MISMATCH",
+                    "These keys belong to another registered device. "
+                    "Use this installation's original keys or request authorized recovery.",
+                )
             if (actor["tenant_status"] != "active" or actor["branch_status"] != "active"
                 or actor["device_status"] != "active" or actor["revoked_at"]
                 or actor["license_status"] != "active"):
