@@ -120,7 +120,7 @@ class ManagementRegressionTests(unittest.TestCase):
         self.error(self.stage('users', {'password': 'short'}, '92'), 400, 'PASSWORD_REQUIRED')
         self.error(self.stage('users', {'password': 'ValidNewPassword123!',
                                         'tenant_id': '4'}, '92'), 400, 'INVALID_FIELDS')
-        self.error(self.stage('users', {'status': 'active'}, '92'), 400, 'INVALID_FIELDS')
+        self.error(self.stage('users', {}, '92'), 400, 'INVALID_FIELDS')
         staged = self.data(self.stage('users', {'password': 'ValidNewPassword123!'}, '92'))
         with self.f.engine.begin() as db:
             db.execute(update(m.users).where(m.users.c.user_id==92)
