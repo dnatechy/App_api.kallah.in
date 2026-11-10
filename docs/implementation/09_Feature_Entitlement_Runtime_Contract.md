@@ -1,5 +1,37 @@
 # KALLAH API — Effective business feature authorization implementation contract
 
+## 2026-11-10 — Customer read revalidation and Branch assignment directory
+
+Customer directory/profile reads now use the shared READ COMMITTED transaction
+boundary and recheck customer.view after reading, so late revocation returns no
+profile data. Existing Customer versions, original UUID/hash receipts, tombstones,
+consent and CAS semantics stay intact. Flutter's schema7 derived profile storage
+is actor/device/branch/policy-bound inside the existing fixed-key SQLCipher store;
+it grants no offline access and never supplies a fallback after failed live reads.
+Customer edit conflicts can be manually compared with current profiles. Only a
+fresh missing-receipt check permits an atomic LOCAL replacement: new UUID/pending
+intent plus retained original body/identity/audit. Save and server Send remain
+separate. Committed receipt recovery never creates replacement work; this workflow
+cannot replace financial, consent, archive or create operations.
+
+GET /branches/staff requires branches.branch_users and its branches.view parent.
+The caller's tenant, branch, licensed session, active assignment, explicit plan
+entitlement and current role/user/branch policy are authoritative on entry and
+after the read. Only bounded ascending assignment-ID pages are accepted; caller
+tenant/branch/user filters and POST are rejected. Assignment windows are selected
+at server UTC read time; active/disabled accounts are distinguished. Deleted
+accounts, inactive/expired/future assignments and foreign branches/tenants are
+excluded. Fields are assignment/user IDs, role, account status, stored access
+window, self-marker and observed UTC time. No email, contacts, password material,
+permission rows, keys or new grants are exposed. Role labels are not effective
+access and do not authorize a role editor. Existing signed Platform Admin changes
+appear on subsequent reads; no POS assignment/rebind/grant mutation is added.
+
+Full Python246 run/238 PASS/8 gated skips; fresh owned MariaDB21/21 PASS, including
+current assignment role/status changes and no financial/stock/outbox side effects.
+Customer late-revocation tests and three Branch directory policy/isolation tests
+pass. No canonical SQL migration/seed or production data/grant change is required.
+
 ## 2026-11-10 — Audited complete CSV, branch devices and open maintenance
 
 POST /reports/{sales,payments,purchases,expenses,items,cashbook,attendance}/export

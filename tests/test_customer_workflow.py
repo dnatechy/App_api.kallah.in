@@ -1,5 +1,6 @@
 """Normal Customer writes, actual scoped SQL/receipts and immutable bill links."""
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 from sqlalchemy import event, text
 import test_purchase_reads as read_fixture
@@ -50,6 +51,24 @@ class CustomerWorkflowTests(unittest.TestCase):
         result = self.post(op)
         self.assertEqual(result.status_code, 200, result.json)
         return op, result.json['data']['entity_id']
+
+    def test_directory_and_profile_reauthorize_before_returning_sensitive_fields(self):
+        from app.modules.business_counter import service
+        from app.core.errors import ApiError
+        _, cid = self.create()
+        original = service.require_action
+        for path in ('/customers', '/customers/'+str(cid)):
+            calls=[]
+            def current(db, session, code):
+                calls.append(code)
+                if len(calls)==2:
+                    raise ApiError(403,'BUSINESS_READ_NOT_ALLOWED','Synthetic late revocation')
+                return original(db,session,code)
+            with patch.object(service,'require_action',side_effect=current):
+                result=self.get(path)
+            self.assertEqual(result.status_code,403,result.json)
+            self.assertNotIn('data',result.json)
+            self.assertEqual(calls,['customer.view','customer.view'])
 
     def test_create_edit_disable_archive_and_immutable_historical_bill(self):
         original, cid = self.create()

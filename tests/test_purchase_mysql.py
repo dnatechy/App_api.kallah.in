@@ -849,5 +849,31 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertNotIn('maintenance_note',row)
 
 
+    def test_zzzzz_current_branch_staff_read_tracks_assignment_without_contact_or_grant_leak(self):
+        with self.engine.begin() as db:
+            for code in ('branches.view','branches.branch_users'):
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Branch',2 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+            db.execute(text("INSERT INTO org_users(user_id,tenant_id,email,password_hash,status) VALUES(7731,7,'branch-staff-synthetic@qa.invalid','!unusable','active')"))
+            aid=db.execute(text("INSERT INTO org_user_branches(user_id,tenant_id,branch_id,role_code,status,access_from) VALUES(7731,7,11,'manager','active','2020-01-01')")).lastrowid
+            before=[db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')]
+        get=lambda:self.client.get('/api/v1/branches/staff',headers=self.headers)
+        result=get();self.assertEqual(result.status_code,200,result.json)
+        rows=result.json['data']['assignments']
+        self.assertTrue(any(row['user_id']==31 and row['current_user'] for row in rows))
+        target=next(row for row in rows if row['assignment_id']==aid)
+        self.assertEqual(target['role_code'],'manager')
+        for row in rows:
+            self.assertEqual((row['tenant_id'],row['branch_id']),(7,11))
+            self.assertFalse(set(row)&{'email','password_hash','locked_until','phone_e164','permissions','activation_key'})
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_user_branches SET role_code='employee' WHERE assignment_id=:id"),{'id':aid})
+            db.execute(text("UPDATE org_users SET status='disabled' WHERE user_id=7731"))
+        target=next(row for row in get().json['data']['assignments'] if row['assignment_id']==aid)
+        self.assertEqual((target['role_code'],target['user_status']),('employee','disabled'))
+        with self.engine.connect() as db:
+            self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
+
+
 if __name__ == '__main__':
     unittest.main()

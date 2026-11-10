@@ -447,7 +447,7 @@ def customer_directory(session, *, search='', status='', after_customer_id='0', 
     if status not in ('', 'active', 'disabled'):
         raise ApiError(400, 'INVALID_INPUT', 'Invalid customer status')
     literal = '%' + search.strip().replace('!', '!!').replace('%', '!%').replace('_', '!_') + '%'
-    with sync.get_engine().begin() as db:
+    with write_transaction(sync.get_engine()) as db:
         scope, authorization = require_action(db, session, 'customer.view')
         rows = db.execute(text("""SELECT customer_id,client_record_id,customer_code,customer_name,status,record_version
             FROM mst_customers
@@ -458,13 +458,14 @@ def customer_directory(session, *, search='', status='', after_customer_id='0', 
             {**scope, 'after': after, 'status': status, 'search': literal, 'size': size + 1}).mappings().all()
         from .customer import projection
         shown = [projection(scope, row) for row in rows[:size]]
+        require_action(db, session, 'customer.view')
         return {'authorization': authorization, 'customers': shown,
                 'next_after_customer_id': int(shown[-1]['customer_id']) if len(rows) > size else None}
 
 
 def customer_detail(session, customer_id):
     customer_id = sync._positive(customer_id, 'customer_id')
-    with sync.get_engine().begin() as db:
+    with write_transaction(sync.get_engine()) as db:
         scope, authorization = require_action(db, session, 'customer.view')
         row = db.execute(text("""SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
             phone_e164,email,address_line,gstin,marketing_opt_in,marketing_opt_in_at,status,record_version
@@ -476,6 +477,7 @@ def customer_detail(session, customer_id):
             raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Customer unavailable in this branch')
         from .customer import projection
         data = projection(scope, row)
+        require_action(db, session, 'customer.view')
         return {'authorization': authorization, 'customer': data}
 
 # Current branch assignments, not a platform-wide staff directory.

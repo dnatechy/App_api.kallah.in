@@ -238,6 +238,13 @@ def branch_devices():
     return success(read(g.auth_session, **query('after_device_id', 'limit')))
 
 
+@blueprint.get('/branches/staff')
+@require_authentication
+def branch_staff():
+    from .branch_staff import read
+    return success(read(g.auth_session, **query('after_assignment_id', 'limit')))
+
+
 @blueprint.get('/returns')
 @require_authentication
 def return_register():
