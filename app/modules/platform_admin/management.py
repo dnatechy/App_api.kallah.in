@@ -923,9 +923,9 @@ def prepare(db, body):
         validate_transfer(db, snapshot(db, name, target)[0], changes)
     elif operation == 'rotate-key':
         if name not in ('licenses', 'devices') or body.get('changes') not in (None, {}):
-            c.fail('INVALID_ROTATION', 400, 'Select a license or unclaimed device key')
-        if name == 'devices' and (before['activation_claimed_at'] or before['installation_instance_id'] or before['revoked_at']):
-            c.fail('RECOVERY_REQUIRED', 409, 'Claimed or revoked device keys cannot be rotated here')
+            c.fail('INVALID_ROTATION', 400, 'Select a license or device key')
+        if name == 'devices':
+            verify_device_key_rotation(snapshot(db, name, target)[0])
         changes = {}
     else:
         submitted = body.get('changes')
@@ -981,6 +981,24 @@ def prepare(db, body):
                 expected_revision=expected, reason=reason.strip(), before=before, changes=changes)
 
 
+
+def verify_device_key_rotation(record):
+    """Rotate a credential, never a claimed device binding or fixed SQLite key.
+
+    For a claimed active device the *same* installation identity and activation
+    request remain necessary for future sign-in. A lost/replaced installation
+    still requires a separate authorized recovery, not this rotation.
+    """
+    if record['status'] != 'active' or record['revoked_at'] is not None:
+        c.fail('RECOVERY_REQUIRED', 409,
+               'Inactive or revoked devices require a separate reviewed recovery')
+    claimed = record['activation_claimed_at'] is not None
+    bound = bool(record['installation_instance_id'])
+    if claimed != bound:
+        c.fail('RECOVERY_REQUIRED', 409,
+               'Incomplete installation binding requires authorized recovery')
+
+
 def bump(db, name, target):
     key = name + ':' + str(target)
     exists = db.execute(select(a.versions.c.revision).where(a.versions.c.resource_key == key)).scalar_one_or_none()
@@ -1034,9 +1052,12 @@ def execute(db, change):
                 **resume, created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
             bump(db, 'assignments', str(resumed_id))
     elif operation == 'rotate-key':
-        if name == 'devices' and (old['activation_claimed_at'] or old['installation_instance_id'] or old['revoked_at']):
-            c.fail('RECOVERY_REQUIRED', 409, 'Claimed or revoked device cannot rotate installation key')
-        if old.get('status') == 'revoked':
+        if name == 'devices':
+            # Re-check under the committing transaction, not only at staging.
+            # Only the install-key digest changes; never reset the claim,
+            # installation/request IDs, sessions or org_device_sqlite_keys.
+            verify_device_key_rotation(old)
+        elif old.get('status') == 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked records cannot rotate keys')
         one_time, key_digest = new_key()
         field = 'activation_key_digest' if name == 'licenses' else 'install_key_digest'

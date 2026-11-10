@@ -212,24 +212,97 @@ class AdminSecurityTests(unittest.TestCase):
         self.assertFalse(effective['items'][0]['allowed'])
         self.assertEqual(effective['items'][0]['reason_code'], 'ROLE_GRANT_REQUIRED')
 
-    def test_08_rotation_digest_commit_once_and_claimed_device_guard(self):
+    def test_08_rotation_digest_commit_once_and_claimed_device_binding_preserved(self):
         self.mobile()
-        row = self.stage('rotate-key','licenses',changes={},phone=True)
+        row = self.stage('rotate-key', 'licenses', changes={}, phone=True)
         result = self.data(self.approve(row))
         key = result['one_time_key']['value']
-        self.assertRegex(key,r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertRegex(key, r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
         with self.engine.connect() as db:
             digest = db.execute(select(m.licenses.c.activation_key_digest)).scalar_one()
-            self.assertEqual(digest,hashlib.sha256(key.encode()).digest())
+            self.assertEqual(digest, hashlib.sha256(key.encode()).digest())
             stored = db.execute(select(t.approvals.c.result)).scalar_one()
-            self.assertNotIn(key,stored)
-            self.assertEqual(db.execute(select(t.audit.c.audit_id).where(t.audit.c.event=='change.committed')).fetchall().__len__(),1)
-        self.assertNotIn(key,str(self.data(self.call('/licenses/1',method='GET',phone=True))))
+            self.assertNotIn(key, stored)
+            self.assertEqual(len(db.execute(select(t.audit.c.audit_id).where(
+                t.audit.c.event == 'change.committed')).all()), 1)
+        self.assertNotIn(key, str(self.data(
+            self.call('/licenses/1', method='GET', phone=True))))
+
+        # Claimed device is not transferred or reset by a signed key rotation.
+        instance = c.uid()
+        claimed_at = m.utc()
         with self.engine.begin() as db:
-            db.execute(insert(m.devices).values(device_id=1,tenant_id=1,branch_id=1,license_id=1,install_key_digest=b'y'*32,status='active',platform='android',activation_claimed_at=m.utc(),installation_instance_id=c.uid(),updated_at=m.utc()))
-        record = self.data(self.call('/devices/1',method='GET',phone=True))
-        response = self.call('/approvals', {'idempotency_key':c.uid(),'resource':'devices','operation':'rotate-key','target_id':'1','expected_revision':record['revision'],'changes':{},'reason':'Test'},phone=True)
-        self.assertEqual(response.status_code,409)
+            db.execute(insert(m.devices).values(
+                device_id=1, tenant_id=1, branch_id=1, license_id=1,
+                install_key_digest=b'y' * 32, status='active', platform='android',
+                activation_claimed_at=claimed_at, installation_instance_id=instance,
+                updated_at=m.utc()))
+        staged = self.stage('rotate-key', 'devices', changes={}, phone=True)
+        self.assertEqual(staged.status_code, 200, staged.get_json())
+        pending = self.data(staged)
+        self.assertNotIn('one_time_key', str(pending))
+        with self.engine.connect() as db:
+            before = db.execute(select(m.devices).where(
+                m.devices.c.device_id == 1)).mappings().one()
+            self.assertEqual(before['install_key_digest'], b'y' * 32)
+        committed = self.data(self.approve(pending))
+        rotated = committed['one_time_key']['value']
+        self.assertRegex(rotated, r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertEqual(committed['one_time_key']['type'], 'device_installation')
+        with self.engine.connect() as db:
+            after = db.execute(select(m.devices).where(
+                m.devices.c.device_id == 1)).mappings().one()
+            for field in ('device_id', 'tenant_id', 'branch_id', 'license_id',
+                          'installation_instance_id', 'activation_claimed_at',
+                          'platform', 'status', 'revoked_at'):
+                self.assertEqual(after[field], before[field])
+            self.assertEqual(after['install_key_digest'],
+                             hashlib.sha256(rotated.encode('ascii')).digest())
+            self.assertNotEqual(after['install_key_digest'], before['install_key_digest'])
+            approval = db.execute(select(t.approvals.c.result).where(
+                t.approvals.c.approval_id == pending['approval_id'])).scalar_one()
+            self.assertNotIn(rotated, approval)
+        self.assertNotIn(rotated, str(self.data(self.call(
+            '/devices/1', method='GET', phone=True))))
+        # Signed proof cannot replay a committed rotation.
+        self.assertEqual(self.approve(pending).status_code, 409)
+
+    def test_08b_unclaimed_device_key_rotation_and_incomplete_binding_denied(self):
+        self.mobile()
+        with self.engine.begin() as db:
+            db.execute(insert(m.devices).values(
+                device_id=2, tenant_id=1, branch_id=1, license_id=1,
+                install_key_digest=b'z' * 32, status='active', platform='android',
+                updated_at=m.utc()))
+        pending = self.data(self.stage('rotate-key', 'devices', '2', {}, phone=True))
+        self.data(self.approve(pending))
+        with self.engine.begin() as db:
+            db.execute(update(m.devices).where(m.devices.c.device_id == 2)
+                       .values(installation_instance_id=c.uid()))
+        bad = self.stage('rotate-key', 'devices', '2', {}, phone=True)
+        self.assertEqual(bad.status_code, 409, bad.get_json())
+        self.assertEqual(bad.get_json()['error']['code'], 'RECOVERY_REQUIRED')
+
+    def test_08c_claimed_device_rotation_denies_revoked_or_stale_approval(self):
+        self.mobile()
+        with self.engine.begin() as db:
+            db.execute(insert(m.devices).values(
+                device_id=3, tenant_id=1, branch_id=1, license_id=1,
+                install_key_digest=b'x' * 32, status='active', platform='android',
+                activation_claimed_at=m.utc(), installation_instance_id=c.uid(),
+                updated_at=m.utc()))
+        row = self.data(self.stage('rotate-key', 'devices', '3', {}, phone=True))
+        with self.engine.begin() as db:
+            db.execute(update(m.devices).where(m.devices.c.device_id == 3)
+                       .values(status='revoked', revoked_at=m.utc()))
+        self.assertEqual(self.approve(row).status_code, 409)
+        revoked = self.stage('rotate-key', 'devices', '3', {}, phone=True)
+        self.assertEqual(revoked.status_code, 409)
+        self.assertEqual(revoked.get_json()['error']['code'], 'RECOVERY_REQUIRED')
+        with self.engine.connect() as db:
+            after = db.execute(select(m.devices.c.install_key_digest).where(
+                m.devices.c.device_id == 3)).scalar_one()
+            self.assertEqual(after, b'x' * 32)
 
 
 if __name__ == '__main__':
