@@ -29,16 +29,11 @@ STATEMENTS = {
                    WHERE tenant_id=:tid AND branch_id=:bid
                      AND doc_type IN ('sale_return','purchase_return')
                    ORDER BY document_id DESC LIMIT :limit""",
-    'reports': """SELECT summary_date,sales_count,sales_total_amount,purchase_total_amount,
-                         expense_paid_amount,refreshed_at
-                   FROM ana_branch_daily_summary
-                   WHERE tenant_id=:tid AND branch_id=:bid
-                   ORDER BY summary_date DESC LIMIT :limit""",
 }
 
 FEATURES = {'assets': 'assets.view', 'expenses': 'expense.view',
             'orders': 'orders.view', 'returns': 'returns.view',
-            'reports': 'reports.view'}
+            }
 
 
 def _date(value):
@@ -61,18 +56,15 @@ def _record(module, row):
                 'details': 'Order record' if module == 'orders' else row['doc_type'],
                 'date': _date(row['document_at']),
                 'amount_paise': paise(row['grand_total_amount'])}
-    return {'id': int(str(row['summary_date']).replace('-', '')),
-            'title': _date(row['summary_date']),
-            'code': _date(row['summary_date']), 'status': 'summary',
-            'details': 'Sales: ' + str(int(row['sales_count'])) +
-                       ' | Refreshed: ' + str(_date(row['refreshed_at'])),
-            'date': _date(row['summary_date']),
-            'amount_paise': paise(row['sales_total_amount']),
-            'purchase_paise': paise(row['purchase_total_amount']),
-            'expense_paise': paise(row['expense_paid_amount'])}
 
 
 def read(session, module, *, limit='30'):
+    if module == 'reports':
+        # The historical mixed cache bypasses independent source grants and has
+        # no trustworthy refresh contract. Never expose it to older clients.
+        with sync.get_engine().begin() as db:
+            require_action(db, session, 'reports.view')
+        raise ApiError(410, 'REPORT_ROUTE_REPLACED', 'Use source-specific reports with current action and source permissions')
     if module not in STATEMENTS:
         raise ApiError(404, 'MODULE_UNAVAILABLE', 'Unsupported business directory')
     size = sync._positive(limit, 'limit', maximum=50)

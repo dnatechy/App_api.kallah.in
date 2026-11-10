@@ -283,3 +283,33 @@ Values above illustrate only field names; the zeros are **not** real IDs and mus
 
 **This document changes no application source, CI results, database rows, QA flags or hosting environment.** Phase0/1 and DEC-004/011 approvals remain pending. Before deployment, verify exact current branch SHA and separate operator acceptance.
 
+## 2026-11-10 — Bounded source Reports
+
+GET /reports/{sales,payments,purchases,expenses} replaces the historical mixed
+summary cache. Each requires its exact reports action and the underlying current
+source permission/parent view. Custom date_from/date_to additionally requires
+reports.date_range; no caller tenant/branch/user is accepted. Missing dates default
+to the current UTC calendar date applied to stored DATETIME values, without
+conversion. This is explicitly not an approved historical timezone/business-day
+cutoff. New responses identify event_field (document_at/payment_at/expense_at),
+stored_datetime_unconverted, period, UTC read timestamp and cached=false.
+
+At most31 dates/5000 source rows are read under the branch coordination lock with
+fresh final authorization. Exceeding the bound fails413 instead of returning
+partial totals. Exact integer sums use canonical decimal-to-paise validation and
+are serialized as strings (aggregate amounts can exceed JS/single-invoice limits).
+Document totals use headers only; payment rows cannot multiply invoices. Payment
+report is Sales-only: confirmed collection/outflow requires posted same-branch
+Sale; pending sums and anomalous confirmed-unposted counts stay separate. Expense
+figures are reference amounts by recorded status/date, not verified cash/tax math.
+
+Pages are at most100 rows; continuation requires the original SHA256 source
+snapshot. Changed source/period/status/amount fails409; no mixed-page totals.
+Old /business/directories/reports returns410 after reports.view authorization;
+it cannot expose stale mixed finance figures under a single parent grant. No
+cache, profit/COGS, dues, tax liability, export or business posting is invented.
+Source reconciliation, huge exact totals, foreign scope, stale snapshots, missing
+grants, bounds and source-state anomalies have synthetic automated coverage;
+fresh owned MySQL/MariaDB tests exercise canonical report queries. Hosting/UAT
+remains separate and production SQL/grants are unchanged.
+

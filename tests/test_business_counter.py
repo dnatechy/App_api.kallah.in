@@ -86,7 +86,7 @@ class CounterTests(unittest.TestCase):
                     {'fid': fid, 'feature': feature})
                 db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:fid,1)'),
                            {'fid': fid})
-        for module in ('assets','expenses','orders','returns','reports'):
+        for module in ('assets','expenses','orders','returns'):
             with self.subTest(module=module):
                 response = self.get('/business/directories/' + module + '?limit=10')
                 self.assertEqual(response.status_code, 200, response.json)
@@ -95,7 +95,10 @@ class CounterTests(unittest.TestCase):
                                   'returns':'returns.view','reports':'reports.view'}[module])
         self.assertEqual(self.get('/business/directories/assets').json['data']['records'][0]['title'], 'Branch boiler')
         self.assertEqual(self.get('/business/directories/expenses').json['data']['records'][0]['amount_paise'], 5000)
-        self.assertEqual(self.get('/business/directories/reports').json['data']['records'][0]['amount_paise'], 7500)
+        legacy = self.get('/business/directories/reports')
+        self.assertEqual(legacy.status_code, 410)
+        self.assertEqual(legacy.json['error']['code'], 'REPORT_ROUTE_REPLACED')
+        self.assertNotIn('data', legacy.json)
         self.assertEqual(self.get('/business/directories/assets?tenant_id=8').status_code, 400)
         self.assertEqual(self.get('/business/directories/unknown').status_code, 404)
         with self.engine.begin() as db:

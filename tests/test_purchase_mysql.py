@@ -614,5 +614,37 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual(db.execute(text('SELECT COUNT(*) FROM mst_customers WHERE branch_id=11 AND client_record_id=:client'), {'client': create['payload']['client_record_id']}).scalar(), 1)
 
 
+    def test_zz_source_reports_exact_snapshot_and_pending_collection_reconciliation(self):
+        features = ('reports.view', 'reports.daily_sales', 'reports.payment_summary', 'reports.date_range', 'sales.view', 'sales.history')
+        with self.engine.begin() as db:
+            for code in features:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,status,min_plan_level) SELECT :code,:code,'Reports','active',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text("INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1"), {'code': code})
+            for number in range(2):
+                did = db.execute(text("""INSERT INTO ops_documents(tenant_id,branch_id,doc_type,doc_number,request_key,
+                    doc_status,created_by_user_id,subtotal_amount,grand_total_amount,document_at,posted_at)
+                    VALUES(7,11,'sale',:code,:code,'posted',31,999999999999.99,999999999999.99,'2090-01-01 00:00:00','2090-01-01 00:00:00')"""), {'code': 'REPORT-SYNTHETIC-' + str(number)}).lastrowid
+                for state, amount in (('confirmed', '0.01'), ('pending', '9.99')):
+                    db.execute(text("""INSERT INTO fin_payments(document_id,tenant_id,branch_id,payment_request_key,direction,
+                        payment_method,payment_status,amount,payment_at) VALUES(:id,7,11,:key,'in','upi',:state,:amount,'2090-01-01 01:00:00')"""),
+                        {'id': did, 'key': 'REPORT-PAY-' + str(number) + state, 'state': state, 'amount': amount})
+        def get(kind, tail=''):
+            result = self.client.get('/api/v1/reports/' + kind + '?date_from=2090-01-01&date_to=2090-01-01' + tail, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.json)
+            return result.json['data']
+        first = get('sales', '&limit=1')
+        self.assertEqual(first['totals']['posted_gross_paise'], '199999999999998')
+        second = get('sales', '&limit=1&offset=1&snapshot=' + first['snapshot'])
+        self.assertEqual(second['totals'], first['totals'])
+        self.assertNotEqual(second['records'][0]['id'], first['records'][0]['id'])
+        collections = get('payments')
+        self.assertEqual(collections['totals']['confirmed_in_paise'], '2')
+        self.assertEqual(collections['totals']['pending_in_paise'], '1998')
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE fin_payments SET payment_status='failed' WHERE payment_request_key='REPORT-PAY-0pending'"))
+        changed = self.client.get('/api/v1/reports/payments?date_from=2090-01-01&date_to=2090-01-01&snapshot=' + collections['snapshot'], headers=self.headers)
+        self.assertEqual(changed.status_code, 409)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -129,6 +129,13 @@ def expenses():
     return success(read(g.auth_session, **query('before_expense_id', 'status', 'search', 'limit')))
 
 
+@blueprint.get('/reports/<kind>')
+@require_authentication
+def source_report(kind):
+    from .reports import read
+    return success(read(g.auth_session, kind, **query('date_from', 'date_to', 'offset', 'limit', 'snapshot')))
+
+
 @blueprint.get('/expenses/<int:expense_id>')
 @require_authentication
 def expense_detail(expense_id):
