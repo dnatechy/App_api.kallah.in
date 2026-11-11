@@ -54,6 +54,17 @@ def operational_customers(mode):
     return response
 
 
+@blueprint.get('/sync/operational/entities/<domain>')
+@require_authentication
+def operational_entity_sources(domain):
+    from . import module_sources
+    from app.modules.business_counter.routes import query
+    response = make_response(success(module_sources.read(g.auth_session, domain, **query(
+        'policy_revision', 'after_id', 'limit', 'expected_snapshot', 'expected_cursor'))))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @blueprint.get("/sync/capabilities")
 @require_authentication
 def capabilities():

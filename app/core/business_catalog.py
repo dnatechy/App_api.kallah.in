@@ -27,6 +27,26 @@ def product(db, scope, product_id):
     return row
 
 
+def projection(db, scope, row, engine):
+    """Canonical public product fields shared by HTTP reads and normal sync."""
+    item = dict(row)
+    item['selling_price_paise'] = None if row['selling_price'] is None else paise(row['selling_price'])
+    item.pop('selling_price')
+    item['track_stock'] = bool(row['track_stock'])
+    item['is_available'] = bool(row['is_available'])
+    if row['track_stock']:
+        try:
+            quantity, version = stock._balance(db, scope, row['product_id'], engine)
+            item.update(on_hand_quantity=stock.decimal_text(quantity), balance_version=version, stock_reconciled=True)
+        except ApiError as error:
+            if error.code not in ('STOCK_BASELINE_REQUIRED', 'STOCK_RECONCILIATION_REQUIRED'):
+                raise
+            item.update(on_hand_quantity=None, balance_version=None, stock_reconciled=False)
+    else:
+        item.update(on_hand_quantity=None, balance_version=0, stock_reconciled=True)
+    return item
+
+
 def catalog(session, *, search='', barcode='', after_product_id='0', limit='40', product_id=None,
             _features=('inventory.view',)):
     if (not isinstance(search, str) or len(search) > 80 or
@@ -51,22 +71,7 @@ def catalog(session, *, search='', barcode='', after_product_id='0', limit='40',
             {**scope, 'pid': selected, 'after': after, 'barcode': barcode, 'search': '%' + literal + '%', 'count': count + 1}).mappings().all()
         items = []
         for row in rows[:count]:
-            item = dict(row)
-            item['selling_price_paise'] = None if row['selling_price'] is None else paise(row['selling_price'])
-            item.pop('selling_price')
-            item['track_stock'] = bool(row['track_stock'])
-            item['is_available'] = bool(row['is_available'])
-            if row['track_stock']:
-                try:
-                    quantity, version = stock._balance(db, scope, row['product_id'], sync.get_engine())
-                    item.update(on_hand_quantity=stock.decimal_text(quantity), balance_version=version, stock_reconciled=True)
-                except ApiError as error:
-                    if error.code not in ('STOCK_BASELINE_REQUIRED', 'STOCK_RECONCILIATION_REQUIRED'):
-                        raise
-                    item.update(on_hand_quantity=None, balance_version=None, stock_reconciled=False)
-            else:
-                item.update(on_hand_quantity=None, balance_version=0, stock_reconciled=True)
-            items.append(item)
+            items.append(projection(db, scope, row, sync.get_engine()))
         for feature in _features:
             require_business_read(db, session, feature)
         return {'authorization': authorization, 'tenant_id': scope['tid'], 'branch_id': scope['bid'], 'products': items,

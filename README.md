@@ -1,3 +1,15 @@
+## Normal encrypted module entity feeds (2026-11-11)
+
+GET /api/v1/sync/operational/entities/<domain> serves bounded100-row pages of
+authorized canonical entity records, not cached response pages or report totals.
+Domains: inventory, sales, sale_receipts, suppliers, purchases, expenses, assets,
+orders, order_details, returns, employees, branch_profile. The current session,
+license, plan, branch, user and explicit source features are revalidated before
+and after extraction. Scope overrides are rejected. Continuations bind policy
+revision, full content digest and branch cursor; master changes also invalidate
+the digest. No server DDL, seed, entitlement, business mutation or QA flag change.
+Deploy this code before the matching App SQLCipher10 module reader rollout.
+
 # KALLAH API — Safe Publish (Activation + Gated Phase-0/Phase-1 Endpoints)
 
 > **Current feature-access documentation:** [effective Plan → Branch → Role/User backend contract](docs/implementation/09_Feature_Entitlement_Runtime_Contract.md). Admin permission preview and normal business read checks presently have **different defaults**, and branch OFF is not yet enforced by the normal Purchase helper. SQL 08 and production grants are separate approvals. This note does not deploy new code.

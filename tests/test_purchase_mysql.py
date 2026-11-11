@@ -974,5 +974,57 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
 
 
+    def test_normal_entity_generations_match_canonical_reads_and_isolate_unchanged_business_tables(self):
+        from app.modules.sync.module_sources import FEATURES
+        import hashlib, json
+        with self.engine.connect() as db:
+            original_features=set(db.execute(text('SELECT feature_id FROM org_features')).scalars())
+            original_entitlements=set(db.execute(text('SELECT feature_id FROM org_plan_entitlements WHERE plan_id=2')).scalars())
+        def restore_fixture_catalog():
+            # This class owns the disposable schema. Remove only catalog rows
+            # seeded by this case so later fixture builders remain independent.
+            with self.engine.begin() as db:
+                current=set(db.execute(text('SELECT feature_id FROM org_features')).scalars())
+                entitlements=set(db.execute(text('SELECT feature_id FROM org_plan_entitlements WHERE plan_id=2')).scalars())
+                for fid in entitlements-original_entitlements:
+                    db.execute(text('DELETE FROM org_plan_entitlements WHERE plan_id=2 AND feature_id=:fid'),{'fid':fid})
+                for fid in current-original_features:
+                    db.execute(text('DELETE FROM org_features WHERE feature_id=:fid'),{'fid':fid})
+        self.addCleanup(restore_fixture_catalog)
+        with self.engine.begin() as db:
+            for code in sorted({f for features in FEATURES.values() for f in features}):
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'EntitySource',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+            before=[db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')]
+        revision=self.client.get('/api/v1/business/capabilities',headers=self.headers).json['data']['policy_revision']
+        for domain in FEATURES:
+            with self.subTest(domain=domain):
+                url='/api/v1/sync/operational/entities/'+domain+'?policy_revision='+revision
+                result=self.client.get(url,headers=self.headers)
+                self.assertEqual(result.status_code,200,result.json)
+                data=result.json['data']
+                self.assertEqual(data['scope'],dict(tenant_id=7,branch_id=11,device_id=101,user_id=31))
+                self.assertEqual(data['source_count'],len(data['records']))
+                for row in data['records']:
+                    expected=hashlib.sha256(json.dumps(dict(entity_id=row['entity_id'],record=row['record']),sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+                    self.assertEqual(row['sha256'],expected)
+                    self.assertNotIn('authorization',row['record'])
+                if domain=='inventory':
+                    live=self.client.get('/api/v1/inventory/catalog?limit=100',headers=self.headers).json['data']['products']
+                    self.assertEqual([r['record'] for r in data['records']],live)
+                if domain=='purchases':
+                    for row in data['records']:
+                        self.assertEqual(row['record'],self.get('/'+str(row['entity_id'])).json['data']['document'])
+                if data['records']:
+                    first=self.client.get(url+'&limit=1',headers=self.headers).json['data']
+                    if first['has_more']:
+                        continuation='&limit=100&after_id='+str(first['next_after_id'])+'&expected_snapshot='+first['snapshot']+'&expected_cursor='+str(first['server_cursor'])
+                        tail=self.client.get(url+continuation,headers=self.headers)
+                        self.assertEqual(tail.status_code,200,tail.json)
+                        self.assertEqual(first['records']+tail.json['data']['records'],data['records'])
+        with self.engine.connect() as db:
+            self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
+
+
 if __name__ == '__main__':
     unittest.main()
