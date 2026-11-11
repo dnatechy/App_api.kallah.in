@@ -9,6 +9,17 @@ from app.modules.sync import service
 blueprint = Blueprint("sync", __name__)
 
 
+@blueprint.get('/sync/operational/policy')
+@require_authentication
+def operational_effective_policy():
+    from . import operational
+    from app.modules.business_counter.routes import query
+    query()
+    response = make_response(success(operational.lease(g.auth_session, full_policy=True)))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @blueprint.get('/sync/operational/lease')
 @require_authentication
 def operational_read_lease():
@@ -16,6 +27,16 @@ def operational_read_lease():
     from app.modules.business_counter.routes import query
     query()
     response = make_response(success(operational.lease(g.auth_session)))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@blueprint.get('/sync/operational/dashboard/<kind>')
+@require_authentication
+def operational_dashboard_sources(kind):
+    from . import dashboard_sources
+    from app.modules.business_counter.routes import query
+    response = make_response(success(dashboard_sources.read(g.auth_session, kind, **query('policy_revision'))))
     response.headers['Cache-Control'] = 'no-store'
     return response
 

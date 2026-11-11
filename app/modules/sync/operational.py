@@ -29,9 +29,15 @@ def _utc(value):
     return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
 
 
-def lease(session):
+def lease(session, *, full_policy=False):
     with write_transaction(sync.get_engine()) as db:
-        scope, _, identity, revision, plan = _authorize(db, session)
+        # Policy refresh must work even when Customer (or every module) is denied.
+        # Current session/device/license/assignment validation remains mandatory.
+        if full_policy:
+            scope, plan, decisions = load_business_policy(db, session)
+            identity, features, revision = policy_snapshot(scope, plan, decisions)
+        else:
+            scope, _, identity, revision, plan = _authorize(db, session)
         row = db.execute(text('SELECT installation_instance_id FROM org_devices WHERE device_id=:did '
                               'AND tenant_id=:tid AND branch_id=:bid'), scope).mappings().one()
         try:
@@ -51,7 +57,16 @@ def lease(session):
                        plan_code=plan['plan_code'], policy_revision=revision, read_features=['customer.view'],
                        issued_at=int(now.timestamp()), expires_at=int(expiry.timestamp()),
                        license_expires_at=int(license_expiry.timestamp()))
-        if _authorize(db, session)[3] != revision:
+        if full_policy:
+            payload['purpose'] = 'offline_effective_policy'
+            payload['features'] = features
+            payload['policy_version'] = 'explicit-grants-v1'
+            del payload['read_features']
+            current_scope, current_plan, current_decisions = load_business_policy(db, session)
+            current_revision = policy_snapshot(current_scope, current_plan, current_decisions)[2]
+        else:
+            current_revision = _authorize(db, session)[3]
+        if current_revision != revision:
             raise ApiError(409, 'SYNC_POLICY_CHANGED', 'Permissions changed while issuing local read authorization')
         return {'read_lease': sign_business_read_lease(payload), 'scope': identity,
                 'policy_revision': revision, 'expires_at': expiry.isoformat(), 'write_authority': False}

@@ -63,6 +63,58 @@ class OperationalSyncTests(unittest.TestCase):
         self.assertEqual(claims['policy_revision'], online['policy_revision'])
         self.assertFalse(online['offline_authority'])
 
+    def test_full_policy_delivers_denies_without_customer_access_and_tracks_admin_changes(self):
+        first = self.get('/policy')
+        self.assertEqual(first.status_code, 200, first.json)
+        def claims(response):
+            token = response.json['data']['read_lease']
+            prefix, raw, signature = token.split('.')
+            decode = lambda s: base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(lease_public_key_hex())).verify(decode(signature), decode(raw))
+            self.assertEqual(prefix, 'policy1')
+            return json.loads(decode(raw))
+        before = claims(first)
+        online = self.base.get('/business/capabilities').json['data']
+        self.assertEqual(before['features'], online['features'])
+        self.assertEqual(before['policy_revision'], online['policy_revision'])
+        self.assertEqual(before['purpose'], 'offline_effective_policy')
+        with self.engine.begin() as db:
+            db.execute(text('INSERT INTO org_branch_feature_overrides VALUES(7,11,7500,0)'))
+        denied = claims(self.get('/policy'))
+        self.assertNotEqual(before['policy_revision'], denied['policy_revision'])
+        decisions = {r['feature_code']: r['allowed'] for r in denied['features']}
+        self.assertFalse(decisions['customer.view'])
+        self.assertFalse(decisions['customer.manage'])
+        self.assertEqual(self.get('/lease').status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text('DELETE FROM org_branch_feature_overrides'))
+        self.assertEqual(claims(self.get('/policy'))['policy_revision'], before['policy_revision'])
+        self.assertEqual(self.get('/policy?branch_id=12').status_code, 400)
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_user_branches SET status='revoked'"))
+        self.assertEqual(self.get('/policy').status_code, 403)
+
+    def test_full_policy_staff_deny_downgrade_and_late_change_are_not_stale_allows(self):
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_user_branches SET role_code='employee'"))
+        result = self.get('/policy')
+        self.assertEqual(result.status_code, 200, result.json)
+        revision = result.json['data']['policy_revision']
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'employee',7500,1)"))
+        self.assertNotEqual(self.get('/policy').json['data']['policy_revision'], revision)
+        original = operational.load_business_policy
+        count = 0
+        def change(*args):
+            nonlocal count
+            count += 1
+            result = original(*args)
+            if count == 2:
+                result[1]['plan_code'] = 'mini'
+            return result
+        with patch.object(operational, 'load_business_policy', side_effect=change):
+            self.assertEqual(self.get('/policy').status_code, 409)
+
     def test_bootstrap_pages_bound_snapshot_cursor_and_full_profiles_without_foreign_records(self):
         for code in ('A', 'B', 'C'):
             self.base.create(code)
