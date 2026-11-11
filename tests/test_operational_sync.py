@@ -13,6 +13,18 @@ import test_customer_workflow as fixture
 
 
 class OperationalSyncTests(unittest.TestCase):
+    def test_utf8_customer_wire_hash_matches_dart_contract_vector(self):
+        import hashlib
+        row = dict(customer_id=10, record_version=2,
+                   client_record_id='11111111-1111-4111-8111-111111111111', customer_code='C-PROFILE',
+                   customer_name='\u0ba4\u0bae\u0bbf\u0bb4\u0bcd "Trade"', contact_name=None, phone_e164=None,
+                   email=None, address_line=None, gstin=None, status='active',
+                   marketing_opt_in=False, marketing_opt_in_at=None)
+        record = operational.record({'tid': 7, 'bid': 11}, row)
+        self.assertEqual(record['sha256'], '8986f8625857e21dbf5eae4fd4b043956cb067915a5aeb831f7cc36039e3a4b8')
+        digest = hashlib.sha256(('10:2:upsert:' + record['sha256'] + '\n').encode()).hexdigest()
+        self.assertEqual(digest, '2c4ae08457c155601047ff98c5a831a6966006c412202f6856a5f32c2863e5a8')
+
     def setUp(self):
         self.base = fixture.CustomerWorkflowTests()
         self.base.setUp()
