@@ -875,5 +875,56 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
 
 
+    def test_zzzzzz_operational_customer_signed_reads_two_device_incremental_convergence(self):
+        from test_customer_workflow import FIELDS
+        with self.engine.begin() as db:
+            for code in ('customer.view', 'customer.manage'):
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'Customer',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"), {'code': code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'), {'code': code})
+            existing = db.execute(text('SELECT installation_instance_id,activation_request_id FROM org_devices WHERE device_id=102')).mappings().one()
+        registration = self.fixture_credentials['devices'][1]
+        response = self.client.post('/api/v1/devices/activate', json={
+            'email': self.fixture_credentials['email'], 'password': self.fixture_credentials['password'],
+            'activation_key': self.fixture_credentials['activation_key'], 'installation_key': registration['installation_key'],
+            'platform': 'android', 'installation_instance_id': existing['installation_instance_id'] or str(uuid4()),
+            'activation_request_id': existing['activation_request_id'] or str(uuid4()), 'registered_device_id': 102})
+        self.assertEqual(response.status_code, 200, response.json)
+        second = {'Authorization': 'Bearer ' + response.json['data']['access_token']}
+        def get(path, headers):
+            result = self.client.get('/api/v1/sync/operational' + path, headers=headers)
+            self.assertEqual(result.status_code, 200, result.json)
+            return result.json['data']
+        grants = [get('/lease', h) for h in (self.headers, second)]
+        self.assertEqual([g['scope']['device_id'] for g in grants], [101, 102])
+        snapshots = [get('/customers/bootstrap?limit=100&policy_revision=' + g['policy_revision'], h)
+                     for g, h in zip(grants, (self.headers, second))]
+        self.assertEqual(snapshots[0]['snapshot'], snapshots[1]['snapshot'])
+        create = dict(operation_id=str(uuid4()), local_sequence=600001, actor_user_id=31, kind='customer_create',
+                      payload={'client_record_id': str(uuid4()), 'fields': {**FIELDS, 'customer_code': 'SYNC-NORMAL', 'customer_name': 'Device A customer'}})
+        posted = self.client.post('/api/v1/business/operations', json=create, headers=self.headers)
+        self.assertEqual(posted.status_code, 200, posted.json)
+        cid = posted.json['data']['entity_id']
+        def pull(index, cursor):
+            return get('/customers/pull?limit=100&cursor=' + str(cursor) + '&policy_revision=' + grants[index]['policy_revision'], (self.headers, second)[index])
+        inbound = pull(1, snapshots[1]['server_cursor'])
+        self.assertEqual(inbound['changes'][-1]['record']['customer_name'], 'Device A customer')
+        self.assertEqual(inbound['changes'][-1]['entity_key'], cid)
+        update = dict(operation_id=str(uuid4()), local_sequence=600001, actor_user_id=31, kind='customer_update',
+                      payload={'customer_id': cid, 'client_record_id': create['payload']['client_record_id'], 'expected_version': 1,
+                               'fields': {**create['payload']['fields'], 'customer_name': 'Device B customer'}})
+        changed = self.client.post('/api/v1/business/operations', json=update, headers=second)
+        self.assertEqual(changed.status_code, 200, changed.json)
+        replay = self.client.post('/api/v1/business/operations', json=update, headers=second)
+        self.assertTrue(replay.json['data']['replayed'])
+        incoming_a = pull(0, inbound['next_cursor'])
+        self.assertEqual(incoming_a['changes'][-1]['record']['customer_name'], 'Device B customer')
+        stale = {**update, 'operation_id': str(uuid4()), 'local_sequence': 600002}
+        self.assertEqual(self.client.post('/api/v1/business/operations', json=stale, headers=self.headers).status_code, 409)
+        archive = dict(operation_id=str(uuid4()), local_sequence=600003, actor_user_id=31, kind='customer_archive', payload={'customer_id': cid, 'expected_version': 2})
+        self.assertEqual(self.client.post('/api/v1/business/operations', json=archive, headers=self.headers).status_code, 200)
+        tombstone = pull(1, incoming_a['next_cursor'])['changes'][-1]
+        self.assertEqual((tombstone['change_kind'], tombstone['record_version'], tombstone['record']), ('tombstone', 3, None))
+
+
 if __name__ == '__main__':
     unittest.main()

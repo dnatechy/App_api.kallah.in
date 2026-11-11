@@ -1,11 +1,9 @@
 """Online visibility snapshot, never a signed offline authorization lease."""
-import hashlib
-import json
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, g, request
 
-from app.core.business_access import load_business_policy
+from app.core.business_access import load_business_policy, policy_snapshot
 from app.core.errors import ApiError
 from app.core.response import success
 from app.core.security import require_authentication
@@ -30,13 +28,7 @@ def capabilities():
             if bound.tzinfo is None:
                 bound = bound.replace(tzinfo=timezone.utc)
             expiry = min(expiry, bound)
-    features = [{'feature_code': code, 'allowed': d.allowed, 'reason_code': d.reason_code}
-                for code, d in sorted(decisions.items())]
-    identity = dict(tenant_id=scope['tid'], branch_id=scope['bid'],
-                    device_id=scope['did'], user_id=scope['uid'])
-    policy = dict(scope=identity, plan_code=plan['plan_code'], features=features,
-                  policy_version='explicit-grants-v1')
-    revision = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    identity, features, revision = policy_snapshot(scope, plan, decisions)
     return success({**identity, 'scope': identity, 'plan_code': plan['plan_code'],
                     'policy_revision': revision, 'features': features,
                     'valid_until': expiry.isoformat(), 'offline_authority': False})

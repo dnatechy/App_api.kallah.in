@@ -1,5 +1,5 @@
 """Authenticated, disabled-by-default Phase-0 sync transport."""
-from flask import Blueprint, g, request
+from flask import Blueprint, g, request, make_response
 
 from app.core.errors import ApiError
 from app.core.response import success
@@ -7,6 +7,30 @@ from app.core.security import require_authentication
 from app.modules.sync import service
 
 blueprint = Blueprint("sync", __name__)
+
+
+@blueprint.get('/sync/operational/lease')
+@require_authentication
+def operational_read_lease():
+    from . import operational
+    from app.modules.business_counter.routes import query
+    query()
+    response = make_response(success(operational.lease(g.auth_session)))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@blueprint.get('/sync/operational/customers/<mode>')
+@require_authentication
+def operational_customers(mode):
+    from . import operational
+    from app.modules.business_counter.routes import query
+    if mode not in ('bootstrap', 'pull'):
+        raise ApiError(404, 'SYNC_DOMAIN_UNSUPPORTED', 'Unsupported synchronization mode')
+    keys = ('after_id', 'limit', 'expected_snapshot', 'expected_cursor', 'policy_revision') if mode == 'bootstrap' else ('cursor', 'limit', 'policy_revision')
+    response = make_response(success(operational.read(g.auth_session, mode, **query(*keys))))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @blueprint.get("/sync/capabilities")

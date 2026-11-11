@@ -1,0 +1,123 @@
+﻿"""Normal Customer synchronization, real policy/rows/events; synthetic DB only."""
+import base64
+import json
+import os
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+from sqlalchemy import text
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from app.core.device_crypto import lease_public_key_hex
+from app.modules.sync import operational
+import test_customer_workflow as fixture
+
+
+class OperationalSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.base = fixture.CustomerWorkflowTests()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.client, self.engine = self.base.client, self.base.engine
+        with self.engine.begin() as db:
+            db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
+            db.execute(text("UPDATE org_devices SET installation_instance_id='11111111-1111-4111-8111-111111111111'"))
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
+        env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
+        env.start(); self.addCleanup(env.stop)
+        grant = self.get('/lease')
+        self.assertEqual(grant.status_code, 200, grant.json)
+        self.revision = grant.json['data']['policy_revision']
+
+    def get(self, suffix):
+        return self.client.get('/api/v1/sync/operational' + suffix, headers=self.base.headers)
+
+    def page(self, suffix='bootstrap', query=''):
+        return self.get('/customers/' + suffix + '?policy_revision=' + self.revision + query)
+
+    def test_signed_lease_has_only_current_bound_customer_read_no_write_authority(self):
+        data = self.get('/lease').json['data']
+        prefix, raw, signature = data['read_lease'].split('.')
+        decode = lambda s: base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(lease_public_key_hex())).verify(decode(signature), decode(raw))
+        claims = json.loads(decode(raw))
+        self.assertEqual(prefix, 'read1')
+        self.assertEqual(claims['scope'], dict(tenant_id=7, branch_id=11, device_id=21, user_id=31))
+        self.assertEqual(claims['read_features'], ['customer.view'])
+        self.assertEqual(claims['purpose'], 'offline_business_read')
+        self.assertLessEqual(claims['expires_at'] - claims['issued_at'], 86400)
+        self.assertFalse(data['write_authority'])
+        self.assertNotIn('key', claims)
+        online = self.base.get('/business/capabilities').json['data']
+        self.assertEqual(claims['policy_revision'], online['policy_revision'])
+        self.assertFalse(online['offline_authority'])
+
+    def test_bootstrap_pages_bound_snapshot_cursor_and_full_profiles_without_foreign_records(self):
+        for code in ('A', 'B', 'C'):
+            self.base.create(code)
+        first = self.page(query='&limit=2')
+        self.assertEqual(first.status_code, 200, first.json)
+        data = first.json['data']
+        self.assertTrue(data['has_more'])
+        self.assertEqual(len(data['records']), 2)
+        self.assertEqual(data['source_count'], 3)
+        self.assertEqual(data['records'][0]['record']['phone_e164'], fixture.FIELDS['phone_e164'])
+        continuation = '&after_id=' + str(data['next_after_id']) + '&expected_cursor=' + str(data['server_cursor']) + '&expected_snapshot=' + data['snapshot']
+        last = self.page(query=continuation)
+        self.assertEqual(last.status_code, 200, last.json)
+        self.assertFalse(last.json['data']['has_more'])
+        self.assertEqual(last.json['data']['snapshot'], data['snapshot'])
+        self.base.create('D')
+        self.assertEqual(self.page(query=continuation).status_code, 409)
+        self.assertEqual(self.page(query='&after_id=1').status_code, 400)
+        with patch.object(operational, 'MAX_CUSTOMERS', 1):
+            self.assertEqual(self.page().status_code, 413)
+
+    def test_change_feed_tombstone_replay_and_unlogged_change_digest_mismatch(self):
+        _, cid = self.base.create()
+        first = self.page().json['data']
+        operation = self.base.op('customer_archive', {'customer_id': cid, 'expected_version': 1})
+        self.assertEqual(self.base.post(operation).status_code, 200)
+        result = self.page('pull', '&cursor=' + str(first['server_cursor']))
+        self.assertEqual(result.status_code, 200, result.json)
+        data = result.json['data']
+        self.assertEqual(data['changes'][0]['change_kind'], 'tombstone')
+        self.assertIsNone(data['changes'][0]['record'])
+        self.assertEqual(data['changes'][0]['record_version'], 2)
+        self.assertEqual(data['changes'], self.page('pull', '&cursor=' + str(first['server_cursor'])).json['data']['changes'])
+        self.assertEqual(self.base.post(operation).status_code, 200)
+        self.assertEqual(self.page('pull', '&cursor=' + str(data['next_cursor'])).json['data']['changes'], [])
+        self.assertNotEqual(data['snapshot'], first['snapshot'])
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE mst_customers SET record_version=3 WHERE customer_id=:id"), {'id': cid})
+        changed = self.page('pull', '&cursor=' + str(data['next_cursor'])).json['data']
+        self.assertEqual(changed['changes'], [])
+        self.assertNotEqual(changed['snapshot'], data['snapshot'])
+
+    def test_gap_current_scope_denial_unknown_query_and_late_policy_change_fail_closed(self):
+        self.base.create()
+        with self.engine.begin() as db:
+            db.execute(text('DELETE FROM ops_sync_changes'))
+        self.assertEqual(self.page('pull', '&cursor=0').status_code, 409)
+        for query in ('&tenant_id=8', '&branch_id=12', '&limit=0', '&limit=101', '&cursor=1&cursor=2'):
+            self.assertEqual(self.page('pull', query).status_code, 400)
+        self.assertEqual(self.get('/lease?branch_id=12').status_code, 400)
+        self.assertEqual(self.get('/customers/unsupported').status_code, 404)
+        with self.engine.begin() as db:
+            db.execute(text('INSERT INTO org_branch_feature_overrides VALUES(7,11,7500,0)'))
+        self.assertEqual(self.page().status_code, 403)
+        self.assertEqual(self.get('/lease').status_code, 403)
+
+    def test_staff_grant_deny_revocation_and_lease_expiry_bounds(self):
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_user_branches SET role_code='employee'"))
+        self.assertEqual(self.get('/lease').status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'employee',7500,1)"))
+        self.assertEqual(self.get('/lease').status_code, 200)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'employee',7500,0)"))
+        self.assertEqual(self.get('/lease').status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text('DELETE FROM org_tenant_role_permissions WHERE is_allowed=0'))
+            db.execute(text("UPDATE org_licenses SET valid_until='2020-01-01'"))
+        self.assertEqual(self.get('/lease').status_code, 403)

@@ -97,3 +97,12 @@ def create_offline_lease(actor: dict) -> dict:
         "offline_lease_expires_at": expires.isoformat(),
         "license_expires_at": limit.isoformat(),
     }
+
+
+def sign_business_read_lease(payload: dict) -> str:
+    if payload.get('purpose') != 'offline_business_read' or payload.get('v') != 1:
+        raise ValueError('Invalid read lease purpose')
+    raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
+    signature = Ed25519PrivateKey.from_private_bytes(
+        _hex_key('KALLAH_LEASE_PRIVATE_KEY_HEX')).sign(raw)
+    return 'read1.' + _b64(raw) + '.' + _b64(signature)

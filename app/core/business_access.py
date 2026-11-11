@@ -7,6 +7,20 @@ from app.core import feature_policy
 from app.modules.auth.service import ACTIVE_SESSION_SQL
 
 
+def policy_snapshot(scope, plan, decisions):
+    """One policy identity shared by online visibility and signed local reads."""
+    import hashlib
+    import json
+    features = [{'feature_code': code, 'allowed': d.allowed, 'reason_code': d.reason_code}
+                for code, d in sorted(decisions.items())]
+    identity = dict(tenant_id=scope['tid'], branch_id=scope['bid'],
+                    device_id=scope['did'], user_id=scope['uid'])
+    policy = dict(scope=identity, plan_code=plan['plan_code'], features=features,
+                  policy_version='explicit-grants-v1')
+    revision = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    return identity, features, revision
+
+
 def load_business_policy(db, session):
     scope = {}
     for claim, key in (("tenant_id", "tid"), ("branch_id", "bid"),
