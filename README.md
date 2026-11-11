@@ -8,6 +8,16 @@ license, plan, branch, user and explicit source features are revalidated before
 and after extraction. Scope overrides are rejected. Continuations bind policy
 revision, full content digest and branch cursor; master changes also invalidate
 the digest. No server DDL, seed, entitlement, business mutation or QA flag change.
+Additional domains: cash_sessions and report_sales/report_payments/report_purchases/
+report_expenses/report_items/report_cashbook/report_attendance (20 total).
+Cash transmits reconciled raw headers/entries, not expected balances, and requires
+both cash.view and cash.ledger. Reports transmit a complete bounded canonical
+source envelope with explicit calendar coverage, including for empty results;
+current-date-only coverage applies when reports.date_range is denied. Client
+calculations use these encrypted source records, never server total caches.
+Paid cash Expense links are validated by tenant/branch, paid status/method/time,
+positive exact zero-tax amount and one-to-one debit. Unsupported tax cases remain
+restricted; no expense payment/approval or offline posting authority is enabled.
 Deploy this code before the matching App SQLCipher10 module reader rollout.
 
 # KALLAH API — Safe Publish (Activation + Gated Phase-0/Phase-1 Endpoints)

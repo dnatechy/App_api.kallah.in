@@ -6,12 +6,12 @@ content digest catches even master/Admin changes that lack branch change events.
 import hashlib
 import json
 from decimal import Decimal
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from sqlalchemy import text
 from app.core import business_catalog as catalog
 from app.core.business_access import load_business_policy, policy_snapshot, require_business_read
 from app.core.errors import ApiError
-from app.modules.business_counter import service as counter, expenses, assets, orders
+from app.modules.business_counter import service as counter, expenses, assets, orders, reports
 from app.modules.purchases import service as purchases
 from app.modules.suppliers import directory as suppliers
 from app.modules.suppliers.access import write_transaction
@@ -31,6 +31,9 @@ FEATURES = {
     'returns': ('returns.view',),
     'employees': ('employee.view',),
     'branch_profile': ('branches.view', 'branches.branch_profile'),
+    'cash_sessions': ('cash.view', 'cash.ledger'),
+    **{'report_' + kind: ('reports.view', *features)
+       for kind, features in reports.CONTRACTS.items()},
 }
 
 
@@ -38,7 +41,35 @@ def _dataset(db, scope, domain, engine):
     """Only fixed, authorized public projections, never SELECT-* wire output."""
     params = {**scope, 'bound': MAX_ENTITIES + 1}
     suffix = ' ORDER BY {key} LIMIT :bound'
-    if domain == 'inventory':
+    if domain.startswith('report_'):
+        # Canonical rows only. Totals are recalculated from encrypted SQLite by
+        # the client. Full bounded history supports local calendar filtering.
+        start = datetime(1000, 1, 1) if scope.get('_report_history') else datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+        end = datetime(9999, 1, 1) if scope.get('_report_history') else start + timedelta(days=1)
+        records, _, _ = reports._sources(db, scope, domain[7:], start, end)
+        # Coverage stays explicit even for zero records. No denied historical
+        # rows are transmitted when the effective date-range grant is absent.
+        items = [(1, dict(report_id=1, date_from=start.date().isoformat(),
+                          date_to=(end - timedelta(days=1)).date().isoformat(), records=records))]
+    elif domain == 'cash_sessions':
+        sessions = db.execute(text('SELECT * FROM fin_cash_sessions WHERE tenant_id=:tid AND branch_id=:bid ORDER BY session_id LIMIT :bound'), params).mappings().all()
+        if db.execute(text('SELECT COUNT(*) FROM fin_cash_entries WHERE tenant_id=:tid AND branch_id=:bid'), scope).scalar() > MAX_ENTITIES:
+            raise ApiError(413, 'SYNC_WINDOW_TOO_LARGE', 'Cash ledger exceeds complete generation bound')
+        items = []
+        for row in sessions:
+            counter._cash_summary(db, scope, row)  # source checks, never a stored balance
+            entries = db.execute(text('''SELECT e.cash_entry_id,e.entry_kind,e.direction,e.amount,e.note,
+                e.source_payment_id,p.document_id,d.doc_number FROM fin_cash_entries e
+                LEFT JOIN fin_payments p ON p.payment_id=e.source_payment_id AND p.tenant_id=e.tenant_id AND p.branch_id=e.branch_id
+                LEFT JOIN ops_documents d ON d.document_id=p.document_id AND d.tenant_id=e.tenant_id AND d.branch_id=e.branch_id
+                WHERE e.tenant_id=:tid AND e.branch_id=:bid AND e.session_id=:sid ORDER BY e.cash_entry_id'''), {**scope, 'sid': row['session_id']}).mappings().all()
+            ledger = [dict(entry_id=int(e['cash_entry_id']), kind=e['entry_kind'], direction=e['direction'],
+                amount_paise=counter.finance.paise(e['amount']), note=e['note'], payment_id=e['source_payment_id'],
+                document_id=e['document_id'], document_number=e['doc_number']) for e in entries]
+            items.append((int(row['session_id']), dict(session_id=int(row['session_id']), status=row['session_status'],
+                opening_paise=counter.finance.paise(row['opening_amount']),
+                counted_paise=None if row['counted_close_amount'] is None else counter.finance.paise(row['counted_close_amount']), entries=ledger)))
+    elif domain == 'inventory':
         rows = db.execute(text(catalog.PRODUCT_SQL + suffix.format(key='p.product_id')), params).mappings().all()
         items = [(int(r['product_id']), catalog.projection(db, scope, r, engine)) for r in rows]
     elif domain in ('sales', 'sale_receipts', 'orders', 'order_details', 'returns'):
@@ -124,7 +155,8 @@ def read(session, domain, *, policy_revision=None, after_id='0', limit='100', ex
             identity, _, revision = policy_snapshot(scope, plan, decisions)
             if policy_revision != revision:
                 raise ApiError(409, 'SYNC_POLICY_CHANGED', 'Renew signed authorization before synchronization')
-            return scope, identity, revision
+            history = decisions.get('reports.date_range')
+            return {**scope, '_report_history': bool(history and history.allowed)}, identity, revision
         scope, identity, revision = authorize()
         branch = sync._branch(db, scope, lock=True, engine=engine)
         records, digest = _dataset(db, scope, domain, engine)

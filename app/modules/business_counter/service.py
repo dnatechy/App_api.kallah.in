@@ -73,11 +73,16 @@ def _cash_summary(db, scope, row):
         invalid = finance.paise(entry['amount']) <= 0 or entry['direction'] not in ('in', 'out')
         if entry['entry_kind'] == 'payment':
             invalid |= (entry['source_payment_id'] is None or entry['payment_method'] != 'cash' or
+                        entry.get('source_expense_id') is not None or
                         entry['payment_status'] != 'confirmed' or entry['doc_status'] != 'posted' or
                         entry['payment_direction'] != entry['direction'] or entry['payment_amount'] is None or
                         finance.paise(entry['payment_amount']) != finance.paise(entry['amount']))
+        elif entry['entry_kind'] == 'expense':
+            from .cash_sources import expense_entry_valid
+            invalid |= not expense_entry_valid(db, scope, entry)
         elif entry['entry_kind'] in ('manual_in', 'manual_out'):
             invalid |= (entry['source_payment_id'] is not None or
+                        entry.get('source_expense_id') is not None or
                         entry['direction'] != ('in' if entry['entry_kind'] == 'manual_in' else 'out') or
                         not isinstance(entry['note'], str) or not entry['note'].strip())
         else:

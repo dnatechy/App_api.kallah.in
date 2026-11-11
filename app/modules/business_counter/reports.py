@@ -139,6 +139,9 @@ def _sources(db, scope, kind, start, end):
                           row['payment_method'] == 'cash' and row['payment_status'] == 'confirmed' and
                           row['payment_direction'] == row['direction'] and row['payment_amount'] is not None and
                           paise(row['payment_amount']) == amount and row['doc_type'] == 'sale' and row['doc_status'] == 'posted')
+            elif row['entry_kind'] == 'expense':
+                from .cash_sources import expense_entry_valid
+                valid &= expense_entry_valid(db, scope, row)
             elif row['entry_kind'] in ('manual_in', 'manual_out'):
                 valid &= (row['source_payment_id'] is None and row['source_expense_id'] is None and
                           row['direction'] == ('in' if row['entry_kind'] == 'manual_in' else 'out') and

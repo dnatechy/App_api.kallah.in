@@ -1039,5 +1039,32 @@ class PurchaseMysqlTests(unittest.TestCase):
             self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
 
 
+    def test_zzzzzzzz_retained_cash_expense_sources_and_exact_raw_report_generation(self):
+        with self.engine.begin() as db:
+            for code in ('cash.view','cash.ledger','reports.view','reports.cashbook','reports.date_range'):
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'CashRead',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+            sid=db.execute(text("INSERT INTO fin_cash_sessions(tenant_id,branch_id,opened_by_user_id,opening_amount,counted_close_amount,session_status) VALUES(7,11,31,100,75,'closed')")).lastrowid
+            eid=db.execute(text("""INSERT INTO fin_expenses(tenant_id,branch_id,expense_code,category_code,expense_name,
+                amount,tax_amount,expense_status,paid_method,paid_at,expense_at,created_by_user_id)
+                VALUES(7,11,'NATIVE-PAID-READ','OPS','Disposable paid reference',25,0,'paid','cash',
+                '2026-11-01 10:00:00','2026-11-01 10:00:00',31)""")).lastrowid
+            cid=db.execute(text("""INSERT INTO fin_cash_entries(session_id,tenant_id,branch_id,entry_key,entry_kind,
+                direction,amount,source_expense_id,entered_by_user_id,entry_at)
+                VALUES(:sid,7,11,'native-expense-read','expense','out',25,:eid,31,'2026-11-01 10:00:00')"""),{'sid':sid,'eid':eid}).lastrowid
+        revision=self.client.get('/api/v1/business/capabilities',headers=self.headers).json['data']['policy_revision']
+        feed=self.client.get('/api/v1/sync/operational/entities/cash_sessions?policy_revision='+revision,headers=self.headers)
+        self.assertEqual(feed.status_code,200,feed.json)
+        retained=next(r['record'] for r in feed.json['data']['records'] if r['entity_id']==sid)
+        self.assertNotIn('expected_paise',retained)
+        self.assertEqual(retained['entries'][0]['entry_id'],cid)
+        report=self.client.get('/api/v1/sync/operational/entities/report_cashbook?policy_revision='+revision,headers=self.headers)
+        self.assertEqual(report.status_code,200,report.json)
+        self.assertNotIn('totals',report.json['data']['records'][0]['record'])
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE fin_expenses SET paid_method='upi' WHERE expense_id=:id"),{'id':eid})
+        self.assertEqual(self.client.get('/api/v1/sync/operational/entities/cash_sessions?policy_revision='+revision,headers=self.headers).status_code,409)
+
+
 if __name__ == '__main__':
     unittest.main()
