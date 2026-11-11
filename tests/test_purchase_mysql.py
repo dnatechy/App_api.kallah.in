@@ -1022,6 +1022,19 @@ class PurchaseMysqlTests(unittest.TestCase):
                         tail=self.client.get(url+continuation,headers=self.headers)
                         self.assertEqual(tail.status_code,200,tail.json)
                         self.assertEqual(first['records']+tail.json['data']['records'],data['records'])
+        # Owned disposable schema only: model a host that has not applied the
+        # optional branding migration, then restore the exact table in finally.
+        from app.modules.business_counter.preferences import receipt_footer
+        with self.engine.begin() as db:
+            db.execute(text('RENAME TABLE org_branch_preferences TO qa_saved_branch_preferences'))
+        try:
+            with self.engine.connect() as db:
+                self.assertIsNone(receipt_footer(db, {'tid': 7, 'bid': 11}))
+            result=self.client.get('/api/v1/sync/operational/entities/sale_receipts?policy_revision='+revision,headers=self.headers)
+            self.assertEqual(result.status_code,200,result.json)
+        finally:
+            with self.engine.begin() as db:
+                db.execute(text('RENAME TABLE qa_saved_branch_preferences TO org_branch_preferences'))
         with self.engine.connect() as db:
             self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
 

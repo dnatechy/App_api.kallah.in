@@ -414,9 +414,8 @@ def sale_detail(session, document_id):
         result = _sale_document(db, scope, row, detail=True)
         # Current display footer is separate from the immutable invoice values.
         # Sales receipt access exposes branding, not Admin settings or grants.
-        footer = db.execute(text('SELECT receipt_footer FROM org_branch_preferences WHERE tenant_id=:tid AND branch_id=:bid'),scope).scalar()
-        from .preferences import fields
-        result['current_receipt_footer'] = fields('receipt', {'receipt_footer': footer})['receipt_footer']
+        from .preferences import receipt_footer
+        result['current_receipt_footer'] = receipt_footer(db, scope)
         require_action(db, session, 'sales.receipt_view')
         return {'authorization': authorization, 'document': result}
 

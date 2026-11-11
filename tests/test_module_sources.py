@@ -85,3 +85,31 @@ class ModuleSourcesTests(unittest.TestCase):
             return result
         with patch.object(module_sources, '_dataset', side_effect=change):
             self.assertEqual(self.feed('inventory').status_code, 403)
+
+    def test_receipts_preserve_invoice_when_optional_preferences_migration_is_absent(self):
+        from sqlalchemy import inspect
+        self.assertEqual(self.base.post(self.base.op('cash_open', {'opening_paise': 0})).status_code, 200)
+        self.assertEqual(self.base.post(self.base.sale()).status_code, 200)
+        original = self.feed('sale_receipts').json['data']['records']
+        with self.engine.begin() as db:
+            db.execute(text('DROP TABLE org_branch_preferences'))
+        receipts = self.feed('sale_receipts')
+        self.assertEqual(receipts.status_code, 200, receipts.json)
+        self.assertEqual(receipts.json['data']['records'], original)
+        for record in original:
+            detail = self.base.get('/sales/' + str(record['entity_id']))
+            self.assertEqual(detail.status_code, 200, detail.json)
+            self.assertEqual(detail.json['data']['document'], record['record'])
+            self.assertIsNone(record['record']['current_receipt_footer'])
+        self.assertFalse(inspect(self.engine).has_table('org_branch_preferences'))
+
+    def test_receipt_footer_errors_and_missing_financial_source_still_fail_closed(self):
+        self.assertEqual(self.base.post(self.base.op('cash_open', {'opening_paise': 0})).status_code, 200)
+        self.assertEqual(self.base.post(self.base.sale()).status_code, 200)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_branch_preferences(branch_id,tenant_id,receipt_footer,updated_by_user_id) VALUES(11,7,:footer,31)"), {'footer': 'Invalid\x01footer'})
+        self.assertEqual(self.feed('sale_receipts').status_code, 400)
+        with self.engine.begin() as db:
+            db.execute(text('DROP TABLE org_branch_preferences'))
+            db.execute(text('DROP TABLE ops_document_items'))
+        self.assertEqual(self.feed('sale_receipts').status_code, 500)

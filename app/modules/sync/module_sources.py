@@ -49,9 +49,8 @@ def _dataset(db, scope, domain, engine):
             if kind == 'sale':
                 value = counter._sale_document(db, scope, row, detail=domain == 'sale_receipts')
                 if domain == 'sale_receipts':
-                    from app.modules.business_counter.preferences import fields
-                    footer = db.execute(text('SELECT receipt_footer FROM org_branch_preferences WHERE tenant_id=:tid AND branch_id=:bid'), scope).scalar()
-                    value['current_receipt_footer'] = fields('receipt', {'receipt_footer': footer})['receipt_footer']
+                    from app.modules.business_counter.preferences import receipt_footer
+                    value['current_receipt_footer'] = receipt_footer(db, scope)
                 return value
             if kind == 'order':
                 return orders._projection(db, scope, row, detail=domain == 'order_details')

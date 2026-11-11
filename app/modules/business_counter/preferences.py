@@ -1,6 +1,6 @@
 """Branch display preferences; no tax, payment, licensing or permission policy."""
 import re
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from app.core.business_access import require_business_read
 from app.core.errors import ApiError
 from app.modules.suppliers.access import write_transaction
@@ -12,6 +12,21 @@ SECTIONS = {
     'receipt': ('admin.receipt_template', 'admin.manage', {'receipt_footer': 255}),
 }
 KINDS = {'branch_contact_update': 'contact', 'branch_hours_update': 'hours', 'pos_receipt_update': 'receipt'}
+
+
+def receipt_footer(db, scope):
+    """Optional current branding must not require the display-only migration.
+
+    Older installations have immutable invoices but no preferences table yet.
+    Only that absent optional table means no footer; SQL/data errors still fail.
+    Never create schema or alter the original invoice while reading a receipt.
+    """
+    if not inspect(db).has_table('org_branch_preferences'):
+        return None
+    value = db.execute(text(
+        'SELECT receipt_footer FROM org_branch_preferences WHERE tenant_id=:tid AND branch_id=:bid'
+    ), scope).scalar()
+    return fields('receipt', {'receipt_footer': value})['receipt_footer']
 
 
 def fields(section, raw):
