@@ -925,6 +925,54 @@ class PurchaseMysqlTests(unittest.TestCase):
         tombstone = pull(1, incoming_a['next_cursor'])['changes'][-1]
         self.assertEqual((tombstone['change_kind'], tombstone['record_version'], tombstone['record']), ('tombstone', 3, None))
 
+        # Both licensed devices receive current effective decisions. Revisions
+        # intentionally differ because the signed identity includes device_id.
+        policies = [get('/policy', h) for h in (self.headers, second)]
+        import base64, json
+        def claims(data):
+            raw = data['read_lease'].split('.')[1]
+            return json.loads(base64.urlsafe_b64decode(raw + '=' * (-len(raw) % 4)))
+        self.assertEqual(claims(policies[0])['features'], claims(policies[1])['features'])
+        with self.engine.begin() as db:
+            fid = db.execute(text("SELECT feature_id FROM org_features WHERE feature_code='customer.view'")).scalar_one()
+            db.execute(text('INSERT INTO org_branch_feature_overrides(tenant_id,branch_id,feature_id,is_enabled) VALUES(7,11,:fid,0)'), {'fid':fid})
+        for headers in (self.headers, second):
+            policy = claims(get('/policy', headers))
+            decisions = {r['feature_code']:r['allowed'] for r in policy['features']}
+            self.assertFalse(decisions['customer.view'])
+            self.assertFalse(decisions['customer.manage'])
+            self.assertEqual(self.client.get('/api/v1/sync/operational/lease',headers=headers).status_code,403)
+        with self.engine.begin() as db:
+            db.execute(text('DELETE FROM org_branch_feature_overrides WHERE tenant_id=7 AND branch_id=11 AND feature_id=:fid'), {'fid':fid})
+
+    def test_zzzzzzz_dashboard_canonical_sources_policy_and_cash_reconciliation(self):
+        import hashlib, json
+        codes=('dashboard.view','dashboard.today_sales','dashboard.today_collections','dashboard.today_expenses',
+               'dashboard.week_month_trends','sales.view','sales.history','purchase.view','purchase.history','expense.view','cash.view')
+        with self.engine.begin() as db:
+            for code in codes:
+                db.execute(text("INSERT INTO org_features(feature_code,feature_name,feature_group,min_plan_level) SELECT :code,:code,'DashboardSource',1 WHERE NOT EXISTS(SELECT 1 FROM org_features WHERE feature_code=:code)"),{'code':code})
+                db.execute(text('INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) SELECT 2,feature_id,1 FROM org_features WHERE feature_code=:code ON DUPLICATE KEY UPDATE is_enabled=1'),{'code':code})
+            before=[db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')]
+        revision=self.client.get('/api/v1/sync/operational/policy',headers=self.headers).json['data']['policy_revision']
+        for kind in ('sales','payments','purchases','expenses','cash'):
+            result=self.client.get('/api/v1/sync/operational/dashboard/'+kind+'?policy_revision='+revision,headers=self.headers)
+            self.assertEqual(result.status_code,200,result.json)
+            data=result.json['data']
+            self.assertEqual(len(data['records']),data['source_count'])
+            self.assertNotIn('totals',data)
+            unsigned={k:v for k,v in data.items() if k not in ('snapshot','complete','observed_at')}
+            self.assertEqual(data['snapshot'],hashlib.sha256(json.dumps(unsigned,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest())
+            if kind=='cash':
+                current=self.client.get('/api/v1/cash/sessions?limit=5',headers=self.headers).json['data']['active_session']
+                if current is None:self.assertEqual(data['records'],[])
+                else:
+                    self.assertEqual(data['records'][0]['entry_kind'],'opening')
+                    amount=sum((1 if r['direction']=='in' else -1)*int(r['amount_paise']) for r in data['records'])
+                    self.assertEqual(amount,current['expected_paise'])
+        with self.engine.connect() as db:
+            self.assertEqual([db.execute(text('SELECT COUNT(*) FROM '+table)).scalar() for table in ('ops_documents','fin_payments','fin_cash_entries','inv_stock_movements','ops_sync_operations')],before)
+
 
 if __name__ == '__main__':
     unittest.main()

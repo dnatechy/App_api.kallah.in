@@ -1,3 +1,41 @@
+## 2026-11-11 - Signed effective READ policy and canonical Dashboard sources
+
+GET /sync/operational/policy validates the current licensed session, device,
+tenant/branch, original user and assignment before issuing policy1 Ed25519
+signed bytes. The complete sorted effective catalog includes ALLOW and DENY
+with reason codes and the same device-bound SHA256 revision as online business
+capabilities. It works with zero Customer grants. The current shared Admin
+plan/branch/role/user evaluator remains authoritative; no new commercial grants
+or Admin bypass. A final policy reload rejects changes during issuance.
+Expiry is <=24h and bounded by license/session/refresh/assignment windows.
+The client only consumes a fixed READ/navigation allowlist offline; signed
+sales.post/customer.manage decisions NEVER become disconnected write authority.
+The older Customer-only read1 contract remains compatible and unchanged.
+
+GET /sync/operational/dashboard/{sales,payments,expenses,purchases,cash} requires
+current policy_revision plus Dashboard and each underlying source/module grant.
+It returns complete bounded canonical source records, identity, coverage and
+SHA256, never totals/series or cached /dashboard/analytics response objects.
+Sales/Purchase posted headers, confirmed/pending Sales payment facts and Expense
+reference status rows reuse validated existing source queries. Current Cash
+transmits opening plus ALL reconciled current-session ledger entries; overlapping
+sessions, invalid payment links or oversized generations fail closed. No active
+session is represented only after an authoritative complete read. Client SQLCipher
+computes integer-paise totals/buckets. History-enabled coverage is the last30 UTC
+calendar dates, otherwise Today; older custom periods and stock projections are
+not delivered. Stored DATETIME date semantics remain unconverted. Each generation
+is <=5000 rows and independently scoped/policy-checked before and after its read.
+
+No production SQL/migration/seed/grant or signing-key change is required. Admin
+writes already feed the current evaluator and are reflected at the next full
+policy refresh; no event table or new Admin UI is necessary for this mechanism.
+No server mutation/upload is authorized by this read feed. Existing financial
+server commit-time authorization/idempotency/stock/receipt checks remain unchanged.
+Tests: full Python269 run (261 PASS/8 gated skips), owned MariaDB23/23 including
+two licensed devices receiving branch+parent denies and exact Cash row parity.
+The runner import failure was corrected before executing the successful owned
+schema; no production connection. Exact source/CI pins are in App checkpoint13.
+
 # KALLAH API — Effective business feature authorization implementation contract
 
 ## 2026-11-10 — Customer read revalidation and Branch assignment directory
