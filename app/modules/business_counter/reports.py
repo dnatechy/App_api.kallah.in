@@ -47,12 +47,13 @@ def _date(value):
         raise ApiError(400, 'INVALID_REPORT_PERIOD', 'Invalid report calendar date') from None
 
 
-def _authorize(db, session, kind, custom, contracts):
+def _authorize(db, session, kind, custom, contracts, period_features=('reports.date_range',)):
     scope, authorization = require_business_read(db, session, contracts[kind][0])
     for feature in contracts[kind][1:]:
         require_business_read(db, session, feature)
     if custom:
-        require_business_read(db, session, 'reports.date_range')
+        for feature in period_features:
+            require_business_read(db, session, feature)
     return scope, authorization
 
 
@@ -194,7 +195,8 @@ def _sources(db, scope, kind, start, end):
     return records, totals, event
 
 
-def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0', limit='50', snapshot=None, export_payload=False):
+def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0', limit='50', snapshot=None, export_payload=False,
+          period_features=('reports.date_range',), summarize=None):
     if kind not in contracts:
         raise ApiError(404, 'REPORT_UNAVAILABLE', 'Unsupported source report')
     custom = date_from is not None or date_to is not None
@@ -211,9 +213,9 @@ def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0',
         raise ApiError(400, 'INVALID_REPORT_SNAPSHOT', 'Continuation requires the original report snapshot')
     engine = sync.get_engine()
     with write_transaction(engine) as db:
-        scope, _ = _authorize(db, session, kind, custom, contracts)
+        scope, _ = _authorize(db, session, kind, custom, contracts, period_features)
         sync._branch(db, scope, lock=True, engine=engine)
-        _authorize(db, session, kind, custom, contracts)
+        _authorize(db, session, kind, custom, contracts, period_features)
         records, totals, event = _sources(db, scope, kind, start, after)
         metadata = {'tenant_id': scope['tid'], 'branch_id': scope['bid'], 'kind': kind,
                     'date_from': start.strftime('%Y-%m-%d'), 'date_to': last.strftime('%Y-%m-%d'),
@@ -223,11 +225,15 @@ def _read(session, kind, *, contracts, date_from=None, date_to=None, offset='0',
             raise ApiError(409, 'REPORT_SNAPSHOT_CHANGED', 'Source records changed; refresh the complete report')
         if position > len(records):
             raise ApiError(400, 'INVALID_REPORT_SNAPSHOT', 'Cursor is outside this source snapshot')
-        _, authorization = _authorize(db, session, kind, custom, contracts)
+        _, authorization = _authorize(db, session, kind, custom, contracts, period_features)
+        if summarize is not None:
+            result = summarize(metadata, records, digest, authorization)
+            _authorize(db, session, kind, custom, contracts, period_features)
+            return result
         if export_payload:
             from .report_export import create
             result = create(db, scope, authorization, metadata, records, digest, datetime.now(timezone.utc).isoformat())
-            _authorize(db, session, kind, custom, contracts)
+            _authorize(db, session, kind, custom, contracts, period_features)
             return result
         return {'authorization': authorization, **metadata, 'snapshot': digest,
                 'generated_at_utc': datetime.now(timezone.utc).isoformat(), 'cached': False,

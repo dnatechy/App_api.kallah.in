@@ -170,6 +170,15 @@ def dashboard_source(kind):
     return success(dashboard(g.auth_session, kind))
 
 
+@blueprint.get('/dashboard/analytics/<kind>')
+@require_authentication
+def dashboard_analytics(kind):
+    from .dashboard_analytics import read
+    response = make_response(success(read(g.auth_session, kind, **query('period','date_from','date_to','trend'))))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @blueprint.get('/expenses/<int:expense_id>')
 @require_authentication
 def expense_detail(expense_id):
