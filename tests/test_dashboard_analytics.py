@@ -23,7 +23,7 @@ class DashboardAnalyticsTests(unittest.TestCase):
         self.base.dashboard_features()
         self.engine, self.client, self.headers = self.base.engine, self.base.client, self.base.headers
         with self.engine.begin() as db:
-            db.execute(text("INSERT INTO org_features VALUES(8400,'dashboard.week_month_trends','active',0,2)"))
+            db.execute(text("INSERT INTO org_features(feature_id,feature_code,status,is_system_owner_only,min_plan_level) VALUES(8400,'dashboard.week_month_trends','active',0,2)"))
             db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,8400,1)'))
             # Synthetic source facts; no seed or production connection is used.
             for did, tid, bid, status, date in ((20, 7, 11, 'posted', '2026-11-09 23:59:59'),
