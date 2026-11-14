@@ -27,6 +27,7 @@ class PurchaseReadTests(unittest.TestCase):
                 db.execute(text(ddl))
             db.execute(text("ALTER TABLE org_users ADD COLUMN locked_until DATETIME"))
             db.execute(text("ALTER TABLE org_features ADD COLUMN min_plan_level INT NOT NULL DEFAULT 1"))
+            db.execute(text("ALTER TABLE org_features ADD COLUMN feature_group VARCHAR(80)"))
             db.execute(text("""CREATE TABLE org_branch_feature_overrides(tenant_id BIGINT,
                 branch_id BIGINT,feature_id BIGINT,is_enabled INT,PRIMARY KEY(branch_id,feature_id))"""))
             db.execute(text("""CREATE TABLE org_branch_module_overrides(tenant_id BIGINT,
