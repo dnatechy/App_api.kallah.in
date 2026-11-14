@@ -1,6 +1,6 @@
 """Commercial boundaries and scoped precedence, without production data."""
 import unittest
-from app.core.feature_policy import evaluate, evaluate_catalog
+from app.core.feature_policy import evaluate, evaluate_catalog, module_for_feature, MODULES
 
 
 class FeaturePolicyTests(unittest.TestCase):
@@ -56,6 +56,29 @@ class FeaturePolicyTests(unittest.TestCase):
             min_plan_level=1, is_system_owner_only=1)).allowed)
         self.assertFalse(self.decision(scope_active=False).allowed)
         self.assertFalse(self.decision(roles=set()).allowed)
+
+    def test_entire_module_off_and_restore_without_changing_grants(self):
+        self.assertEqual(len(MODULES), 15)
+        self.assertEqual(module_for_feature({'feature_code': 'license.manage',
+            'feature_group': 'Admin'}), 'admin')
+        self.assertEqual(module_for_feature({'feature_code': 'permissions.edit',
+            'feature_group': 'Admin'}), 'admin')
+        features = [
+            dict(feature_id=1, feature_code='reports.view',
+                 feature_group='Reports & Analytics', status='active',
+                 min_plan_level=1, is_system_owner_only=0),
+            dict(feature_id=2, feature_code='reports.export',
+                 feature_group='Reports & Analytics', status='active',
+                 min_plan_level=1, is_system_owner_only=0)]
+        def check(switch):
+            return evaluate_catalog(features, dict(plan_code='mini', status='active'),
+                {1: 1, 2: 1}, {}, {'owner'}, [],
+                module_overrides=switch, tenant_id=7, branch_id=11, user_id=31)
+        self.assertTrue(check({})['reports.export'].allowed)
+        self.assertEqual(check({'reports': 0})['reports.view'].reason_code, 'MODULE_DISABLED')
+        self.assertEqual(check({'reports': 0})['reports.export'].reason_code, 'MODULE_DISABLED')
+        self.assertTrue(check({'reports': 1})['reports.export'].allowed)
+        self.assertTrue(check({})['reports.export'].allowed)
 
     def test_parent_denial_blocks_an_independently_granted_action(self):
         features = [dict(feature_id=1, feature_code='purchase.view', status='active',

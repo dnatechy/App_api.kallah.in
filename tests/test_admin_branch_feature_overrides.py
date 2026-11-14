@@ -88,6 +88,56 @@ class BranchFeatureOverridesTests(unittest.TestCase):
             body.update(target_id=target_id, expected_revision=before['revision'])
         return self.data(self.request('/approvals', 'POST', body))
 
+    def test_signed_whole_module_switch_preserves_all_feature_rows(self):
+        self.assertTrue(self.effective(1)['101']['allowed'])
+        self.assertTrue(self.effective(2)['101']['allowed'])
+        request = {
+            'idempotency_key': c.uid(), 'resource': 'branch-modules',
+            'operation': 'create', 'reason': 'Whole module QA',
+            'changes': {'tenant_id': '1', 'branch_id': '1',
+                        'module_code': 'sales', 'is_enabled': False},
+        }
+        pending = self.data(self.request('/approvals', 'POST', request))
+        # No SQL mutation before signed phone approval.
+        self.assertTrue(self.effective(1)['101']['allowed'])
+        self.data(self.f.approve(pending))
+        for uid in (201, 202):
+            denied = self.effective(1, uid)
+            for fid in ('100', '101'):
+                self.assertEqual(denied[fid]['reason_code'], 'MODULE_DISABLED')
+        self.assertTrue(self.effective(2)['101']['allowed'])
+        record = self.data(self.request('/branch-modules/1~sales'))
+        self.assertEqual(record['is_enabled'], '0')
+        with self.f.engine.connect() as db:
+            self.assertEqual(len(db.execute(select(m.branch_modules)).all()), 1)
+            self.assertEqual(len(db.execute(select(m.branch_features)).all()), 0)
+            self.assertEqual(len(db.execute(select(m.entitlements)).all()), 3)
+        change = {
+            'idempotency_key': c.uid(), 'resource': 'branch-modules',
+            'operation': 'update', 'target_id': '1~sales',
+            'expected_revision': record['revision'], 'reason': 'Restore module',
+            'changes': {'is_enabled': True},
+        }
+        self.data(self.f.approve(self.data(self.request('/approvals', 'POST', change))))
+        self.assertTrue(self.effective(1)['101']['allowed'])
+        self.assertTrue(self.effective(2)['101']['allowed'])
+        with self.f.engine.connect() as db:
+            self.assertEqual(len(db.execute(select(m.branch_modules)).all()), 1)
+
+    def test_bad_module_code_and_cross_tenant_reference_rejected(self):
+        for module, tenant, code in (
+            ('unknown_module', '1', 'INVALID_MODULE'),
+            ('sales', '42', 'NOT_FOUND'),
+        ):
+            response = self.request('/approvals', 'POST', {
+                'idempotency_key': c.uid(), 'resource': 'branch-modules',
+                'operation': 'create', 'reason': 'Negative QA',
+                'changes': {'tenant_id': tenant, 'branch_id': '1',
+                            'module_code': module, 'is_enabled': False},
+            })
+            self.assertEqual(response.status_code, 400 if module == 'unknown_module' else 409)
+        self.assertEqual(self.effective(1)['101']['allowed'], True)
+
     def test_branch_off_affects_employee_and_owner_but_not_other_branch(self):
         self.assertTrue(self.effective(1)['101']['allowed'])
         self.assertTrue(self.effective(2)['101']['allowed'])
