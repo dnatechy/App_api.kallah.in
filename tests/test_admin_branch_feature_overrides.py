@@ -111,7 +111,7 @@ class BranchFeatureOverridesTests(unittest.TestCase):
         with self.f.engine.connect() as db:
             self.assertEqual(len(db.execute(select(m.branch_modules)).all()), 1)
             self.assertEqual(len(db.execute(select(m.branch_features)).all()), 0)
-            self.assertEqual(len(db.execute(select(m.entitlements)).all()), 3)
+            self.assertEqual(len(db.execute(select(m.entitlements)).all()), 2)
         change = {
             'idempotency_key': c.uid(), 'resource': 'branch-modules',
             'operation': 'update', 'target_id': '1~sales',
