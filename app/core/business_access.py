@@ -60,7 +60,7 @@ def _load_policy(db, scope, sid):
           AND status='active' AND access_from<=UTC_TIMESTAMP()
           AND (access_until IS NULL OR access_until>UTC_TIMESTAMP())"""), scope).mappings())
     roles = {a['role_code'] for a in assignments}
-    features = list(db.execute(text("""SELECT f.feature_id,f.feature_code,f.status,
+    features = list(db.execute(text("""SELECT f.feature_id,f.feature_code,f.feature_group,f.status,
             f.min_plan_level,f.is_system_owner_only,e.is_enabled AS entitlement,
             b.is_enabled AS branch_override
         FROM org_features f
@@ -68,12 +68,17 @@ def _load_policy(db, scope, sid):
         LEFT JOIN org_branch_feature_overrides b ON b.feature_id=f.feature_id
             AND b.tenant_id=:tid AND b.branch_id=:bid
         ORDER BY f.feature_code"""), {**scope, 'pid': row['plan_id']}).mappings())
+    module_overrides = dict(db.execute(text("""
+        SELECT module_code,is_enabled FROM org_branch_module_overrides
+        WHERE tenant_id=:tid AND branch_id=:bid
+    """), scope).all())
     rules = list(db.execute(text("""SELECT tenant_id,branch_id,user_id,role_code,feature_id,is_allowed
         FROM org_tenant_role_permissions WHERE tenant_id=:tid
           AND branch_id IN (0,:bid) AND user_id IN (0,:uid)"""), scope).mappings())
     decisions = feature_policy.evaluate_catalog(features, row,
         {f['feature_id']: f['entitlement'] for f in features},
         {f['feature_id']: f['branch_override'] for f in features}, roles, rules,
+        module_overrides=module_overrides,
         tenant_id=scope['tid'], branch_id=scope['bid'], user_id=scope['uid'])
     row = dict(row)
     row['assignment_expiries'] = [a['access_until'] for a in assignments if a['access_until']]

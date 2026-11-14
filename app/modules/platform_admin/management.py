@@ -51,6 +51,7 @@ features = table('org_features', 'feature_id feature_code feature_name feature_g
 entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
 permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
 branch_features = table('org_branch_feature_overrides', 'tenant_id branch_id feature_id is_enabled created_at updated_at', None)
+branch_modules = table('org_branch_module_overrides', 'tenant_id branch_id module_code is_enabled created_at updated_at', None)
 licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest activation_key_wrapped status valid_from valid_until created_at updated_at', 'license_id')
 devices = table('org_devices', 'device_id tenant_id branch_id license_id install_key_digest platform device_label status activated_at last_verified_at revoked_at activation_claimed_at installation_instance_id updated_at', 'device_id')
 usage = table('org_branch_usage', 'branch_id tenant_id db_used_bytes media_used_bytes media_file_count measured_at updated_at', 'branch_id')
@@ -65,6 +66,7 @@ RESOURCES = {
  'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
  'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
  'branch-features': (branch_features, ('branch_id', 'feature_id'), {'is_enabled'}),
+ 'branch-modules': (branch_modules, ('branch_id', 'module_code'), {'is_enabled'}),
  'licenses': (licenses, 'license_id', {'plan_id', 'plan_code', 'status', 'valid_from', 'valid_until'}),
  'devices': (devices, 'device_id', {'device_label', 'status'}),
  'usage': (usage, 'branch_id', set()),
@@ -146,6 +148,9 @@ def condition(name, target):
         if key == 'role_code':
             if value not in ('manager', 'senior_employee', 'employee'):
                 c.fail('INVALID_INPUT', 400, 'Owner overrides are not supported')
+        elif key == 'module_code':
+            if value not in feature_policy.MODULES:
+                c.fail('INVALID_INPUT', 400, 'Unknown business module')
         else:
             value = number(value, zero=key in ('branch_id', 'user_id') and name == 'permissions')
         clauses.append(tbl.c[key] == value)
@@ -228,7 +233,7 @@ def listing(db, name, params):
         clauses.append(tbl.c.tenant_id.in_(
             select(branches.c.tenant_id).where(
                 branches.c.tenant_status != 'deleted')))
-    if name in ('licenses', 'devices', 'assignments', 'usage', 'branch-features'):
+    if name in ('licenses', 'devices', 'assignments', 'usage', 'branch-features', 'branch-modules'):
         clauses.append(tbl.c.branch_id.in_(select(branches.c.branch_id).where(
             branches.c.branch_status != 'deleted',
             branches.c.tenant_status != 'deleted')))
@@ -260,7 +265,7 @@ def listing(db, name, params):
     if params.get('q'):
         query = str(params['q'])[:100].replace('!', '!!').replace('%', '!%').replace('_', '!_')
         searchable = [col for col in tbl.c if col.name.endswith(('_name', '_code'))
-                      or col.name in ('email', 'device_label', 'role_code', 'feature_group', 'timezone_name', 'platform')]
+                      or col.name in ('email', 'device_label', 'role_code', 'feature_group', 'module_code', 'timezone_name', 'platform')]
         matches = [col.like('%' + query + '%', escape='!') for col in searchable]
         # Exact numeric matches retain BIGINT precision and never interpolate SQL.
         raw_query = str(params['q'])[:100].strip()
@@ -396,6 +401,7 @@ def normalize(name, changes, create=False):
           'devices': {'tenant_id', 'branch_id', 'license_id', 'platform'},
           'permissions': {'tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'},
           'branch-features': {'tenant_id', 'branch_id', 'feature_id'},
+          'branch-modules': {'tenant_id', 'branch_id', 'module_code'},
           'entitlements': {'plan_id', 'feature_id'},
         }.get(name, set())
     if not isinstance(changes, dict) or not changes or set(changes) - allowed:
@@ -622,7 +628,7 @@ def validate(db, name, values, old=None):
                     c.fail('LAST_OWNER', 409,
                            'Assign a different branch owner before archiving this user.')
         return merged
-    if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions', 'branch-features'):
+    if name in ('branches', 'users', 'assignments', 'licenses', 'devices', 'permissions', 'branch-features', 'branch-modules'):
         required(merged, 'tenant_id')
         tenant = locked(db, branches, branches.c.tenant_id == merged['tenant_id'])
         if tenant['tenant_status'] == 'deleted':
@@ -773,6 +779,16 @@ def validate(db, name, values, old=None):
                 device_limit_error(plan, lic, count + int(old.get('status') == 'active'))
         if old.get('revoked_at') and merged.get('status') != 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked device needs a separately reviewed recovery procedure')
+    if name == 'branch-modules':
+        required(merged, 'tenant_id', 'branch_id', 'module_code', 'is_enabled')
+        if merged['module_code'] not in feature_policy.MODULES:
+            c.fail('INVALID_MODULE', 400, 'Unknown business module')
+        if not old:
+            duplicate = db.execute(select(branch_modules.c.module_code).where(
+                branch_modules.c.branch_id == merged['branch_id'],
+                branch_modules.c.module_code == merged['module_code']).with_for_update()).first()
+            if duplicate:
+                c.fail('ALREADY_EXISTS', 409, 'Branch module setting already exists; refresh and update')
     if name in ('permissions', 'entitlements', 'branch-features'):
         required(merged, 'feature_id')
         feature = locked(db, features, features.c.feature_id == merged['feature_id'])
@@ -1243,6 +1259,10 @@ def effective_permissions(db, params):
         branch_features.c.feature_id, branch_features.c.is_enabled
     ).where(branch_features.c.tenant_id == branch['tenant_id'],
             branch_features.c.branch_id == bid)).all())
+    module_switches = dict(db.execute(select(
+        branch_modules.c.module_code, branch_modules.c.is_enabled
+    ).where(branch_modules.c.tenant_id == branch['tenant_id'],
+            branch_modules.c.branch_id == bid)).all())
     overrides = list(db.execute(select(permissions).where(
         permissions.c.tenant_id == branch['tenant_id'],
         permissions.c.branch_id.in_([0, bid]),
@@ -1250,7 +1270,8 @@ def effective_permissions(db, params):
     result = []
     catalog = list(db.execute(select(features).order_by(features.c.feature_id)).mappings())
     decisions = feature_policy.evaluate_catalog(catalog, plan, explicit, branch_switches,
-        roles, overrides, tenant_id=branch['tenant_id'], branch_id=bid,
+        roles, overrides, module_overrides=module_switches,
+        tenant_id=branch['tenant_id'], branch_id=bid,
         user_id=user_id, scope_active=scope_active)
     for feature in catalog:
         decision = decisions[feature['feature_code']]

@@ -11,6 +11,30 @@ MODULES = frozenset(('dashboard', 'sales', 'purchase', 'supplier', 'customer',
     'inventory', 'cash', 'assets', 'admin', 'expense', 'returns', 'employee',
     'orders', 'branches', 'reports'))
 
+# The catalog has 15 feature groups. Admin deliberately includes license.*
+# and permissions.* as well as admin.*; prefix-only gates would miss them.
+MODULE_GROUPS = {
+    'Dashboard': 'dashboard', 'Sales & Billing': 'sales',
+    'Purchase': 'purchase', 'Supplier': 'supplier',
+    'Customer': 'customer', 'Inventory & Stock': 'inventory',
+    'Cash Handling': 'cash', 'Asset & Maintenance': 'assets',
+    'Admin': 'admin', 'Expense': 'expense',
+    'Returns & Refunds': 'returns', 'Employee Management': 'employee',
+    'Orders Management': 'orders', 'Branch Management': 'branches',
+    'Reports & Analytics': 'reports',
+}
+
+
+def module_for_feature(feature):
+    """Map canonical feature groups; tolerate pre-existing synthetic code prefixes."""
+    module = MODULE_GROUPS.get(feature.get('feature_group'))
+    if module:
+        return module
+    prefix = (feature.get('feature_code') or '').split('.', 1)[0]
+    if prefix in ('license', 'permissions'):
+        return 'admin'
+    return prefix if prefix in MODULES else None
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -40,7 +64,7 @@ def plan_feature_enabled(feature, plan, entitlement):
 
 
 def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
-             tenant_id, branch_id, user_id, scope_active=True):
+             tenant_id, branch_id, user_id, scope_active=True, module_override=None):
     """Plan -> branch -> current role/user; equal-priority denials win.
 
     Only rules for the exact tenant, current branch or tenant scope, current
@@ -59,6 +83,8 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
         return Decision(False, 'PLAN_TIER_DENIED', 'Feature is outside the licensed plan tier')
     if not enabled(entitlement):
         return Decision(False, 'PLAN_ENTITLEMENT_REQUIRED', 'An explicit enabled plan entitlement is required')
+    if module_override is not None and not enabled(module_override):
+        return Decision(False, 'MODULE_DISABLED', 'Entire business module disabled for this branch')
     if branch_override is not None and not enabled(branch_override):
         return Decision(False, 'BRANCH_DISABLED', 'Feature disabled for this branch')
     if 'owner' in roles:
@@ -84,9 +110,12 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
                     'Authoritative scoped rule (deny wins at equal priority)')
 
 
-def evaluate_catalog(features, plan, entitlements, branch_overrides, roles, rules, **scope):
+def evaluate_catalog(features, plan, entitlements, branch_overrides, roles, rules,
+                     module_overrides=None, **scope):
+    module_overrides = module_overrides or {}
     decisions = {f['feature_code']: evaluate(f, plan, entitlements.get(f['feature_id']),
-        branch_overrides.get(f['feature_id']), roles, rules, **scope) for f in features}
+        branch_overrides.get(f['feature_id']), roles, rules,
+        module_override=module_overrides.get(module_for_feature(f)), **scope) for f in features}
     # An action or alternate deep link cannot bypass its disabled module view.
     for code, decision in list(decisions.items()):
         module = code.split('.', 1)[0]
