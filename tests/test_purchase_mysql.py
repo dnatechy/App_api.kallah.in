@@ -127,6 +127,7 @@ class PurchaseMysqlTests(unittest.TestCase):
             db.execute(text("UPDATE org_plan_entitlements SET is_enabled=1"))
             db.execute(text('DELETE FROM org_tenant_role_permissions'))
             db.execute(text('DELETE FROM org_branch_feature_overrides'))
+            db.execute(text('DELETE FROM org_branch_module_overrides'))
             db.execute(text('UPDATE org_features SET min_plan_level=1'))
 
     def get(self, suffix=''):
@@ -189,6 +190,33 @@ class PurchaseMysqlTests(unittest.TestCase):
                 db.execute(text("""INSERT INTO org_tenant_role_permissions(tenant_id,branch_id,user_id,role_code,feature_id,is_allowed)
                     SELECT 7,11,31,:role,feature_id,1 FROM org_features WHERE feature_code='purchase.view'"""),{'role':role})
             self.assertEqual(self.get().status_code,200)
+
+    def test_module_off_blocks_all_purchase_reads_and_restore_preserves_grants(self):
+        original = self.client.get('/api/v1/business/capabilities', headers=self.headers)
+        self.assertEqual(original.status_code, 200, original.json)
+        first_revision = original.json['data']['policy_revision']
+        self.assertEqual(self.get('/2').status_code, 200)
+        with self.engine.begin() as db:
+            db.execute(text("""INSERT INTO org_branch_module_overrides(
+                tenant_id,branch_id,module_code,is_enabled)
+                VALUES(7,11,'purchase',0)"""))
+        self.assertEqual(self.get('/2').status_code, 403)
+        snapshot = self.client.get('/api/v1/business/capabilities', headers=self.headers)
+        self.assertEqual(snapshot.status_code, 200, snapshot.json)
+        entry = next(f for f in snapshot.json['data']['features']
+                     if f['feature_code'] == 'purchase.view')
+        self.assertEqual((entry['allowed'], entry['reason_code']),
+                         (False, 'MODULE_DISABLED'))
+        self.assertNotEqual(first_revision, snapshot.json['data']['policy_revision'])
+        with self.engine.begin() as db:
+            db.execute(text("""UPDATE org_branch_module_overrides
+                SET is_enabled=1 WHERE branch_id=11 AND module_code='purchase'"""))
+        self.assertEqual(self.get('/2').status_code, 200)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("""SELECT is_enabled
+                FROM org_plan_entitlements WHERE plan_id=2 AND
+                feature_id=(SELECT feature_id FROM org_features
+                    WHERE feature_code='purchase.view')""")).scalar_one(), 1)
 
     def test_branch_owner_tier_and_visibility_snapshot(self):
         with self.engine.begin() as db:
