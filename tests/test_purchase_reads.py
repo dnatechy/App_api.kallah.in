@@ -29,6 +29,9 @@ class PurchaseReadTests(unittest.TestCase):
             db.execute(text("ALTER TABLE org_features ADD COLUMN min_plan_level INT NOT NULL DEFAULT 1"))
             db.execute(text("""CREATE TABLE org_branch_feature_overrides(tenant_id BIGINT,
                 branch_id BIGINT,feature_id BIGINT,is_enabled INT,PRIMARY KEY(branch_id,feature_id))"""))
+            db.execute(text("""CREATE TABLE org_branch_module_overrides(tenant_id BIGINT,
+                branch_id BIGINT,module_code VARCHAR(24),is_enabled INT,
+                PRIMARY KEY(branch_id,module_code))"""))
             db.execute(text("""CREATE TABLE org_tenant_role_permissions(tenant_id BIGINT,
                 branch_id BIGINT,user_id BIGINT,role_code VARCHAR(24),feature_id BIGINT,is_allowed INT)"""))
             for column in ("item_discount_amount DECIMAL(14,2) DEFAULT 0", "bill_discount_amount DECIMAL(14,2) DEFAULT 0",
