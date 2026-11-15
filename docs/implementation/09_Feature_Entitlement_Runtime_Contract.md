@@ -1,3 +1,13 @@
+# Current addition — 2026-11-15 · Dev_v02 offline module shell
+
+The original `policy1` contract below remains the 24-hour/session-bounded lease used by Dev_v01. Dev_v02 uses the additive `policy2` contract documented in [10_Device_Offline_Policy_V2.md](10_Device_Offline_Policy_V2.md). Do not extend or change policy1 expiry: the Dev_v01 verifier intentionally rejects longer leases.
+
+The device activation and `/devices/status` responses now include `installation_key_revision`, a SHA-256 fingerprint derived from the existing `org_devices.install_key_digest`. Admin's existing signed installation-key rotation changes that digest; Dev_v02 compares the returned revision after reconnect and locks when it differs. No schema or Admin application change is required.
+
+The API changes and tests are committed on Publish. The Publish CI run for the implementation commit completed successfully (API test job). Hosted deployment and live environment flags are separate operator actions; source CI is not proof of hosted state.
+
+---
+
 ## 2026-11-11 - Signed effective READ policy and canonical Dashboard sources
 
 GET /sync/operational/policy validates the current licensed session, device,
