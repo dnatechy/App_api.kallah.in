@@ -31,4 +31,5 @@ def capabilities():
     identity, features, revision = policy_snapshot(scope, plan, decisions)
     return success({**identity, 'scope': identity, 'plan_code': plan['plan_code'],
                     'policy_revision': revision, 'features': features,
-                    'valid_until': expiry.isoformat(), 'offline_authority': False})
+                    'valid_until': expiry.isoformat(), 'offline_authority': False,
+                    'sales_document_number_version': 1})

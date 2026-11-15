@@ -352,23 +352,35 @@ class PurchaseMysqlTests(unittest.TestCase):
             product = get('/inventory/catalog?product_id=10')['products'][0]
             line = dict(product_id=10, quantity='1', unit_price_paise=product['selling_price_paise'],
                         balance_version=product['balance_version'], product_version=product['record_version'])
-            payload = dict(customer_id=None, lines=[line], session_id=cash['session_id'], expected_snapshot=cash['snapshot'])
+            from datetime import datetime
+            capabilities = get('/business/capabilities')
+            self.assertEqual(capabilities['sales_document_number_version'], 1)
+            prefix = str(capabilities['device_id']) + '-S-' + datetime.now().strftime('%d%m%y') + '-'
+            payload = dict(customer_id=None, lines=[line], session_id=cash['session_id'], expected_snapshot=cash['snapshot'],
+                           sale_number=prefix + f'{sequence % 1000:03}')
             first, other = operation('sale_cash', payload), operation('sale_cash', payload)
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(post, [first, other]))
             self.assertEqual(sorted(r.status_code for r in results), [200, 409], [r.json for r in results])
             winner = first if results[0].status_code == 200 else other
             self.assertTrue(post(winner).json['data']['replayed'])
+            document = get('/sales/' + str(post(winner).json['data']['entity_id']))['document']
+            self.assertEqual(document['number'], payload['sale_number'])
+            self.assertEqual((document['status'], document['payments'][0]['status']), ('posted', 'confirmed'))
             current = get('/cash/sessions')['active_session']
             self.assertEqual(current['expected_paise'], 5000 + product['selling_price_paise'])
             updated = get('/inventory/catalog?product_id=10')['products'][0]
             self.assertEqual(updated['balance_version'], product['balance_version'] + 1)
             from decimal import Decimal
             self.assertEqual(Decimal(updated['on_hand_quantity']), Decimal(product['on_hand_quantity']) - 1)
-            pending = operation('sale_upi_pending', {'customer_id': None, 'lines': [{**line, 'balance_version': updated['balance_version']}]})
+            pending = operation('sale_upi_pending', {'customer_id': None, 'lines': [{**line, 'balance_version': updated['balance_version']}],
+                                                    'sale_number': prefix + f'{sequence % 1000:03}'})
             response = post(pending)
             self.assertEqual(response.status_code, 200, response.json)
             self.assertEqual(response.json['data']['status'], 'upi_pending')
+            duplicate = post(operation('sale_upi_pending', pending['payload']))
+            self.assertEqual(duplicate.status_code, 409, duplicate.json)
+            self.assertEqual(duplicate.json['error']['code'], 'SALE_NUMBER_CONFLICT')
             self.assertEqual(get('/cash/sessions')['active_session']['expected_paise'], current['expected_paise'])
             self.assertEqual(get('/inventory/catalog?product_id=10')['products'][0]['balance_version'], updated['balance_version'])
             ledger = get('/cash/sessions/' + str(cash['session_id']) + '/entries')

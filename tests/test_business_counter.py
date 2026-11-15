@@ -236,6 +236,40 @@ class CounterTests(unittest.TestCase):
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements WHERE movement_type='sale_out'")).scalar(), 0)
         self.assertEqual(self.post(self.op('sale_upi_confirm', {'document_id': doc})).status_code, 400)
 
+    def test_device_sale_number_is_exact_idempotent_and_rejects_collision_without_writes(self):
+        from datetime import datetime
+        prefix = '21-S-' + datetime.now().strftime('%d%m%y') + '-'
+        with self.engine.connect() as db:
+            before_sales = db.execute(text("SELECT COUNT(*) FROM ops_documents WHERE doc_type='sale'")).scalar_one()
+            before_payments = db.execute(text('SELECT COUNT(*) FROM fin_payments')).scalar_one()
+        operation = self.sale(pending=True)
+        operation['payload']['sale_number'] = prefix + '000'
+        response = self.post(operation)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json['data']['status'], 'upi_pending')
+        again = self.post(operation)
+        self.assertEqual(again.status_code, 200, again.json)
+        self.assertEqual(again.json['data']['entity_id'], response.json['data']['entity_id'])
+        receipt = self.get('/sales/' + str(response.json['data']['entity_id']))
+        self.assertEqual(receipt.json['data']['document']['number'], prefix + '000')
+        collision = self.sale(pending=True)
+        collision['payload']['sale_number'] = prefix + '000'
+        denied = self.post(collision)
+        self.assertEqual(denied.status_code, 409, denied.json)
+        self.assertEqual(denied.json['error']['code'], 'SALE_NUMBER_CONFLICT')
+        for invalid in ('22-S-151126-001', '21-S-310226-001', '21-S-151126-1000', None, 123):
+            bad = self.sale(pending=True)
+            bad['payload']['sale_number'] = invalid
+            result = self.post(bad)
+            self.assertEqual(result.status_code, 400, (invalid, result.json))
+        with self.engine.begin() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents WHERE doc_type='sale'")).scalar(), before_sales + 1)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM fin_payments')).scalar(), before_payments + 1)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements WHERE movement_type='sale_out'")).scalar(), 0)
+        next_bill = self.sale(pending=True)
+        next_bill['payload']['sale_number'] = prefix + '001'
+        self.assertEqual(self.post(next_bill).status_code, 200)
+
     def test_stale_cash_stock_price_insufficient_stock_scope_and_current_grants(self):
         self.assertEqual(self.post(self.op('cash_open', {'opening_paise': 5000})).status_code, 200)
         op = self.sale()

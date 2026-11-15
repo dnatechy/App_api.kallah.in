@@ -5,6 +5,7 @@ versions and immutable posted documents are shared across all commercial plans.
 """
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 
 from sqlalchemy import text
@@ -185,9 +186,31 @@ def _branch_product(db, scope, kind, payload):
     return pid, expected + 1
 
 
+def _sale_number(db, scope, payload, opid):
+    # Legacy clients retain their original immutable UUID document numbers.
+    number = payload.get('sale_number')
+    if 'sale_number' not in payload:
+        return 'S-' + opid
+    match = re.fullmatch(r'([1-9][0-9]{0,15})-S-([0-9]{6})-([0-9]{3})', number) if isinstance(number, str) else None
+    if match is None or match[1] != str(scope['did']):
+        raise ApiError(400, 'INVALID_SALE_NUMBER', 'Sales number must belong to the authenticated device')
+    try:
+        datetime.strptime(match[2], '%d%m%y')
+    except ValueError as error:
+        raise ApiError(400, 'INVALID_SALE_NUMBER', 'Invalid Sales number date') from error
+    # post() already holds this branch's write lock; a second operation cannot
+    # steal a reserved number. Retries return the original receipt before here.
+    if db.execute(text("SELECT document_id FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND doc_type='sale' AND doc_number=:number"),
+                  {**scope, 'number': number}).first():
+        raise ApiError(409, 'SALE_NUMBER_CONFLICT', 'Sales number is already recorded; review the existing receipt')
+    return number
+
+
 def _sale(db, scope, session, opid, kind, payload, engine):
     pending = kind == 'sale_upi_pending'
     expected_keys = {'lines', 'customer_id'} | (set() if pending else {'session_id', 'expected_snapshot'})
+    if 'sale_number' in payload:
+        expected_keys.add('sale_number')
     if set(payload) != expected_keys or not isinstance(payload['lines'], list) or not 1 <= len(payload['lines']) <= 100:
         raise ApiError(400, 'INVALID_DOCUMENT', 'Exact sale fields and 1 to 100 lines required')
     customer = payload['customer_id']
@@ -225,11 +248,12 @@ def _sale(db, scope, session, opid, kind, payload, engine):
         lines.append((pid, qty, price, amount, current, version, before - qty))
     if total <= 0:
         raise ApiError(400, 'INVALID_AMOUNT', 'Sale total must be positive')
+    number = _sale_number(db, scope, payload, opid)
     stamp = datetime.now(timezone.utc).replace(tzinfo=None)
     doc = db.execute(text("""INSERT INTO ops_documents(tenant_id,branch_id,doc_type,doc_number,request_key,
         doc_status,customer_id,created_by_user_id,document_note,subtotal_amount,grand_total_amount,document_at,posted_at)
         VALUES(:tid,:bid,'sale',:number,:key,:status,:customer,:uid,:note,:total,:total,:stamp,:posted)"""),
-        {**scope, 'number': 'S-' + opid, 'key': 'sale:' + opid, 'status': 'draft' if pending else 'posted',
+        {**scope, 'number': number, 'key': 'sale:' + opid, 'status': 'draft' if pending else 'posted',
          'customer': customer, 'note': 'UPI pending trusted provider verification' if pending else 'Cash received; zero tax/discount',
          'total': finance.money(total), 'stamp': stamp, 'posted': None if pending else stamp}).lastrowid
     events = []

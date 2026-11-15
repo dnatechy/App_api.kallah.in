@@ -1,3 +1,21 @@
+## Device-scoped Sales numbering (2026-11-15)
+
+Business capabilities advertise `sales_document_number_version: 1` as protocol
+support, never authorization. Normal Sales optionally accept `sale_number`:
+`<authenticated numeric device ID>-S-DDMMYY-000` (three digit daily suffix).
+The App reserves this with its immutable encrypted SQLite outbox before delivery.
+The API validates the device/date/shape and rejects an already-used branch Sales
+number with `SALE_NUMBER_CONFLICT`, under the existing branch transaction lock.
+UUID operation ID, request hash, original actor and receipt replay stay unchanged.
+Legacy requests and already committed numbers remain valid and are not rewritten.
+
+Cash remains posted + confirmed atomically with stock/payment/cash entries.
+UPI remains pending/draft until trusted provider confirmation; numbering does not
+authorize confirmation, credit, refunds or editing posted invoices. No DDL,
+production data/grants or deployment changes. Validation: Python 285 run / 8
+skips; owned disposable MariaDB 26/26 PASS (including concurrent Cash, numbering,
+replay/collision and pending UPI integrity). Physical-device acceptance is separate.
+
 ## Normal encrypted module entity feeds (2026-11-11)
 
 GET /api/v1/sync/operational/entities/<domain> serves bounded100-row pages of
