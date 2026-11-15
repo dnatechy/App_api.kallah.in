@@ -2,7 +2,18 @@
 
 **Added:** 2026-11-15  
 **API branch:** `Publish`  
-**Client:** `App_Kallah:Dev_v02`
+**Clients:** `App_Kallah:Dev_v02`; negotiated schema11 rollout on `App_Kallah:Dev_v01`
+
+## Dev_v01 negotiated rollout (2026-11-15)
+
+Authenticated business capabilities now advertises `offline_read_policy_version: 2`.
+Updated Dev_v01 uses that field to select policy-v2, retaining policy1 behavior on
+older hosting. Advertisement is compatibility metadata, not a grant. The signed
+policy is still required, and all direct API reads/writes reauthorize normally.
+App schema11 projects readable scoped feature/module decisions while retaining
+the original signature as authority. Its old financial outboxes and receipt-first
+delivery are preserved; the final43 relational migration is not complete. No new
+production grants, data changes, server DDL or deployment are implied.
 
 ## Why this is additive
 

@@ -63,6 +63,29 @@ class OperationalSyncTests(unittest.TestCase):
         online = self.base.get('/business/capabilities').json['data']
         self.assertEqual(claims['policy_revision'], online['policy_revision'])
         self.assertFalse(online['offline_authority'])
+        self.assertEqual(online['offline_read_policy_version'], 2)
+
+    def test_policy2_negotiation_does_not_bypass_admin_deny_or_assignment_revocation(self):
+        first = self.get('/policy-v2')
+        self.assertEqual(first.status_code, 200, first.json)
+        before = first.json['data']['policy_revision']
+        with self.engine.begin() as db:
+            db.execute(text('INSERT INTO org_branch_feature_overrides VALUES(7,11,7500,0)'))
+        changed = self.get('/policy-v2')
+        self.assertEqual(changed.status_code, 200, changed.json)
+        data = changed.json['data']
+        self.assertNotEqual(data['policy_revision'], before)
+        self.assertFalse(data['write_authority'])
+        raw = data['read_lease'].split('.')[1]
+        claims = json.loads(base64.urlsafe_b64decode(raw + '=' * (-len(raw) % 4)))
+        decisions = {row['feature_code']: row['allowed'] for row in claims['features']}
+        self.assertFalse(decisions['customer.view'])
+        self.assertFalse(decisions['customer.manage'])
+        self.assertEqual(self.page().status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_user_branches SET status='revoked'"))
+        self.assertEqual(self.get('/policy-v2').status_code, 403)
+        self.assertEqual(self.base.get('/business/capabilities').status_code, 403)
 
     def test_full_policy_delivers_denies_without_customer_access_and_tracks_admin_changes(self):
         first = self.get('/policy')

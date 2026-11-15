@@ -32,4 +32,7 @@ def capabilities():
     return success({**identity, 'scope': identity, 'plan_code': plan['plan_code'],
                     'policy_revision': revision, 'features': features,
                     'valid_until': expiry.isoformat(), 'offline_authority': False,
+                    # Wire negotiation only. The separately signed policy2
+                    # grants cached reads, never server posting or upload.
+                    'offline_read_policy_version': 2,
                     'sales_document_number_version': 1})
