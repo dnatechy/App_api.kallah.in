@@ -71,17 +71,13 @@ def lease(session, *, full_policy=False, long_offline=False):
         if full_policy:
             if not long_offline:
                 payload['purpose'] = 'offline_effective_policy'
+                payload['v'] = 1
             payload['features'] = features
             payload['policy_version'] = 'explicit-grants-v1'
-            if not long_offline:
-                payload['v'] = 1
-            else:
-                payload['v'] = 2
-        else:
-            payload['read_features'] = ['customer.view']
             current_scope, current_plan, current_decisions = load_business_policy(db, session)
             current_revision = policy_snapshot(current_scope, current_plan, current_decisions)[2]
         else:
+            payload['read_features'] = ['customer.view']
             current_revision = _authorize(db, session)[3]
         if current_revision != revision:
             raise ApiError(409, 'SYNC_POLICY_CHANGED', 'Permissions changed while issuing local read authorization')
