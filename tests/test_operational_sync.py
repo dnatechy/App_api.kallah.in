@@ -115,6 +115,45 @@ class OperationalSyncTests(unittest.TestCase):
         with patch.object(operational, 'load_business_policy', side_effect=change):
             self.assertEqual(self.get('/policy').status_code, 409)
 
+
+    def test_policy_v2_is_signed_and_offline_until_license_or_assignment_expiry(self):
+        legacy = self.get('/policy')
+        current = self.get('/policy-v2')
+        self.assertEqual(legacy.status_code, 200, legacy.json)
+        self.assertEqual(current.status_code, 200, current.json)
+
+        def verified(response, expected_prefix, expected_version, expected_purpose):
+            token = response.json['data']['read_lease']
+            prefix, raw, signature = token.split('.')
+            decode = lambda s: base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(lease_public_key_hex())).verify(
+                decode(signature), decode(raw)
+            )
+            self.assertEqual(prefix, expected_prefix)
+            claims = json.loads(decode(raw))
+            self.assertEqual(claims['v'], expected_version)
+            self.assertEqual(claims['purpose'], expected_purpose)
+            return claims
+
+        v1 = verified(legacy, 'policy1', 1, 'offline_effective_policy')
+        v2 = verified(current, 'policy2', 2, 'offline_effective_policy_v2')
+        self.assertLessEqual(v1['expires_at'] - v1['issued_at'], 86400)
+        self.assertGreater(v2['expires_at'] - v2['issued_at'], 86400)
+        self.assertEqual(v1['policy_revision'], v2['policy_revision'])
+        self.assertEqual(v1['features'], v2['features'])
+        self.assertFalse(current.json['data']['write_authority'])
+
+        with self.engine.begin() as db:
+            db.execute(text(
+                "UPDATE org_user_branches SET access_until='2098-01-01 00:00:00'"
+            ))
+        bounded = verified(self.get('/policy-v2'), 'policy2', 2,
+                           'offline_effective_policy_v2')
+        self.assertLessEqual(
+            bounded['expires_at'],
+            int(datetime(2098, 1, 1, tzinfo=timezone.utc).timestamp()),
+        )
+
     def test_bootstrap_pages_bound_snapshot_cursor_and_full_profiles_without_foreign_records(self):
         for code in ('A', 'B', 'C'):
             self.base.create(code)

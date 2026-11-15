@@ -29,7 +29,7 @@ def _utc(value):
     return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
 
 
-def lease(session, *, full_policy=False):
+def lease(session, *, full_policy=False, long_offline=False):
     with write_transaction(sync.get_engine()) as db:
         # Policy refresh must work even when Customer (or every module) is denied.
         # Current session/device/license/assignment validation remains mandatory.
@@ -48,20 +48,37 @@ def lease(session, *, full_policy=False):
         if plan['license_valid_until'] is None:
             raise ApiError(403, 'READ_LEASE_UNAVAILABLE', 'A finite license expiry is required')
         license_expiry = _utc(plan['license_valid_until'])
-        expiry = min([now + timedelta(hours=24), license_expiry,
-                      _utc(plan['session_expires_at']), _utc(plan['refresh_expires_at'])]
-                     + [_utc(v) for v in plan['assignment_expiries']])
+        if long_offline:
+            if not full_policy:
+                raise ApiError(400, 'INVALID_READ_LEASE', 'Long offline authority requires a full policy')
+            # The signed local shell remains usable while disconnected, until
+            # the licensed term or this user's branch assignment ends. Server
+            # revocation is enforced immediately on the next successful check.
+            expiry = min([license_expiry]
+                         + [_utc(v) for v in plan['assignment_expiries']])
+        else:
+            expiry = min([now + timedelta(hours=24), license_expiry,
+                          _utc(plan['session_expires_at']), _utc(plan['refresh_expires_at'])]
+                         + [_utc(v) for v in plan['assignment_expiries']])
         if int(expiry.timestamp()) <= int(now.timestamp()):
             raise ApiError(403, 'READ_LEASE_EXPIRED', 'Offline read authorization expired')
-        payload = dict(v=1, purpose='offline_business_read', scope=identity, instance_id=instance,
-                       plan_code=plan['plan_code'], policy_revision=revision, read_features=['customer.view'],
+        payload = dict(v=2 if long_offline else 1,
+                       purpose='offline_effective_policy_v2' if long_offline else 'offline_business_read',
+                       scope=identity, instance_id=instance,
+                       plan_code=plan['plan_code'], policy_revision=revision,
                        issued_at=int(now.timestamp()), expires_at=int(expiry.timestamp()),
                        license_expires_at=int(license_expiry.timestamp()))
         if full_policy:
-            payload['purpose'] = 'offline_effective_policy'
+            if not long_offline:
+                payload['purpose'] = 'offline_effective_policy'
             payload['features'] = features
             payload['policy_version'] = 'explicit-grants-v1'
-            del payload['read_features']
+            if not long_offline:
+                payload['v'] = 1
+            else:
+                payload['v'] = 2
+        else:
+            payload['read_features'] = ['customer.view']
             current_scope, current_plan, current_decisions = load_business_policy(db, session)
             current_revision = policy_snapshot(current_scope, current_plan, current_decisions)[2]
         else:

@@ -83,6 +83,7 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
             "branch_id": 20,
             "license_id": 30,
             "platform": "android",
+            "install_key_digest": bytes.fromhex("11" * 32),
             "device_status": "active",
             "revoked_at": None,
             "activation_claimed_at": self.now - timedelta(minutes=1),
@@ -140,6 +141,12 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
         self.assertEqual(response["branch_name"], "Main Counter")
         self.assertEqual(response["plan"], "diamond")
         self.assertEqual(response["sqlite_key_hex"], self.key.hex())
+        self.assertEqual(
+            response["installation_key_revision"],
+            __import__("hashlib").sha256(
+                b"kallah-install-key-revision-v1:" + self.actor["install_key_digest"]
+            ).hexdigest(),
+        )
 
         claim_sql, args = next(
             (q, p) for q, p in self.db.queries
@@ -209,6 +216,12 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
             })
         self.assertEqual(status["tenant_name"], "Kavitha Tea Shop - Updated")
         self.assertEqual(status["branch_name"], "Evening Counter")
+        self.assertEqual(
+            status["installation_key_revision"],
+            __import__("hashlib").sha256(
+                b"kallah-install-key-revision-v1:" + self.actor["install_key_digest"]
+            ).hexdigest(),
+        )
         self.assertEqual((status["tenant_id"], status["branch_id"]), (11, 20))
         sql, args = next(
             (q, p) for q, p in self.db.queries
@@ -217,6 +230,32 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
         self.assertIn("t.tenant_name,t.branch_name", sql)
         self.assertIn("d.tenant_id=:tid AND d.branch_id=:bid", sql)
         self.assertEqual(args, {"did": 42, "tid": 11, "bid": 20})
+
+
+    def test_installation_key_rotation_changes_revision_for_same_device(self):
+        def read_status():
+            with (
+                patch.object(service.auth, "require_test_mode"),
+                patch.object(service, "get_engine", return_value=self.engine),
+                patch.object(service, "create_offline_lease", return_value={
+                    "offline_lease": "synthetic-lease",
+                    "offline_lease_expires_at": "2099-01-01T00:00:00+00:00",
+                }),
+            ):
+                return service.get_status({
+                    "device_id": 42, "tenant_id": 11, "branch_id": 20,
+                })
+
+        first = read_status()
+        self.actor["install_key_digest"] = bytes.fromhex("22" * 32)
+        second = read_status()
+        self.assertEqual(first["device_id"], second["device_id"])
+        self.assertEqual(first["tenant_id"], second["tenant_id"])
+        self.assertEqual(first["branch_id"], second["branch_id"])
+        self.assertNotEqual(
+            first["installation_key_revision"],
+            second["installation_key_revision"],
+        )
 
     def test_other_branch_or_revoked_device_cannot_retrieve_names(self):
         with (

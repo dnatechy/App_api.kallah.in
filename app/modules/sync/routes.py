@@ -20,6 +20,19 @@ def operational_effective_policy():
     return response
 
 
+@blueprint.get('/sync/operational/policy-v2')
+@require_authentication
+def operational_effective_policy_v2():
+    from . import operational
+    from app.modules.business_counter.routes import query
+    query()
+    response = make_response(success(
+        operational.lease(g.auth_session, full_policy=True, long_offline=True)
+    ))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @blueprint.get('/sync/operational/lease')
 @require_authentication
 def operational_read_lease():

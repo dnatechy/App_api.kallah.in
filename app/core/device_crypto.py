@@ -100,11 +100,17 @@ def create_offline_lease(actor: dict) -> dict:
 
 
 def sign_business_read_lease(payload: dict) -> str:
+    version = payload.get('v')
     purpose = payload.get('purpose')
-    if purpose not in ('offline_business_read', 'offline_effective_policy') or payload.get('v') != 1:
-        raise ValueError('Invalid read lease purpose')
+    prefixes = {
+        (1, 'offline_business_read'): 'read1.',
+        (1, 'offline_effective_policy'): 'policy1.',
+        (2, 'offline_effective_policy_v2'): 'policy2.',
+    }
+    prefix = prefixes.get((version, purpose))
+    if prefix is None:
+        raise ValueError('Invalid read lease purpose or version')
     raw = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
     signature = Ed25519PrivateKey.from_private_bytes(
         _hex_key('KALLAH_LEASE_PRIVATE_KEY_HEX')).sign(raw)
-    prefix = 'policy1.' if purpose == 'offline_effective_policy' else 'read1.'
     return prefix + _b64(raw) + '.' + _b64(signature)
