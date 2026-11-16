@@ -34,12 +34,12 @@ uploads/
 *.p12
 *.pfx
 *.sql
-!tests/fixtures/business_policy.sql
-!tests/fixtures/assets.sql
-!tests/fixtures/staff.sql
+!.ai/tests/fixtures/business_policy.sql
+!.ai/tests/fixtures/assets.sql
+!.ai/tests/fixtures/staff.sql
 *.sql.gz
-!SQL/pilot/device_qa_license_forward_REVIEW_ONLY.sql
-!SQL/pilot/device_qa_license_rollback_REVIEW_ONLY.sql
+!.ai/database/pilot/device_qa_license_forward_REVIEW_ONLY.sql
+!.ai/database/pilot/device_qa_license_rollback_REVIEW_ONLY.sql
 .secrets/
 backups/
 
@@ -50,9 +50,20 @@ backups/
 .DS_Store
 Thumbs.db
 
-# Development-only assets should not be deployed to this hosting branch.
+# Local editor and developer entry points
 .vscode/
-.ai/
-docs/
 Scripts/windows/
 dev_server.py
+
+!.ai/database/staging/*.sql
+!.ai/tests/fixtures/*.sql
+
+
+# Approved developer workspace layout (local outputs/private copies never tracked)
+/.ai/artifacts/
+/.ai/private/
+/.ai/cache/
+/.ai/environments/
+/.ai/worktrees/
+/.ai/**/__pycache__/
+/.ai/**/*.pyc
