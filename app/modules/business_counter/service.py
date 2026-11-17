@@ -31,6 +31,7 @@ FEATURES = {
     'cash_out': ('cash.cash_out',),
     'sale_cash': ('sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
     'sale_upi_pending': ('sales.create', 'sales.post'),
+    'sale_metadata_update': ('sales.post', 'sales.draft_edit'),
     'customer_create': ('customer.manage',),
     'customer_update': ('customer.manage',),
     'customer_archive': ('customer.manage',),
@@ -282,6 +283,51 @@ def _sale(db, scope, session, opid, kind, payload, engine):
     return doc, events
 
 
+def _sale_metadata_update(db, scope, session, payload):
+    """Correct nonfinancial Sale information in place, preserving immutable facts.
+
+    Never mutate document identity, date, items, stock, payment, cash or total.
+    Version-checked under the same branch lock as posting.
+    """
+    if set(payload) != {'document_id', 'expected_version', 'customer_id', 'note'}:
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Exact sale correction fields required')
+    document_id = sync._positive(payload['document_id'], 'document_id')
+    expected = sync._positive(payload['expected_version'], 'expected_version')
+    note = payload['note']
+    if not isinstance(note, str) or len(note) > 255 or any(ord(c) < 32 and c not in '\\n\\t' for c in note):
+        raise ApiError(400, 'INVALID_DOCUMENT', 'A safe Sale note up to 255 characters is required')
+    customer = payload['customer_id']
+    if customer is not None:
+        require_action(db, session, 'sales.customer_attach')
+        require_action(db, session, 'customer.view')
+        customer = sync._positive(customer, 'customer_id')
+        if not db.execute(text("""
+            SELECT customer_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
+              AND customer_id=:cid AND status='active'
+        """), {**scope, 'cid': customer}).first():
+            raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Active branch customer required')
+    row = db.execute(text("""
+        SELECT document_id,record_version,customer_id,document_note,doc_status
+        FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+          AND document_id=:doc AND doc_type='sale'
+    """), {**scope, 'doc': document_id}).mappings().first()
+    if row is None:
+        raise ApiError(404, 'SALE_NOT_FOUND', 'Sale does not belong to this branch')
+    if int(row['record_version']) != expected:
+        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed on another device; refresh before editing')
+    if row['doc_status'] not in ('draft', 'posted'):
+        raise ApiError(409, 'SALE_NOT_EDITABLE', 'This sale status is not editable')
+    if row['customer_id'] == customer and (row['document_note'] or '') == note:
+        raise ApiError(409, 'SALE_UNCHANGED', 'No Sale details were changed')
+    db.execute(text("""
+        UPDATE ops_documents SET customer_id=:cid,document_note=:note,
+          record_version=record_version+1,updated_at=UTC_TIMESTAMP()
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+          AND record_version=:expected AND doc_type='sale'
+    """), {**scope, 'doc': document_id, 'expected': expected, 'cid': customer, 'note': note})
+    return document_id, expected + 1
+
+
 def post(session, operation):
     if not isinstance(operation, dict) or set(operation) != {'operation_id', 'local_sequence', 'actor_user_id', 'kind', 'payload'}:
         raise ApiError(400, 'INVALID_OPERATION', 'Exact counter operation fields required')
@@ -307,7 +353,10 @@ def post(session, operation):
             return _receipt(db, scope, opid)
         if sync._row(db, sync.SEQUENCE_SQL, args):
             raise ApiError(409, 'SEQUENCE_CONFLICT', 'Device sequence already used')
-        if kind.startswith('customer_'):
+        if kind == 'sale_metadata_update':
+            entity, version = _sale_metadata_update(db, scope, session, payload)
+            entity_type, events = 'sale_document', []
+        elif kind.startswith('customer_'):
             from .customer import change
             entity, version = change(db, scope, kind, payload, engine)
             entity_type, events = 'customer', []
@@ -372,7 +421,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')):
+    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')) or kind == 'sale_metadata_update':
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     sale_document_id = None
