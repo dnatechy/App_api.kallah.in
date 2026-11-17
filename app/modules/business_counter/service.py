@@ -298,14 +298,7 @@ def _sale_metadata_update(db, scope, session, payload):
         raise ApiError(400, 'INVALID_DOCUMENT', 'A safe Sale note up to 255 characters is required')
     customer = payload['customer_id']
     if customer is not None:
-        require_action(db, session, 'sales.customer_attach')
-        require_action(db, session, 'customer.view')
         customer = sync._positive(customer, 'customer_id')
-        if not db.execute(text("""
-            SELECT customer_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
-              AND customer_id=:cid AND status='active'
-        """), {**scope, 'cid': customer}).first():
-            raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Active branch customer required')
     row = db.execute(text("""
         SELECT document_id,record_version,customer_id,document_note,doc_status
         FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
@@ -319,6 +312,14 @@ def _sale_metadata_update(db, scope, session, payload):
         raise ApiError(409, 'SALE_NOT_EDITABLE', 'This sale status is not editable')
     if row['customer_id'] == customer and (row['document_note'] or '') == note:
         raise ApiError(409, 'SALE_UNCHANGED', 'No Sale details were changed')
+    if row['customer_id'] != customer:
+        require_action(db, session, 'sales.customer_attach')
+        require_action(db, session, 'customer.view')
+        if customer is not None and not db.execute(text("""
+            SELECT customer_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
+              AND customer_id=:cid AND status='active'
+        """), {**scope, 'cid': customer}).first():
+            raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Active branch customer required')
     db.execute(text("""
         UPDATE ops_documents SET customer_id=:cid,document_note=:note,
           record_version=record_version+1,updated_at=UTC_TIMESTAMP()
