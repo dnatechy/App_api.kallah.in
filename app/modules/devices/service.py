@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import json
 import re
 import secrets
 from datetime import datetime, timezone, timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from werkzeug.security import check_password_hash
 
 from app.core.database import get_engine
+from app.core.config import required
 from app.core.errors import ApiError
 from app.core.device_schema import has_device_replacement
 from app.core.device_crypto import (
@@ -68,14 +72,52 @@ JOIN org_user_branches ub ON ub.user_id=u.user_id
  AND ub.tenant_id=d.tenant_id AND ub.branch_id=d.branch_id
 WHERE d.install_key_digest=:install_digest
   AND l.activation_key_digest=:license_digest
-  AND ub.status='active' AND ub.role_code='owner'
+  AND ub.status='active' AND ub.role_code IN ('owner','manager','senior_employee','employee')
   AND ub.access_from<=UTC_TIMESTAMP()
   AND (ub.access_until IS NULL OR ub.access_until>UTC_TIMESTAMP())
 ORDER BY ub.access_from DESC LIMIT 1 FOR UPDATE
 """)
 
 
-def activate(data: dict):
+def _confirmation_serializer():
+    return URLSafeTimedSerializer(required('APP_SECRET_KEY'), salt='kallah-activation-confirm-v1')
+
+
+def _confirmation_binding(data, actor):
+    # A server-keyed digest; never put raw passwords, keys or password hashes in
+    # the short-lived confirmation token. Recheck all current grants on commit.
+    identity = {k: actor[k] for k in ('tenant_id','branch_id','license_id','user_id','password_hash')}
+    identity.update(email=data['email'].strip().lower(), password=data['password'],
+        activation=normalize_key(data.get('activation_key')).hex(),
+        installation=normalize_key(data.get('installation_key')).hex(),
+        instance=str(UUID(str(data.get('installation_instance_id')))),
+        request=str(UUID(str(data.get('activation_request_id')))))
+    return hmac.new(required('APP_SECRET_KEY').encode(),
+                    json.dumps(identity, sort_keys=True, separators=(',', ':')).encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def _confirmed_reconfiguration(data, actor):
+    if data.get('confirm_reconfigure') is not True:
+        return False
+    token = data.get('confirmation_token')
+    try:
+        if not isinstance(token, str) or len(token) > 4096:
+            raise ValueError()
+        claims = _confirmation_serializer().loads(token, max_age=300)
+        retry = (actor['installation_instance_id'] == data.get('installation_instance_id')
+                 and actor['activation_request_id'] == data.get('activation_request_id'))
+        if (claims.get('purpose') != 'activation_reconfigure'
+                or not hmac.compare_digest(str(claims.get('binding', '')), _confirmation_binding(data, actor))
+                or (claims.get('target_device_id') != actor['device_id'] and not retry)):
+            raise ValueError()
+    except (BadSignature, SignatureExpired, ValueError, TypeError, AttributeError):
+        raise ApiError(409, 'ACTIVATION_CONFIRMATION_EXPIRED',
+                       'Verify the four sign-in details again before confirming local data replacement')
+    return True
+
+
+def activate(data: dict, *, check_only=False):
     auth.require_test_mode()
     if not isinstance(data, dict):
         raise ApiError(400, "INVALID_JSON", "JSON object required")
@@ -134,15 +176,6 @@ def activate(data: dict):
         else:
             outcome = None
         if outcome is None:
-            # Reject foreign keys *before* creating a device claim, session, or
-            # SQLite key. Password has already been verified; no ID enumeration.
-            if (registered_device_id is not None
-                and actor["device_id"] != registered_device_id):
-                raise ApiError(
-                    409, "DEVICE_REGISTRATION_MISMATCH",
-                    "These keys belong to another registered device. "
-                    "Use this installation's original keys or request authorized recovery.",
-                )
             if (actor["tenant_status"] != "active" or actor["branch_status"] != "active"
                 or actor["device_status"] != "active" or actor["revoked_at"]
                 or actor["license_status"] != "active"):
@@ -156,6 +189,53 @@ def activate(data: dict):
             if actor["platform"] != platform:
                 raise ApiError(403, "PLATFORM_MISMATCH", "Device platform differs from registration")
 
+            if check_only:
+                return {
+                    'validated': True, 'device_id': actor['device_id'],
+                    'tenant_id': actor['tenant_id'], 'branch_id': actor['branch_id'],
+                    'user_id': actor['user_id'], 'role_code': actor['role_code'],
+                    'requires_reconfiguration': actor['activation_claimed_at'] is not None and (
+                        actor['installation_instance_id'] != instance_id or
+                        actor['activation_request_id'] != request_id),
+                    'confirmation_token': _confirmation_serializer().dumps({
+                        'purpose': 'activation_reconfigure', 'target_device_id': actor['device_id'],
+                        'binding': _confirmation_binding(data, actor),
+                    }),
+                }
+            confirmed = _confirmed_reconfiguration(data, actor)
+            # Reject foreign keys *before* creating a device claim, session, or
+            # SQLite key. Password has already been verified; no ID enumeration.
+            if (registered_device_id is not None
+                and actor["device_id"] != registered_device_id and not confirmed):
+                raise ApiError(
+                    409, "DEVICE_REGISTRATION_MISMATCH",
+                    "These keys belong to another registered device. "
+                    "Use this installation's original keys or request authorized recovery.",
+                )
+            reconfigured_from = None
+            if (confirmed and actor['activation_claimed_at'] is not None and (
+                    actor['installation_instance_id'] != instance_id or
+                    actor['activation_request_id'] != request_id)):
+                reconfigured_from = actor['device_id']
+                # Preserve the old registration and fixed encryption key. A
+                # confirmed reinstall/transfer receives its own registration/key.
+                db.execute(text("""UPDATE org_devices SET status='revoked',revoked_at=:now,
+                    updated_at=:now,install_key_digest=:retired WHERE device_id=:did"""),
+                    dict(now=now, retired=secrets.token_bytes(32), did=reconfigured_from))
+                db.execute(text("""UPDATE org_auth_sessions SET revoked_at=:now
+                    WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid
+                      AND revoked_at IS NULL"""), dict(now=now, did=reconfigured_from,
+                        tid=actor['tenant_id'], bid=actor['branch_id']))
+                created = db.execute(text("""INSERT INTO org_devices
+                    (tenant_id,branch_id,license_id,install_key_digest,platform,device_label,
+                     status,activated_at,updated_at) VALUES
+                    (:tid,:bid,:lid,:digest,:platform,'Confirmed device setup','active',:now,:now)"""),
+                    dict(tid=actor['tenant_id'],bid=actor['branch_id'],lid=actor['license_id'],
+                         digest=install_digest,platform=platform,now=now))
+                actor['device_id'] = created.lastrowid
+                actor['activation_claimed_at'] = None
+                actor['installation_instance_id'] = None
+                actor['activation_request_id'] = None
             claimed = actor["activation_claimed_at"]
             if claimed is not None:
                 if (actor["installation_instance_id"] != instance_id
@@ -221,7 +301,7 @@ def activate(data: dict):
                 actor["activation_claimed_at"] = now
                 actor["installation_instance_id"] = instance_id
 
-            include_key = claimed is None or claimed >= now - timedelta(minutes=10)
+            include_key = confirmed or claimed is None or claimed >= now - timedelta(minutes=10)
             prior = db.execute(text("""
               SELECT wrapped_key,key_fingerprint FROM org_device_sqlite_keys
               WHERE device_id=:did FOR UPDATE
@@ -265,7 +345,13 @@ def activate(data: dict):
               UPDATE org_users SET failed_logins=0,locked_until=NULL
               WHERE user_id=:uid
             """),{"uid":actor["user_id"]})
+            if reconfigured_from is not None and has_device_replacement(db):
+                db.execute(text('UPDATE org_devices SET replaces_device_id=:source WHERE device_id=:did'),
+                           dict(source=reconfigured_from, did=actor['device_id']))
             result = {
+                'user_id': actor['user_id'], 'role_code': actor['role_code'],
+                'reconfiguration_confirmed': confirmed,
+                'reconfigured_from_device_id': reconfigured_from,
                 "activated": True,"device_id":actor["device_id"],
                 "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
                 "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],

@@ -39,6 +39,10 @@ class Rows:
     def scalar_one(self):
         return self.result.scalar_one()
 
+    @property
+    def lastrowid(self):
+        return self.result.lastrowid
+
 
 class Engine:
     def __init__(self, engine):
@@ -206,4 +210,53 @@ class DeviceReplacementTests(unittest.TestCase):
         self.assertEqual(b['device_id'], 2)
         self.assertNotEqual(bytes.fromhex(b['sqlite_key_hex']), self.old_key)
         self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+
+    def test_employee_four_credentials_preview_and_confirmed_reenrolment(self):
+        with self.f.engine.begin() as db:
+            db.execute(update(m.assignments).values(role_code='employee'))
+        payload = {**self.payload('ABCD-EFGH-JKLM-NPQR'), 'registered_device_id': 999}
+        preview = devices.activate(payload, check_only=True)
+        self.assertTrue(preview['validated'])
+        self.assertEqual(preview['role_code'], 'employee')
+        self.assertNotIn('sqlite_key_hex', preview)
+        self.assertNotIn('access_token', preview)
+        self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+        approved = {**payload, 'confirm_reconfigure': True,
+                    'confirmation_token': preview['confirmation_token']}
+        result = devices.activate(approved)
+        self.assertTrue(result['reconfiguration_confirmed'])
+        self.assertEqual(result['reconfigured_from_device_id'], 1)
+        self.assertNotEqual(result['device_id'], 1)
+        self.assertNotEqual(bytes.fromhex(result['sqlite_key_hex']), self.old_key)
+        self.assertEqual(result['role_code'], 'employee')
+        with self.assertRaises(ApiError):
+            auth.authenticate_access_token(self.access)
+        retry = devices.activate(approved)
+        self.assertEqual(retry['device_id'], result['device_id'])
+        self.assertEqual(retry['sqlite_key_hex'], result['sqlite_key_hex'])
+        with self.f.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT key_fingerprint FROM org_device_sqlite_keys WHERE device_id=1')).scalar_one(), key_fingerprint(self.old_key))
+
+    def test_confirmation_tampering_and_missing_consent_never_rebind(self):
+        payload = {**self.payload('ABCD-EFGH-JKLM-NPQR'), 'registered_device_id': 999}
+        preview = devices.activate(payload, check_only=True)
+        for change in ({}, {'confirm_reconfigure': True},
+                       {'confirm_reconfigure': True, 'confirmation_token': preview['confirmation_token'] + 'x'},
+                       {'confirm_reconfigure': True, 'confirmation_token': preview['confirmation_token'],
+                        'installation_instance_id': str(uuid4())}):
+            with self.subTest(fields=list(change)):
+                with self.assertRaises(ApiError):
+                    devices.activate({**payload, **change})
+                self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+
+    def test_confirmed_reenrolment_late_key_failure_restores_old_binding_and_sessions(self):
+        payload = self.payload('ABCD-EFGH-JKLM-NPQR')
+        preview = devices.activate(payload, check_only=True)
+        with patch.object(devices, 'wrap_device_key', side_effect=RuntimeError('synthetic failure')):
+            with self.assertRaises(RuntimeError):
+                devices.activate({**payload, 'confirm_reconfigure': True,
+                                  'confirmation_token': preview['confirmation_token']})
+        self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+        with self.f.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_devices')).scalar_one(), 1)
 

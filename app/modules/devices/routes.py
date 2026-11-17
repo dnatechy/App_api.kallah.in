@@ -16,6 +16,14 @@ def activate():
     return success(service.activate(body))
 
 
+@blueprint.post("/devices/activation-check")
+def activation_check():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.activate(body, check_only=True))
+
+
 @blueprint.get("/devices/status")
 @require_authentication
 def status():
