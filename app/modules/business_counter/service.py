@@ -356,13 +356,15 @@ def _sale_cancel_pending(db, scope, payload):
         raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
                        'Posted or paid sales require an audited refund/reversal, not Delete')
     payments = db.execute(text("""
-        SELECT payment_id,payment_method,payment_status,direction
+        SELECT payment_id,payment_method,payment_status,direction,
+               provider_name,payment_reference,confirmed_at
         FROM fin_payments WHERE tenant_id=:tid AND branch_id=:bid
           AND document_id=:doc
     """), args).mappings().all()
-    if not payments or any(
+    if len(payments) != 1 or any(
         p['payment_method'] != 'upi' or p['payment_status'] != 'pending'
-        or p['direction'] != 'in' for p in payments
+        or p['direction'] != 'in' or p['provider_name'] or p['payment_reference']
+        or p['confirmed_at'] is not None for p in payments
     ):
         raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
                        'Only unconfirmed pending UPI drafts can be cancelled')
