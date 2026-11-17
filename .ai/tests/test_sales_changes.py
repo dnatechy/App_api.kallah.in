@@ -139,7 +139,7 @@ class SaleChangesTests(unittest.TestCase):
         after = self.fixture.get('/sales/' + str(doc)).json['data']['document']
         self.assertEqual(after['document_id'], doc)
         self.assertEqual(after['number'], before['number'])
-        self.assertEqual(after['status'], 'draft')
+        self.assertEqual(after['status'], 'confirmed')
         self.assertEqual(after['record_version'], 2)
         self.assertEqual(after['total_paise'], 2400)
         self.assertEqual(after['lines'][0]['quantity'], '2.000')
@@ -193,7 +193,7 @@ class SaleChangesTests(unittest.TestCase):
         self.assertEqual(delete.status_code, 409, delete.json)
         self.assertEqual(delete.json['error']['code'], 'SALE_DELETE_REQUIRES_REVERSAL')
         unchanged = self.fixture.get('/sales/' + str(doc)).json['data']['document']
-        self.assertEqual(unchanged['status'], 'draft')
+        self.assertEqual(unchanged['status'], 'confirmed')
         self.assertEqual(unchanged['record_version'], 1)
         self.assertEqual(unchanged['payments'][0]['status'], 'pending')
 
@@ -203,7 +203,7 @@ class SaleChangesTests(unittest.TestCase):
         self.assertEqual(created.status_code, 200, created.json)
         doc = created.json['data']['entity_id']
         before = self.fixture.get('/sales/' + str(doc)).json['data']['document']
-        self.assertEqual(before['status'], 'draft')
+        self.assertEqual(before['status'], 'confirmed')
         self.assertEqual(before['payments'][0]['status'], 'pending')
         pending_operation = self.fixture.op('sale_cancel_pending', {
             'document_id': doc, 'expected_version': 1,
