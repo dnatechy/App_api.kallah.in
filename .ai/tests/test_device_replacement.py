@@ -260,3 +260,36 @@ class DeviceReplacementTests(unittest.TestCase):
         with self.f.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_devices')).scalar_one(), 1)
 
+    def test_activation_preview_rejects_bad_credentials_without_claim_or_session(self):
+        payload = self.payload('ABCD-EFGH-JKLM-NPQR')
+        for changes in ({'password': 'wrong'},
+                        {'activation_key': 'WXYZ-ABCD-EFGH-JKLM'},
+                        {'installation_key': 'WXYZ-ABCD-EFGH-JKLM'}):
+            with self.subTest(fields=list(changes)):
+                with self.assertRaises(ApiError) as denied:
+                    devices.activate({**payload, **changes}, check_only=True)
+                self.assertEqual(denied.exception.code, 'INVALID_ACTIVATION')
+        with self.f.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_devices')).scalar_one(), 1)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_auth_sessions')).scalar_one(), 1)
+            self.assertEqual(db.execute(text('SELECT failed_logins FROM org_users WHERE user_id=1')).scalar_one(), 1)
+        self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+
+    def test_confirmation_expiry_and_assignment_revocation_retain_previous_device(self):
+        payload = self.payload('ABCD-EFGH-JKLM-NPQR')
+        preview = devices.activate(payload, check_only=True)
+        confirmed = {**payload, 'confirm_reconfigure': True,
+                     'confirmation_token': preview['confirmation_token']}
+        with patch('itsdangerous.timed.time.time', return_value=__import__('time').time() + 301):
+            with self.assertRaises(ApiError) as expired:
+                devices.activate(confirmed)
+        self.assertEqual(expired.exception.code, 'ACTIVATION_CONFIRMATION_EXPIRED')
+        with self.f.engine.begin() as db:
+            db.execute(update(m.assignments).values(status='inactive'))
+        with self.assertRaises(ApiError) as revoked:
+            devices.activate(confirmed)
+        self.assertEqual(revoked.exception.code, 'INVALID_ACTIVATION')
+        with self.f.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT status FROM org_devices WHERE device_id=1')).scalar_one(), 'active')
+            self.assertEqual(db.execute(text('SELECT revoked_at FROM org_auth_sessions')).scalar_one(), None)
+

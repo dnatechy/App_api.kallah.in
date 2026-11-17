@@ -1,5 +1,34 @@
 # Reviewed device replacement and Owner restrictions
 
+## 17 November: explicit user-confirmed setup (new approved alternative)
+
+The user approved four-input verification (assigned user email/password, branch
+license key and device key), followed by an App Yes/No prompt before replacing
+old local data. This is distinct from the signed Admin Replace Device operation.
+`POST /devices/activation-check` validates credentials/lifecycle without claiming,
+creating sessions or disclosing encryption keys. Its five-minute token binds the
+scope/user/current password and all four inputs/request IDs using a server-keyed
+HMAC; plaintext credentials/hashes do not enter the token. Actual activation
+requires `confirm_reconfigure:true` plus that token, and repeats all checks.
+Assigned staff can activate with their actual role; existing action permissions
+still decide what they can do. No Owner impersonation or feature grant occurs.
+
+For a claimed foreign installation, one transaction revokes its sessions and
+retires its device key digest, creates a fresh registration/key, enforces the
+license cap and creates the actual user's session. Old SQLCipher keys and server
+business rows are preserved. Failures roll back; same-request retries reuse the
+new registration/key. The optional replaces_device_id link is populated only
+when available, so this flow needs no new production SQL. The Admin operation
+described below retains its own migration/signature prerequisite.
+
+App must ask explicitly about losing unsynced local bills/drafts/images/settings,
+honor No without an activation request, verify the destination and signed lease,
+persist its new secure record/reset checkpoint, then clear only its owned local
+data. Restart resumes that checkpoint before allowing reads/writes. An offline
+old device learns revocation on reconnection or through existing lease expiry;
+instant remote logout while disconnected is not claimed. Source is implemented,
+not evidence of hosting deployment or physical two-device acceptance.
+
 Implementation source only; no hosting deployment, production SQL, grant update,
 phone activation/reset or existing key mutation was performed by this task.
 

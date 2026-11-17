@@ -1,3 +1,30 @@
+## 2026-11-17 - User-approved four-input activation and confirmed re-enrolment
+
+Application source 4c3a9d7 (observed origin/Publish) adds credential-only preview
+POST /devices/activation-check and explicit confirmation on /devices/activate.
+Active assigned Owner/Manager/Senior Employee/Employee can activate; the resulting
+session retains the actual role. No role/feature/plan grants are manufactured.
+Preview claims no installation and returns no session/key. Five-minute HMAC-bound
+tokens require the same four inputs and request IDs. Actual commit revalidates
+the active scope/license/platform and cap. Confirmed foreign claimed installation
+is retired atomically with sessions, then replaced by an independent registration
+and SQLCipher key; its server data/key history is retained. Unconfirmed foreign
+activation still fails. Same-request replay reuses the new identity/key.
+App alone asks Yes/No and resets its old local data after validating the signed
+response and durably retaining a reset checkpoint. This self-re-enrolment flow
+does not require the optional replaces_device_id column; Admin's separate signed
+replacement operation still does. No production SQL, hosting deployment, real
+activation or device data deletion was performed.
+
+Final API regression304 total:296 PASS /8 disposable-DB class skips, no failures;
+confirmed replacement focused10 PASS. Actual SQLite fixture checks rollback,
+session revocation, preserved old key, Employee role, idempotent replay, tampering,
+expired confirmation, failed-password counters and revoked branch assignment.
+The old Owner-only SQL assertion now verifies the exact approved role allowlist
+plus active tenant/branch assignment and assignment dates. App full764 PASS /22
+existing skips; analyzer clean. Native MariaDB and physical post-update UAT pending.
+Ignored logs: .ai/artifacts/logs/activation-consent-release.log. No agent push/deploy.
+
 ## 2026-11-17 - Existing device reads survive optional replacement schema rollout
 
 Connected Admin screen showed a fetch error plus misleading 0 server records.
