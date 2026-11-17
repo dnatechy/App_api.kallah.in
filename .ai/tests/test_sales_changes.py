@@ -125,7 +125,18 @@ class SaleChangesTests(unittest.TestCase):
                 WHERE feature_id=(SELECT feature_id FROM org_features
                                   WHERE feature_code='sales.receipt_view')
             """))
-        self.assertEqual(self.feed(self.watermark()).status_code, 403)
+        scoped = self.feed(self.watermark())
+        self.assertEqual(scoped.status_code, 200, scoped.json)
+        self.assertFalse(scoped.json['data']['receipt_access'])
+        self.assertEqual(scoped.json['data']['changes'], [])
+        posted = self.fixture.post(self.fixture.sale(pending=True))
+        self.assertEqual(posted.status_code, 200, posted.json)
+        summary = self.feed(self.watermark() - 1)
+        self.assertEqual(summary.status_code, 200, summary.json)
+        self.assertEqual(len(summary.json['data']['changes']), 1)
+        self.assertIsNone(summary.json['data']['changes'][0]['receipt'])
+        self.assertNotIn('lines', summary.json['data']['changes'][0]['summary']['record'])
+
 
 
 if __name__ == '__main__':
