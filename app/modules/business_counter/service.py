@@ -32,6 +32,7 @@ FEATURES = {
     'sale_cash': ('sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
     'sale_upi_pending': ('sales.create', 'sales.post'),
     'sale_metadata_update': ('sales.view', 'sales.post', 'sales.draft_edit'),
+    'sale_draft_update': ('sales.view', 'sales.post', 'sales.draft_edit', 'inventory.view'),
     'sale_cancel_pending': ('sales.view', 'sales.post', 'sales.draft_edit'),
     'customer_create': ('customer.manage',),
     'customer_update': ('customer.manage',),
@@ -397,6 +398,143 @@ def _sale_cancel_pending(db, scope, payload):
     return document_id, expected+1
 
 
+def _sale_draft_update(db, scope, session, payload, engine):
+    """Edit an *unpaid* UPI draft in-place, before any provider acceptance.
+
+    Original doc ID/number and payment ID remain stable. No stock or cash
+    movement is performed. A provider-linked or confirmed payment is NEVER
+    repriced, and every mutation is versioned and audited by post().
+    """
+    if set(payload) != {'document_id', 'expected_version', 'customer_id', 'note', 'lines'}:
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Exact versioned UPI draft fields required')
+    doc = sync._positive(payload['document_id'], 'document_id')
+    expected = sync._positive(payload['expected_version'], 'expected_version')
+    note = payload['note']
+    if not isinstance(note, str) or len(note) > 255 or any(ord(c) < 32 and c not in '\\n\\t' for c in note):
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Invalid draft note')
+    source = payload['lines']
+    if not isinstance(source, list) or not 1 <= len(source) <= 100:
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Draft requires 1 to 100 products')
+    args = {**scope, 'doc': doc}
+    bill = db.execute(text("""
+        SELECT document_id,record_version,doc_status,posted_at,customer_id,
+               document_note,grand_total_amount
+        FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+          AND document_id=:doc AND doc_type='sale'
+    """), args).mappings().first()
+    if bill is None:
+        raise ApiError(404, 'SALE_NOT_FOUND', 'Bill unavailable in current branch')
+    if int(bill['record_version']) != expected:
+        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed; reopen the current draft')
+    if bill['doc_status'] != 'draft' or bill['posted_at'] is not None:
+        raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Only unpaid UPI drafts are editable here')
+    payments = db.execute(text("""
+        SELECT payment_id,payment_method,payment_status,direction,
+               provider_name,payment_reference,confirmed_at
+        FROM fin_payments WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+    """), args).mappings().all()
+    if len(payments) != 1 or any(
+        p['payment_method'] != 'upi' or p['payment_status'] != 'pending'
+        or p['direction'] != 'in' or p['provider_name'] or p['payment_reference']
+        or p['confirmed_at'] is not None for p in payments
+    ):
+        raise ApiError(409, 'UPI_PAYMENT_REVIEW_REQUIRED',
+                       'Linked or confirmed UPI payment cannot be changed')
+    if db.execute(text("""
+        SELECT 1 FROM inv_stock_movements WHERE tenant_id=:tid AND branch_id=:bid
+          AND document_id=:doc LIMIT 1
+    """), args).first() or db.execute(text("""
+        SELECT 1 FROM fin_cash_entries e JOIN fin_payments p
+          ON e.source_payment_id=p.payment_id AND e.tenant_id=p.tenant_id
+          AND e.branch_id=p.branch_id
+        WHERE p.tenant_id=:tid AND p.branch_id=:bid AND p.document_id=:doc LIMIT 1
+    """), args).first() or db.execute(text("""
+        SELECT 1 FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+          AND source_document_id=:doc LIMIT 1
+    """), args).first():
+        raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Financially linked draft cannot be changed')
+    customer = payload['customer_id']
+    if customer is not None:
+        customer = sync._positive(customer, 'customer_id')
+    if customer != bill['customer_id']:
+        require_action(db, session, 'sales.customer_attach')
+        require_action(db, session, 'customer.view')
+        if customer is not None and not db.execute(text("""
+            SELECT 1 FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
+              AND customer_id=:cid AND status='active'
+        """), {**scope, 'cid': customer}).first():
+            raise ApiError(404, 'CUSTOMER_UNAVAILABLE', 'Active customer required')
+    original = db.execute(text("""
+        SELECT product_id,quantity,unit_price FROM ops_document_items
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+        ORDER BY line_number
+    """), args).mappings().all()
+    current_signature = [(int(x['product_id']), stock.decimal_text(stock.quantity(str(x['quantity']))),
+                          finance.paise(x['unit_price'])) for x in original]
+    lines, seen, total = [], set(), 0
+    for raw in source:
+        if not isinstance(raw, dict) or set(raw) != {
+            'product_id', 'quantity', 'unit_price_paise', 'product_version', 'balance_version'
+        }:
+            raise ApiError(400, 'INVALID_DOCUMENT', 'Exact product, quantity and price required')
+        pid = sync._positive(raw['product_id'], 'product_id')
+        if pid in seen:
+            raise ApiError(400, 'INVALID_DOCUMENT', 'Combine duplicate draft items')
+        seen.add(pid)
+        current = product(db, scope, pid)
+        price = finance.integer(raw['unit_price_paise'], 'unit_price_paise')
+        if (not current['is_available'] or current['selling_price'] is None
+                or sync._positive(raw['product_version'], 'product_version') != current['record_version']
+                or finance.paise(current['selling_price']) != price):
+            raise ApiError(409, 'PRICE_CHANGED', 'Product price or availability changed; reopen draft')
+        qty = stock.quantity(raw['quantity'], current['quantity_decimals'])
+        if qty <= 0 or qty * price % 1000:
+            raise ApiError(400, 'INVALID_QUANTITY', 'Exact positive quantity required')
+        amount = finance.integer(qty * price // 1000, 'line total')
+        total = finance.integer(total + amount, 'draft total')
+        before, balance = stock._balance(db, scope, pid, engine, lock=True) if current['track_stock'] else (0, 0)
+        if sync._positive(raw['balance_version'], 'balance_version', allow_zero=True) != balance:
+            raise ApiError(409, 'STOCK_VERSION_CONFLICT', 'Stock baseline changed; reload product')
+        if current['track_stock'] and before < qty:
+            raise ApiError(409, 'NEGATIVE_STOCK_BLOCKED', 'Insufficient stock for draft')
+        lines.append((pid, stock.decimal_text(qty), price, amount, current))
+    if total <= 0:
+        raise ApiError(400, 'INVALID_AMOUNT', 'Draft total must be positive')
+    new_signature = [(line[0], line[1], line[2]) for line in lines]
+    if (new_signature == current_signature and customer == bill['customer_id']
+            and note == (bill['document_note'] or '')):
+        raise ApiError(409, 'SALE_UNCHANGED', 'No UPI draft details changed')
+    # Replacing unpaid draft lines is safe only after all checks above. It is
+    # NOT a posted-sale refund or an inventory adjustment.
+    db.execute(text("""
+        DELETE FROM ops_document_items
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+    """), args)
+    for index, (pid, qty, price, amount, current) in enumerate(lines, 1):
+        db.execute(text("""
+            INSERT INTO ops_document_items(
+                document_id,tenant_id,branch_id,line_number,product_id,
+                product_name_snapshot,unit_symbol_snapshot,quantity,unit_price,
+                line_subtotal,line_total
+            ) VALUES (:doc,:tid,:bid,:line,:pid,:name,:unit,:qty,:price,:amount,:amount)
+        """), {**args, 'line': index, 'pid': pid,
+              'name': current['product_name'], 'unit': current['unit_symbol'],
+              'qty': qty, 'price': finance.money(price), 'amount': finance.money(amount)})
+    db.execute(text("""
+        UPDATE fin_payments SET amount=:total,updated_at=UTC_TIMESTAMP()
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+          AND payment_id=:payment AND payment_status='pending'
+    """), {**args, 'total': finance.money(total), 'payment': payments[0]['payment_id']})
+    db.execute(text("""
+        UPDATE ops_documents SET customer_id=:customer,document_note=:note,
+          subtotal_amount=:total,grand_total_amount=:total,
+          record_version=record_version+1,updated_at=UTC_TIMESTAMP()
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+          AND doc_status='draft' AND record_version=:version
+    """), {**args, 'customer': customer, 'note': note, 'total': finance.money(total), 'version': expected})
+    return doc, expected + 1
+
+
 def post(session, operation):
     if not isinstance(operation, dict) or set(operation) != {'operation_id', 'local_sequence', 'actor_user_id', 'kind', 'payload'}:
         raise ApiError(400, 'INVALID_OPERATION', 'Exact counter operation fields required')
@@ -422,7 +560,10 @@ def post(session, operation):
             return _receipt(db, scope, opid)
         if sync._row(db, sync.SEQUENCE_SQL, args):
             raise ApiError(409, 'SEQUENCE_CONFLICT', 'Device sequence already used')
-        if kind == 'sale_cancel_pending':
+        if kind == 'sale_draft_update':
+            entity, version = _sale_draft_update(db, scope, session, payload, engine)
+            entity_type, events = 'sale_document', []
+        elif kind == 'sale_cancel_pending':
             entity, version = _sale_cancel_pending(db, scope, payload)
             entity_type, events = 'sale_document', []
         elif kind == 'sale_metadata_update':
@@ -480,7 +621,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind in ('customer_archive', 'sale_cancel_pending') else 'post' if kind == 'order_convert_cash' else 'update' if kind == 'sale_metadata_update' or kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind in ('customer_archive', 'sale_cancel_pending') else 'post' if kind == 'order_convert_cash' else 'update' if kind in ('sale_metadata_update', 'sale_draft_update') or kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -494,7 +635,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')) or kind in ('sale_metadata_update', 'sale_cancel_pending'):
+    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')) or kind in ('sale_metadata_update', 'sale_draft_update', 'sale_cancel_pending'):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     sale_document_id = None
