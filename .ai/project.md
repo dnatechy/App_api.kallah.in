@@ -1,5 +1,10 @@
 ## 2026-11-17 - User-approved four-input activation and confirmed re-enrolment
 
+## 2026-11-17 — Signed branch-scoped role feature batch (feature branch)
+
+Development branch `feature/role-feature-bulk-toggles` adds `app/modules/platform_admin/role_feature_batch.py`, routed via management.prepare/execute in the existing Admin `/approvals` two-stage signed flow. `resource: role-feature-batch, operation: create`, `changes:{tenant_id,branch_id,role_code,module_code,is_allowed}` where module is one of 15 canonical codes or `all`. Server derives the current eligible set from the active branch license/plan, explicitly enabled entitlements, branch/module overrides and protected-action policy. Exactly one approval can insert/update many branch-role `org_tenant_role_permissions` rows (`user_id=0`) within one existing nested transaction, with per-row revision bump, immutable staging digest and rechecked policy fingerprint. User-specific exceptions, tenant role defaults, other branches, plans and protected recovery controls are not rewritten. No new SQL migration required. Future catalog changes need an explicit new bulk approval. Corresponding Admin UI is in the matching feature branch. Source and tests are not a hosting release; do not merge/deploy UI before compatible API is hosted.
+
+
 Application source 4c3a9d7 (observed origin/Publish) adds credential-only preview
 POST /devices/activation-check and explicit confirmation on /devices/activate.
 Active assigned Owner/Manager/Senior Employee/Employee can activate; the resulting

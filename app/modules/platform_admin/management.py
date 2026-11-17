@@ -934,6 +934,9 @@ def validate_transfer(db, source, values):
 
 def prepare(db, body):
     name, operation = body.get('resource'), body.get('operation')
+    if name == 'role-feature-batch':
+        from .role_feature_batch import prepare as prepare_batch
+        return prepare_batch(db, body)
     resource(name)
     if operation not in ('create', 'update', 'rotate-key', 'replace-device', 'transfer') or name in ('features', 'usage'):
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
@@ -1073,6 +1076,9 @@ def new_key():
 
 def execute(db, change):
     name, operation, target = change['resource'], change['operation'], change['target_id']
+    if name == 'role-feature-batch':
+        from .role_feature_batch import execute as execute_batch
+        return execute_batch(db, change)
     tbl, pk, _ = resource(name)
     values = db_values(change['changes'])
     stamp = utc()
