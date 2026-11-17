@@ -17,6 +17,17 @@ class CounterTests(unittest.TestCase):
             'sales.view', 'sales.history', 'sales.receipt_view', 'cash.view', 'cash.ledger',
             'inventory.stock_history', 'sales.customer_attach', 'customer.view'}
         with self.engine.begin() as db:
+            # The shared purchase SQLite fixture is intentionally smaller than
+            # the production KALLAH SQL dump. Normal Sales corrections need
+            # these existing production fields; add them only in disposable QA.
+            for ddl in (
+                'ALTER TABLE ops_documents ADD COLUMN source_document_id BIGINT',
+                'ALTER TABLE ops_documents ADD COLUMN updated_at DATETIME',
+                'ALTER TABLE fin_payments ADD COLUMN provider_name VARCHAR(40)',
+                'ALTER TABLE fin_payments ADD COLUMN payment_reference VARCHAR(100)',
+                'ALTER TABLE fin_payments ADD COLUMN updated_at DATETIME',
+            ):
+                db.execute(text(ddl))
             for fid, feature in enumerate(sorted(features), 600):
                 db.execute(text("INSERT INTO org_features(feature_id,feature_code,status,is_system_owner_only) VALUES(:fid,:code,'active',0)"), {'fid': fid, 'code': feature})
                 db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:fid,1)'), {'fid': fid})
