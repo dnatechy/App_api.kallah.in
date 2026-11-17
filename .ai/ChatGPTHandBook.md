@@ -1,3 +1,23 @@
+## 2026-11-17 — Sales offline edit: confirmed-but-unpaid UPI status compatibility
+
+Companion to App_Kallah Dev_v01 offline Sales local preview beginning at
+App baseline 9cfa64e. API `sale_draft_update` previously rejected
+`doc_status='confirmed'` despite the current UPI sale-creation workflow
+recording unpaid pending-provider bills in that state. This led to
+`SALE_DRAFT_NOT_EDITABLE` without any concurrent device change.
+`_sale_draft_update` accepts `draft` or `confirmed` only when not posted;
+all expected-version, provider-unlinked pending payment, branch scope,
+product/version/stock balance, stock-movement/cash-link and dependent
+document restrictions remain. No paid/posted bill is repriced.
+Two `SALE_VERSION_CONFLICT` descriptions no longer assert that another
+device caused the version mismatch; same-device stale caches are possible.
+Updated existing `.ai/tests/test_sales_changes.py` to explicitly assert
+that new pending UPI sales are `confirmed` and payment is `pending` before
+a same-ID/amount edit. API Publish commits 62c16bb7, dfc55d4.
+No database migration, hosted deployment, live data write or production
+UAT occurred. This environment could not execute the API regression;
+GitHub Actions failures also predate these changes, with unavailable job
+logs. Hosting must pull/restart Publish before the fix affects live sync.
 # API developer handbook
 
 - [Current workspace](project.md)
