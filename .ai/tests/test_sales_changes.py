@@ -167,6 +167,29 @@ class SaleChangesTests(unittest.TestCase):
                          ['post', 'update'])
         self.assertEqual(feed.json['data']['changes'][-1]['summary']['record']['total_paise'], 2400)
 
+    def test_older_upi_sale_in_legacy_draft_state_remains_cancellable(self):
+        # Installations created before the POS status correction still hold
+        # their original 'draft' enum. No bulk DB migration or Bill ID change.
+        created = self.fixture.post(self.fixture.sale(pending=True))
+        self.assertEqual(created.status_code, 200, created.json)
+        doc = created.json['data']['entity_id']
+        with self.engine.begin() as db:
+            db.execute(text("""
+                UPDATE ops_documents SET doc_status='draft'
+                WHERE tenant_id=7 AND branch_id=11 AND document_id=:doc
+            """), {'doc': doc})
+        old = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(old['status'], 'draft')
+        self.assertEqual(old['payments'][0]['status'], 'pending')
+        cancelled = self.fixture.post(self.fixture.op('sale_cancel_pending', {
+            'document_id': doc, 'expected_version': 1,
+        }))
+        self.assertEqual(cancelled.status_code, 200, cancelled.json)
+        updated = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(updated['document_id'], doc)
+        self.assertEqual(updated['status'], 'cancelled')
+        self.assertEqual(updated['payments'][0]['status'], 'void')
+
     def test_pending_upi_provider_reference_blocks_edit_and_delete(self):
         created = self.fixture.post(self.fixture.sale(pending=True))
         self.assertEqual(created.status_code, 200, created.json)
