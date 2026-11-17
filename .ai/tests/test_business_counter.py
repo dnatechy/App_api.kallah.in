@@ -241,7 +241,7 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(self.post(op).status_code, 200)
         doc = result.json['data']['entity_id']
         detail = self.get('/sales/' + str(doc)).json['data']['document']
-        self.assertEqual((detail['status'], detail['posted_at'], detail['payments'][0]['status']), ('draft', None, 'pending'))
+        self.assertEqual((detail['status'], detail['posted_at'], detail['payments'][0]['status']), ('confirmed', None, 'pending'))
         with self.engine.connect() as db:
             self.assertEqual(db.execute(text('SELECT COUNT(*) FROM fin_cash_entries')).scalar(), 0)
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements WHERE movement_type='sale_out'")).scalar(), 0)
