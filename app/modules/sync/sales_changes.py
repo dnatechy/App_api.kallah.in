@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import text
 
-from app.core.business_access import load_business_policy, policy_snapshot, require_business_read
+from app.core.business_access import load_business_policy, policy_snapshot
 from app.core.errors import ApiError
 from app.modules.business_counter import service as counter
 from app.modules.business_counter.preferences import receipt_footer
@@ -31,7 +31,11 @@ def read(session, *, cursor='0', limit='100', policy_revision=None):
         def authorize():
             scope, plan, decisions = load_business_policy(db, session)
             for feature in ('sales.view', 'sales.history', 'sales.receipt_view'):
-                require_business_read(db, session, feature)
+                decision = decisions.get(feature)
+                if decision is None or not decision.allowed:
+                    raise ApiError(403, 'BUSINESS_READ_NOT_ALLOWED',
+                                   'Current Sales read permission is required',
+                                   details={'feature_code': feature})
             identity, _, revision = policy_snapshot(scope, plan, decisions)
             if policy_revision != revision:
                 raise ApiError(409, 'SYNC_POLICY_CHANGED', 'Renew current Sales authorization')
