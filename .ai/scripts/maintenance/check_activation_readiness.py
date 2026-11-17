@@ -24,7 +24,8 @@ TABLES = (
 )
 COLUMNS = {
     "org_devices": ("activation_claimed_at", "installation_instance_id",
-                    "activation_request_id", "install_key_digest", "license_id"),
+                    "activation_request_id", "install_key_digest", "license_id",
+                    "replaces_device_id"),
     "org_device_sqlite_keys": ("device_id", "wrapped_key",
                                 "key_fingerprint", "tenant_id", "branch_id"),
     "org_auth_sessions": ("session_id", "current_refresh_hash",

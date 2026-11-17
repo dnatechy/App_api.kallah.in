@@ -226,6 +226,28 @@ class BranchFeatureOverridesTests(unittest.TestCase):
         self.assertEqual(response.status_code, 409, response.get_json())
         self.assertEqual(response.get_json()['error']['code'], 'PLAN_DENIED')
 
+    def test_signed_owner_role_and_user_denies_override_default_access(self):
+        self.assertTrue(self.effective(1, 202)['100']['allowed'])
+        body = {'idempotency_key': c.uid(), 'resource': 'permissions',
+                'operation': 'create', 'reason': 'Restrict Owner business access',
+                'changes': {'tenant_id': '1', 'branch_id': '1', 'user_id': '0',
+                            'role_code': 'owner', 'feature_id': '100', 'is_allowed': False}}
+        pending = self.data(self.request('/approvals', 'POST', body))
+        self.assertTrue(self.effective(1, 202)['100']['allowed'])
+        self.data(self.f.approve(pending))
+        self.assertEqual(self.effective(1, 202)['100']['reason_code'], 'ROLE_DENIED')
+        self.assertFalse(self.effective(1, 202)['101']['allowed'])  # Parent view denied.
+        # Owner-specific row uses the existing exact composite identity/update path.
+        self.data(self.request('/permissions/1~1~0~owner~100'))
+        body['idempotency_key'] = c.uid()
+        body['changes'] = {**body['changes'], 'user_id': '202', 'feature_id': '101'}
+        self.data(self.f.approve(self.data(self.request('/approvals', 'POST', body))))
+        self.assertFalse(self.effective(1, 202)['101']['allowed'])
+        body['idempotency_key'] = c.uid()
+        body['changes'] = {**body['changes'], 'feature_id': '103'}
+        denied = self.request('/approvals', 'POST', body)
+        self.assertEqual(denied.get_json()['error']['code'], 'OWNER_IMPLICIT')
+
 
 if __name__ == '__main__':
     unittest.main()

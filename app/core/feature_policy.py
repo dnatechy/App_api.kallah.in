@@ -87,12 +87,11 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
         return Decision(False, 'MODULE_DISABLED', 'Entire business module disabled for this branch')
     if branch_override is not None and not enabled(branch_override):
         return Decision(False, 'BRANCH_DISABLED', 'Feature disabled for this branch')
-    if 'owner' in roles:
-        return Decision(True, 'OWNER_WITHIN_PLAN_BRANCH', 'Implicit tenant Owner within enabled plan and branch')
-    if feature.get('feature_code') == 'purchase.receive_post':
+    owner = 'owner' in roles
+    if not owner and feature.get('feature_code') == 'purchase.receive_post':
         return Decision(False, 'POSTING_POLICY_UNAPPROVED',
                         'Staff purchase posting requires separately approved limits and policy')
-    if feature.get('feature_code') in ('purchase.create', 'purchase.draft_edit', 'purchase.draft_cancel'):
+    if not owner and feature.get('feature_code') in ('purchase.create', 'purchase.draft_edit', 'purchase.draft_cancel'):
         roles = set(roles) & {'manager', 'senior_employee'}
         if not roles:
             return Decision(False, 'ROLE_ACTION_RESTRICTED', 'Current role is limited to explicitly granted Purchase reads')
@@ -101,6 +100,9 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
                and r['user_id'] in (0, user_id) and r['role_code'] in roles
                and r['feature_id'] == feature['feature_id']]
     if not matches:
+        if owner:
+            return Decision(True, 'OWNER_WITHIN_PLAN_BRANCH',
+                            'Tenant Owner default within enabled plan and branch; no scoped override')
         return Decision(False, 'ROLE_GRANT_REQUIRED', 'An explicit current branch role grant is required')
     def rank(rule):
         return int(rule['branch_id'] != 0) * 2 + int(rule['user_id'] != 0)

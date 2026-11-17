@@ -34,6 +34,7 @@ uploads/
 *.p12
 *.pfx
 *.sql
+!.ai/database/migrations/20261117_device_replacement.sql
 !.ai/tests/fixtures/business_policy.sql
 !.ai/tests/fixtures/assets.sql
 !.ai/tests/fixtures/staff.sql

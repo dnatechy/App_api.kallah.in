@@ -32,6 +32,21 @@ class FeaturePolicyTests(unittest.TestCase):
             self.assertFalse(self.decision(roles={role}, rules=[rule], branch_override=0).allowed)
             self.assertTrue(self.decision(roles={role}, rules=[rule]).allowed)
 
+    def test_owner_default_is_restricted_by_exact_role_and_user_rules(self):
+        self.assertTrue(self.decision().allowed)
+        deny = {**self.rule(allowed=0), 'role_code': 'owner'}
+        self.assertEqual(self.decision(rules=[deny]).reason_code, 'ROLE_DENIED')
+        # Existing explicit precedence is unchanged: branch > tenant, user > role.
+        allow = {**deny, 'branch_id': 11, 'user_id': 31, 'is_allowed': 1}
+        self.assertTrue(self.decision(rules=[deny, allow]).allowed)
+        self.assertFalse(self.decision(rules=[allow, {**allow, 'is_allowed': 0}]).allowed)
+        for field, value in [('tenant_id', 8), ('branch_id', 12), ('user_id', 32),
+                             ('role_code', 'employee'), ('feature_id', 2)]:
+            self.assertTrue(self.decision(rules=[{**deny, field: value}]).allowed)
+        self.assertFalse(self.decision(rules=[allow], entitlement=0).allowed)
+        self.assertFalse(self.decision(rules=[allow], branch_override=0).allowed)
+        self.assertFalse(self.decision(rules=[allow], module_override=0).allowed)
+
     def test_staff_missing_grants_scope_and_role_fail_closed(self):
         self.assertEqual(self.decision(roles={'employee'}).reason_code, 'ROLE_GRANT_REQUIRED')
         valid = self.rule()

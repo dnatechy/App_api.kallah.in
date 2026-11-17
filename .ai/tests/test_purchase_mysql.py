@@ -49,6 +49,10 @@ class PurchaseMysqlTests(unittest.TestCase):
             for statement in re.sub(r'--[^\n]*', '', source).split(';'):
                 if statement.strip():
                     db.execute(text(statement))
+            replacement = (Path(__file__).parents[2] / '.ai/database/migrations/20261117_device_replacement.sql').read_text(encoding='utf-8')
+            for statement in re.sub(r'--[^\n]*', '', replacement).split(';'):
+                if statement.strip():
+                    db.execute(text(statement))
             # Extend only this newly owned test schema, never historical DDL.
             policy = (Path(__file__).parent / 'fixtures/business_policy.sql').read_text(encoding='utf-8')
             for statement in re.sub(r'--[^\n]*', '', policy).split(';'):
@@ -1104,6 +1108,49 @@ class PurchaseMysqlTests(unittest.TestCase):
         with self.engine.begin() as db:
             db.execute(text("UPDATE fin_expenses SET paid_method='upi' WHERE expense_id=:id"),{'id':eid})
         self.assertEqual(self.client.get('/api/v1/sync/operational/entities/cash_sessions?policy_revision='+revision,headers=self.headers).status_code,409)
+
+
+    def test_zzzzzzzzzz_replacement_claim_race_and_key_failure_are_atomic(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.core.errors import ApiError
+        from app.modules.platform_admin.management import new_key
+        key, digest = new_key()
+        with self.engine.begin() as db:
+            source = db.execute(text('SELECT * FROM org_devices WHERE device_id=102')).mappings().one()
+            self.assertEqual(source['status'], 'active')
+            self.assertIsNotNone(source['activation_claimed_at'])
+            old_wrapped = db.execute(text('SELECT wrapped_key FROM org_device_sqlite_keys WHERE device_id=102')).scalar_one()
+            target = db.execute(text("""INSERT INTO org_devices
+                (tenant_id,branch_id,license_id,install_key_digest,platform,device_label,status,activated_at,replaces_device_id)
+                VALUES(:tid,:bid,:lid,:digest,:platform,'Synthetic replacement','active',UTC_TIMESTAMP(),102)"""),
+                dict(tid=source['tenant_id'], bid=source['branch_id'], lid=source['license_id'], digest=digest,
+                     platform=source['platform'])).lastrowid
+        body = dict(email=self.fixture_credentials['email'], password=self.fixture_credentials['password'],
+            activation_key=self.fixture_credentials['activation_key'], installation_key=key,
+            platform=source['platform'], installation_instance_id=str(uuid4()), activation_request_id=str(uuid4()))
+        with patch.object(devices, 'wrap_device_key', side_effect=RuntimeError('synthetic key failure')):
+            with self.assertRaises(RuntimeError):
+                devices.activate(body)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT status FROM org_devices WHERE device_id=102')).scalar_one(), 'active')
+            self.assertIsNone(db.execute(text('SELECT activation_claimed_at FROM org_devices WHERE device_id=:id'), {'id': target}).scalar_one())
+        rival = {**body, 'installation_instance_id': str(uuid4()), 'activation_request_id': str(uuid4())}
+        def attempt(payload):
+            try:
+                return devices.activate(payload)
+            except ApiError as error:
+                return error.code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(attempt, (body, rival)))
+        winners = [r for r in results if isinstance(r, dict)]
+        self.assertEqual(len(winners), 1)
+        self.assertIn('DEVICE_ALREADY_ACTIVATED', results)
+        self.assertEqual(winners[0]['device_id'], target)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text('SELECT status FROM org_devices WHERE device_id=102')).scalar_one(), 'revoked')
+            self.assertEqual(db.execute(text('SELECT wrapped_key FROM org_device_sqlite_keys WHERE device_id=102')).scalar_one(), old_wrapped)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_auth_sessions WHERE device_id=102 AND revoked_at IS NULL')).scalar_one(), 0)
+            self.assertNotEqual(db.execute(text('SELECT wrapped_key FROM org_device_sqlite_keys WHERE device_id=:id'), {'id': target}).scalar_one(), old_wrapped)
 
 
 if __name__ == '__main__':

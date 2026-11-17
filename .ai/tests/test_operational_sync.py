@@ -118,6 +118,21 @@ class OperationalSyncTests(unittest.TestCase):
             db.execute(text("UPDATE org_user_branches SET status='revoked'"))
         self.assertEqual(self.get('/policy').status_code, 403)
 
+    def test_owner_user_deny_changes_signed_policy_and_blocks_direct_reads(self):
+        before = self.base.get('/business/capabilities').json['data']
+        self.assertTrue(next(f for f in before['features'] if f['feature_code'] == 'customer.view')['allowed'])
+        self.assertEqual(self.base.get('/customers').status_code, 200)
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'owner',7500,0)"))
+        current = self.base.get('/business/capabilities').json['data']
+        denied = next(f for f in current['features'] if f['feature_code'] == 'customer.view')
+        self.assertFalse(denied['allowed'])
+        self.assertEqual(denied['reason_code'], 'ROLE_DENIED')
+        self.assertNotEqual(current['policy_revision'], before['policy_revision'])
+        self.assertEqual(self.base.get('/customers').status_code, 403)
+        self.assertEqual(self.get('/lease').status_code, 403)
+        self.assertEqual(self.get('/policy').status_code, 200)
+
     def test_full_policy_staff_deny_downgrade_and_late_change_are_not_stale_allows(self):
         with self.engine.begin() as db:
             db.execute(text("UPDATE org_user_branches SET role_code='employee'"))

@@ -36,6 +36,8 @@ def table(name, fields, pk):
             kind = LargeBinary(32)
         elif field.endswith('_wrapped'):
             kind = LargeBinary(128)
+        elif field in ('installation_instance_id', 'activation_request_id'):
+            kind = String(36)
         elif field.endswith('_id') or field.endswith('_bytes') or field in ('device_limit', 'media_file_limit', 'media_file_count', 'is_allowed', 'is_enabled', 'is_system_owner_only', 'sync_revision'):
             kind = BigInteger if field != pk else Integer
         else:
@@ -53,7 +55,7 @@ permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id 
 branch_features = table('org_branch_feature_overrides', 'tenant_id branch_id feature_id is_enabled created_at updated_at', None)
 branch_modules = table('org_branch_module_overrides', 'tenant_id branch_id module_code is_enabled created_at updated_at', None)
 licenses = table('org_licenses', 'license_id tenant_id branch_id plan_id activation_key_digest activation_key_wrapped status valid_from valid_until created_at updated_at', 'license_id')
-devices = table('org_devices', 'device_id tenant_id branch_id license_id install_key_digest platform device_label status activated_at last_verified_at revoked_at activation_claimed_at installation_instance_id updated_at', 'device_id')
+devices = table('org_devices', 'device_id tenant_id branch_id license_id install_key_digest platform device_label status activated_at last_verified_at revoked_at activation_claimed_at installation_instance_id activation_request_id replaces_device_id updated_at', 'device_id')
 usage = table('org_branch_usage', 'branch_id tenant_id db_used_bytes media_used_bytes media_file_count measured_at updated_at', 'branch_id')
 
 RESOURCES = {
@@ -146,8 +148,8 @@ def condition(name, target):
     clauses = []
     for key, value in zip(keys, values):
         if key == 'role_code':
-            if value not in ('manager', 'senior_employee', 'employee'):
-                c.fail('INVALID_INPUT', 400, 'Owner overrides are not supported')
+            if value not in ('owner', 'manager', 'senior_employee', 'employee'):
+                c.fail('INVALID_INPUT', 400, 'Unknown branch role')
         elif key == 'module_code':
             if value not in feature_policy.MODULES:
                 c.fail('INVALID_INPUT', 400, 'Unknown business module')
@@ -819,7 +821,7 @@ def validate(db, name, values, old=None):
                     c.fail('PLAN_DENIED', 409, 'Feature is not enabled in this branch plan tier')
         if name == 'permissions':
             required(merged, 'branch_id', 'user_id', 'role_code', 'is_allowed')
-            if merged['role_code'] == 'owner' or feature['is_system_owner_only']:
+            if feature['is_system_owner_only']:
                 c.fail('OWNER_IMPLICIT', 400, 'Owner-only permissions cannot be overridden')
             if merged['user_id']:
                 locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
@@ -920,7 +922,7 @@ def validate_transfer(db, source, values):
 def prepare(db, body):
     name, operation = body.get('resource'), body.get('operation')
     resource(name)
-    if operation not in ('create', 'update', 'rotate-key', 'transfer') or name in ('features', 'usage'):
+    if operation not in ('create', 'update', 'rotate-key', 'replace-device', 'transfer') or name in ('features', 'usage'):
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
     if operation == 'transfer' and name != 'assignments':
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
@@ -937,6 +939,11 @@ def prepare(db, body):
     if operation == 'transfer':
         changes = normalize_transfer(body.get('changes'))
         validate_transfer(db, snapshot(db, name, target)[0], changes)
+    elif operation == 'replace-device':
+        if name != 'devices' or body.get('changes') not in (None, {}):
+            c.fail('INVALID_REPLACEMENT', 400, 'Select a claimed device without editable fields')
+        verify_device_replacement(db, snapshot(db, name, target)[0])
+        changes = {}
     elif operation == 'rotate-key':
         if name not in ('licenses', 'devices') or body.get('changes') not in (None, {}):
             c.fail('INVALID_ROTATION', 400, 'Select a license or device key')
@@ -1015,6 +1022,22 @@ def verify_device_key_rotation(record):
                'Incomplete installation binding requires authorized recovery')
 
 
+def verify_device_replacement(db, record):
+    """A signed replacement preserves A and creates an unclaimed registration B."""
+    verify_device_key_rotation(record)
+    if (record['activation_claimed_at'] is None
+            or not record.get('activation_request_id')):
+        c.fail('RECOVERY_REQUIRED', 409, 'A complete claimed source device is required')
+    pending = db.execute(select(devices.c.device_id).where(
+        devices.c.replaces_device_id == record['device_id'],
+        devices.c.activation_claimed_at.is_(None),
+        devices.c.status == 'active', devices.c.revoked_at.is_(None)
+    ).with_for_update()).first()
+    if pending:
+        c.fail('REPLACEMENT_PENDING', 409,
+               'An active replacement key already exists; revoke that unclaimed registration before replacing it')
+
+
 def bump(db, name, target):
     key = name + ':' + str(target)
     exists = db.execute(select(a.versions.c.revision).where(a.versions.c.resource_key == key)).scalar_one_or_none()
@@ -1067,6 +1090,20 @@ def execute(db, change):
             resumed_id = db.execute(insert(assignments).values(
                 **resume, created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
             bump(db, 'assignments', str(resumed_id))
+    elif operation == 'replace-device':
+        verify_device_replacement(db, old)
+        one_time, key_digest = new_key()
+        replacement_label = (old['device_label'] or 'POS device')[:66] + ' (replacement)'
+        replacement_id = db.execute(insert(devices).values(
+            tenant_id=old['tenant_id'], branch_id=old['branch_id'],
+            license_id=old['license_id'], platform=old['platform'],
+            device_label=replacement_label, status='active',
+            install_key_digest=key_digest, replaces_device_id=old['device_id'],
+            activated_at=stamp, updated_at=stamp)).inserted_primary_key[0]
+        # Include the source in version locking without changing its claim/key.
+        bump(db, 'devices', target)
+        target = str(replacement_id)
+        values['device_label'] = replacement_label
     elif operation == 'rotate-key':
         if name == 'devices':
             # Re-check under the committing transaction, not only at staging.

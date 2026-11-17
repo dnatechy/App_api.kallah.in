@@ -56,6 +56,10 @@ class Phase1ApprovedSchemaMysqlTests(unittest.TestCase):
             for statement in sql.split(';'):
                 if statement.strip():
                     db.execute(text(statement))
+            migration = (Path(__file__).parents[2] / '.ai/database/migrations/20261117_device_replacement.sql').read_text(encoding='utf-8')
+            for statement in re.sub(r'--[^\n]*', '', migration).split(';'):
+                if statement.strip():
+                    db.execute(text(statement))
         cls.app = create_app()
         cls.app.config.update(APP_ENV='staging', TESTING=True, KALLAH_SYNC_PHASE0_ENABLED=True,
             KALLAH_PHASE1_INVENTORY_READ_ENABLED=True, KALLAH_PHASE1_STOCK_ENABLED=True,

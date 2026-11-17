@@ -50,7 +50,7 @@ def _time_iso(value):
 CLAIM_SQL = text("""
 SELECT d.device_id,d.tenant_id,d.branch_id,d.license_id,d.install_key_digest,d.platform,
        d.status AS device_status,d.revoked_at,d.activation_claimed_at,
-       d.installation_instance_id,d.activation_request_id,
+       d.installation_instance_id,d.activation_request_id,d.replaces_device_id,
        l.status AS license_status,l.valid_from,l.valid_until,
        t.tenant_status,t.branch_status,t.tenant_name,t.branch_name,
        p.plan_code,p.device_limit,
@@ -167,6 +167,35 @@ def activate(data: dict):
                 db.execute(text("SELECT license_id FROM org_licenses "
                                 "WHERE license_id=:lid FOR UPDATE"),
                            {"lid": actor["license_id"]})
+                replacement = actor.get('replaces_device_id')
+                if replacement is not None:
+                    source = db.execute(text("""
+                      SELECT device_id FROM org_devices
+                      WHERE device_id=:source AND tenant_id=:tid AND branch_id=:bid
+                        AND license_id=:lid AND platform=:platform
+                        AND status='active' AND revoked_at IS NULL
+                        AND activation_claimed_at IS NOT NULL
+                        AND installation_instance_id IS NOT NULL
+                        AND activation_request_id IS NOT NULL FOR UPDATE
+                    """), dict(source=replacement, tid=actor['tenant_id'],
+                               bid=actor['branch_id'], lid=actor['license_id'],
+                               platform=platform)).mappings().first()
+                    if source is None:
+                        raise ApiError(409, 'REPLACEMENT_SOURCE_INACTIVE',
+                                       'Original registration changed; request administrator review')
+                    # Same transaction as B's claim, fresh per-device key and session.
+                    # No local data or SQLCipher key from A is touched or copied.
+                    db.execute(text("""
+                      UPDATE org_devices SET status='revoked',revoked_at=:now,updated_at=:now
+                      WHERE device_id=:source AND tenant_id=:tid AND branch_id=:bid
+                    """), dict(source=replacement, tid=actor['tenant_id'],
+                               bid=actor['branch_id'], now=now))
+                    db.execute(text("""
+                      UPDATE org_auth_sessions SET revoked_at=:now
+                      WHERE device_id=:source AND tenant_id=:tid AND branch_id=:bid
+                        AND revoked_at IS NULL
+                    """), dict(source=replacement, tid=actor['tenant_id'],
+                               bid=actor['branch_id'], now=now))
                 used = db.execute(text("""
                   SELECT COUNT(*) FROM org_devices
                   WHERE license_id=:lid AND activation_claimed_at IS NOT NULL
@@ -177,7 +206,7 @@ def activate(data: dict):
                 db.execute(text("""
                   UPDATE org_devices SET
                     activation_claimed_at=:now,installation_instance_id=:instance,
-                    activation_request_id=:request,last_verified_at=:now
+                    activation_request_id=:request,last_verified_at=:now,updated_at=:now
                   WHERE device_id=:did AND activation_claimed_at IS NULL
                 """), {"now": now,"instance":instance_id,"request":request_id,
                       "did": actor["device_id"]})

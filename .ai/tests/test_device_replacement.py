@@ -1,0 +1,191 @@
+"""Signed Admin replacement -> real activation transaction, ephemeral SQLite.
+
+SQLite adapts FOR UPDATE/datetime only; MariaDB locking needs the opt-in suite.
+All credentials, keys and registrations below are newly generated test fixtures.
+"""
+import unittest
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from unittest.mock import patch
+from uuid import uuid4
+
+from sqlalchemy import insert, select, text, update
+from werkzeug.security import generate_password_hash
+
+import test_platform_admin as admin
+from app.core.device_crypto import wrap_device_key, key_fingerprint
+from app.core.errors import ApiError
+from app.modules.auth import service as auth
+from app.modules.devices import service as devices
+from app.modules.platform_admin import management as m
+
+
+class Rows:
+    def __init__(self, result):
+        self.result = result
+
+    def mappings(self):
+        return self
+
+    def first(self):
+        row = self.result.mappings().first()
+        if row is None:
+            return None
+        return {k: datetime.fromisoformat(v) if isinstance(v, str) and
+                (k.endswith('_at') or k in ('valid_from', 'valid_until', 'locked_until'))
+                else v for k, v in row.items()}
+
+    def scalar_one(self):
+        return self.result.scalar_one()
+
+
+class Engine:
+    def __init__(self, engine):
+        self.engine = engine
+
+    @contextmanager
+    def begin(self):
+        with self.engine.begin() as db:
+            yield Connection(db)
+
+    @contextmanager
+    def connect(self):
+        with self.engine.connect() as db:
+            yield Connection(db)
+
+
+class Connection:
+    def __init__(self, db):
+        self.db = db
+
+    def execute(self, statement, parameters=None):
+        sql = str(statement).replace('LEAST(', 'MIN(').replace(
+            'UTC_TIMESTAMP()+INTERVAL 15 MINUTE',
+            "strftime('%Y-%m-%d %H:%M:%f','now','+15 minutes')"
+        ).replace(' FOR UPDATE', '').replace(
+            'UTC_TIMESTAMP()', "strftime('%Y-%m-%d %H:%M:%f','now')")
+        return Rows(self.db.execute(text(sql), parameters or {}))
+
+
+class DeviceReplacementTests(unittest.TestCase):
+    def setUp(self):
+        self.f = admin.AdminSecurityTests()
+        self.f.setUp()
+        self.addCleanup(self.f.tearDown)
+        self.f.mobile()
+        self.environment = patch.dict('os.environ', {
+            'KALLAH_DEVICE_TEST_ENABLED': 'true', 'APP_SECRET_KEY': 'test-' * 12,
+            'KALLAH_SQLITE_KEK_HEX': 'ab' * 32,
+            'KALLAH_LEASE_PRIVATE_KEY_HEX': 'cd' * 32,
+        })
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.engine = Engine(self.f.engine)
+        for module in (auth, devices):
+            binding = patch.object(module, 'get_engine', return_value=self.engine)
+            binding.start()
+            self.addCleanup(binding.stop)
+        self.now = devices._utc_now()
+        self.old_key = bytes.fromhex('ef' * 32)
+        with self.f.engine.begin() as db:
+            db.execute(text('ALTER TABLE org_users ADD COLUMN failed_logins INTEGER DEFAULT 0'))
+            db.execute(text('CREATE TABLE org_device_sqlite_keys(device_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, wrapped_key BLOB, key_fingerprint BLOB)'))
+            db.execute(text('CREATE TABLE org_auth_sessions(session_id TEXT PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, user_id INTEGER, device_id INTEGER, current_refresh_hash BLOB, created_at DATETIME, refresh_expires_at DATETIME, session_expires_at DATETIME, revoked_at DATETIME)'))
+            db.execute(insert(m.users).values(user_id=1, tenant_id=1,
+                email='owner@example.invalid', status='active',
+                password_hash=generate_password_hash('synthetic-password')))
+            db.execute(insert(m.assignments).values(assignment_id=1, tenant_id=1,
+                branch_id=1, user_id=1, role_code='owner', status='active',
+                access_from=self.now-timedelta(days=1)))
+            db.execute(update(m.licenses).values(
+                activation_key_digest=devices.normalize_key('K7MP-9XQR-4TBN-6WYZ')))
+            db.execute(insert(m.devices).values(device_id=1, tenant_id=1,
+                branch_id=1, license_id=1, platform='android', status='active',
+                device_label='Synthetic A', install_key_digest=devices.normalize_key('ABCD-EFGH-JKLM-NPQR'),
+                activation_claimed_at=self.now-timedelta(days=1),
+                installation_instance_id=str(uuid4()), activation_request_id=str(uuid4()),
+                updated_at=self.now))
+            db.execute(text('INSERT INTO org_device_sqlite_keys VALUES(1,1,1,:key,:fingerprint)'),
+                dict(key=wrap_device_key(self.old_key, 1, 1, 1), fingerprint=key_fingerprint(self.old_key)))
+            self.sid = str(uuid4())
+            self.refresh, digest = auth._refresh(self.sid)
+            self.access = auth._token(self.sid)
+            db.execute(text('INSERT INTO org_auth_sessions VALUES(:sid,1,1,1,1,:digest,:now,:expiry,:expiry,NULL)'),
+                dict(sid=self.sid, digest=digest, now=self.now, expiry=self.now+timedelta(days=1)))
+
+    def replacement(self):
+        request = self.f.stage('replace-device', 'devices', changes={}, phone=True)
+        self.assertNotIn('one_time_key', str(request))
+        committed = self.f.data(self.f.approve(request))
+        return committed['target_id'], committed['one_time_key']['value']
+
+    def payload(self, key):
+        return dict(email='owner@example.invalid', password='synthetic-password',
+            platform='android', activation_key='K7MP-9XQR-4TBN-6WYZ', installation_key=key,
+            installation_instance_id=str(uuid4()), activation_request_id=str(uuid4()))
+
+    def test_signed_replacement_claim_revokes_a_only_after_success_and_retry_is_fixed(self):
+        target, key = self.replacement()
+        self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+        payload = self.payload(key)
+        b = devices.activate(payload)
+        self.assertEqual(b['device_id'], int(target))
+        self.assertNotEqual(bytes.fromhex(b['sqlite_key_hex']), self.old_key)
+        retry = devices.activate(payload)
+        self.assertEqual(retry['device_id'], b['device_id'])
+        self.assertEqual(retry['sqlite_key_hex'], b['sqlite_key_hex'])
+        for call in (lambda: auth.authenticate_access_token(self.access),
+                     lambda: auth.refresh_session(self.refresh, 1)):
+            with self.assertRaises(ApiError):
+                call()
+        self.assertEqual(auth.authenticate_access_token(b['access_token'])['device_id'], b['device_id'])
+        with self.f.engine.connect() as db:
+            a = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
+            self.assertEqual(a['status'], 'revoked')
+            self.assertIsNotNone(a['installation_instance_id'])
+            fingerprint = db.execute(text('SELECT key_fingerprint FROM org_device_sqlite_keys WHERE device_id=1')).scalar_one()
+            self.assertEqual(fingerprint, key_fingerprint(self.old_key))
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_devices WHERE status=\'active\' AND activation_claimed_at IS NOT NULL')).scalar_one(), 1)
+        with self.assertRaises(ApiError) as denied:
+            devices.activate({**payload, 'installation_instance_id': str(uuid4())})
+        self.assertEqual(denied.exception.code, 'DEVICE_ALREADY_ACTIVATED')
+
+    def test_key_failure_rolls_back_source_revocation_claim_and_sessions(self):
+        target, key = self.replacement()
+        with patch.object(devices, 'wrap_device_key', side_effect=RuntimeError('synthetic failure')):
+            with self.assertRaises(RuntimeError):
+                devices.activate(self.payload(key))
+        self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+        with self.f.engine.connect() as db:
+            b = db.execute(select(m.devices).where(m.devices.c.device_id == int(target))).mappings().one()
+            self.assertIsNone(b['activation_claimed_at'])
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_device_sqlite_keys')).scalar_one(), 1)
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM org_auth_sessions')).scalar_one(), 1)
+
+    def test_foreign_registration_wrong_license_wrong_password_and_platform_never_revoke(self):
+        _, key = self.replacement()
+        original = self.payload(key)
+        for change, code in [({'registered_device_id': 1}, 'DEVICE_REGISTRATION_MISMATCH'),
+                ({'activation_key': 'ABCD-EFGH-JKLM-NPQR'}, 'INVALID_ACTIVATION'),
+                ({'password': 'incorrect'}, 'INVALID_ACTIVATION'),
+                ({'platform': 'windows'}, 'PLATFORM_MISMATCH')]:
+            with self.subTest(change=list(change)):
+                with self.assertRaises(ApiError) as denied:
+                    devices.activate({**original, **change})
+                self.assertEqual(denied.exception.code, code)
+                self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
+
+    def test_duplicate_pending_and_stale_source_review_fail_closed(self):
+        _, key = self.replacement()
+        with self.f.engine.connect() as db:
+            old = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
+            with self.assertRaises(ApiError):
+                m.verify_device_replacement(db, old)
+        with self.f.engine.begin() as db:
+            db.execute(update(m.devices).where(m.devices.c.device_id == 1).values(status='disabled'))
+            b = db.execute(select(m.devices).where(m.devices.c.replaces_device_id == 1)).mappings().one()
+        with self.assertRaises(ApiError) as denied:
+            devices.activate(self.payload(key))
+        self.assertEqual(denied.exception.code, 'REPLACEMENT_SOURCE_INACTIVE')
+        self.assertIsNone(b['activation_claimed_at'])
+
