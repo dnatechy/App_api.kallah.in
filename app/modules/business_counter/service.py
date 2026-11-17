@@ -294,7 +294,7 @@ def _sale_metadata_update(db, scope, session, payload):
     document_id = sync._positive(payload['document_id'], 'document_id')
     expected = sync._positive(payload['expected_version'], 'expected_version')
     note = payload['note']
-    if not isinstance(note, str) or len(note) > 255 or any(ord(c) < 32 and c not in '\\n\\t' for c in note):
+    if not isinstance(note, str) or len(note) > 255 or any(ord(c) < 32 and c not in '\n\t' for c in note):
         raise ApiError(400, 'INVALID_DOCUMENT', 'A safe Sale note up to 255 characters is required')
     customer = payload['customer_id']
     if customer is not None:
@@ -407,7 +407,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind == 'sale_metadata_update' or kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
