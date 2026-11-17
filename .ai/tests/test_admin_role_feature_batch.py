@@ -127,7 +127,7 @@ class RoleFeatureBatchTests(unittest.TestCase):
                 created_at=m.utc(), updated_at=m.utc()))
         for kwargs, error in [
             ({'module': 'sales'}, 'NO_ELIGIBLE_FEATURES'),
-            ({'tenant': 42}, 'NOT_FOUND'),
+            ({'tenant': 42}, 'DEPENDENCY_MISSING'),
             ({'module': 'not-a-module'}, 'INVALID_MODULE'),
             ({'role': 'fake'}, 'INVALID_ROLE'),
         ]:
