@@ -399,7 +399,8 @@ def post(session, operation):
         for event_type, key, record_version in events:
             change += 1
             db.execute(text("""INSERT INTO ops_sync_changes(tenant_id,branch_id,change_seq,entity_type,entity_key,
-                record_version,change_kind,origin_operation_id) VALUES(:tid,:bid,:change,:type,:key,:version,:change_kind,:opid)"""),
+                record_version,change_kind,origin_operation_id,changed_at)
+                VALUES(:tid,:bid,:change,:type,:key,:version,:change_kind,:opid,UTC_TIMESTAMP())"""),
                 {**args, 'change': change, 'type': event_type, 'key': key, 'version': record_version,
                  'change_kind': 'tombstone' if kind == 'customer_archive' else 'upsert'})
         db.execute(text('UPDATE org_tenants SET sync_revision=:change WHERE tenant_id=:tid AND branch_id=:bid'), {**scope, 'change': change})
