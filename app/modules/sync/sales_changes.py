@@ -30,7 +30,7 @@ def read(session, *, cursor='0', limit='100', policy_revision=None):
     with write_transaction(engine) as db:
         def authorize():
             scope, plan, decisions = load_business_policy(db, session)
-            for feature in ('sales.view', 'sales.history', 'sales.receipt_view'):
+            for feature in ('sales.view', 'sales.history'):
                 decision = decisions.get(feature)
                 if decision is None or not decision.allowed:
                     raise ApiError(403, 'BUSINESS_READ_NOT_ALLOWED',
@@ -39,9 +39,10 @@ def read(session, *, cursor='0', limit='100', policy_revision=None):
             identity, _, revision = policy_snapshot(scope, plan, decisions)
             if policy_revision != revision:
                 raise ApiError(409, 'SYNC_POLICY_CHANGED', 'Renew current Sales authorization')
-            return scope, identity, revision
+            can_receipt = bool(decisions.get('sales.receipt_view') and decisions['sales.receipt_view'].allowed)
+            return scope, identity, revision, can_receipt
 
-        scope, identity, revision = authorize()
+        scope, identity, revision, can_receipt = authorize()
         branch = sync._branch(db, scope, lock=True, engine=engine)
         watermark = int(branch['sync_revision'])
         if position > watermark:
@@ -81,8 +82,10 @@ def read(session, *, cursor='0', limit='100', policy_revision=None):
             if document is None or int(document['record_version']) < int(event['record_version'] or 0):
                 raise ApiError(409, 'SYNC_REBOOTSTRAP_REQUIRED', 'Sale change lacks canonical state')
             summary = counter._sale_document(db, scope, document)
-            receipt = counter._sale_document(db, scope, document, detail=True)
-            receipt['current_receipt_footer'] = receipt_footer(db, scope)
+            receipt = None
+            if can_receipt:
+                receipt = counter._sale_document(db, scope, document, detail=True)
+                receipt['current_receipt_footer'] = receipt_footer(db, scope)
             changed_at = event['changed_at']
             if isinstance(changed_at, datetime):
                 changed_at = changed_at.replace(tzinfo=timezone.utc).isoformat()
@@ -98,10 +101,12 @@ def read(session, *, cursor='0', limit='100', policy_revision=None):
                 'operation_kind': event['operation_kind'],
                 'changed_at': changed_at,
                 'summary': _record(document_id, summary),
-                'receipt': _record(document_id, receipt),
+                'receipt': _record(document_id, receipt) if can_receipt else None,
             })
-        authorize()
+        if authorize()[3] != can_receipt:
+            raise ApiError(409, 'SYNC_POLICY_CHANGED', 'Sales receipt access changed during sync')
         return dict(contract=1, scope=identity, policy_revision=revision,
+                    receipt_access=can_receipt,
                     from_cursor=position, next_cursor=next_cursor,
                     server_cursor=watermark, has_more=next_cursor < watermark,
                     changes=changes, observed_at=datetime.now(timezone.utc).isoformat())
