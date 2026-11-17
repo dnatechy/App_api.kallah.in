@@ -15,6 +15,7 @@ from werkzeug.security import generate_password_hash
 import test_platform_admin as admin
 from app.core.device_crypto import wrap_device_key, key_fingerprint
 from app.core.errors import ApiError
+from app.core.device_schema import has_device_replacement
 from app.modules.auth import service as auth
 from app.modules.devices import service as devices
 from app.modules.platform_admin import management as m
@@ -81,6 +82,10 @@ class DeviceReplacementTests(unittest.TestCase):
         self.environment.start()
         self.addCleanup(self.environment.stop)
         self.engine = Engine(self.f.engine)
+        probe = patch.object(devices, 'has_device_replacement',
+                             side_effect=lambda db: has_device_replacement(db.db))
+        probe.start()
+        self.addCleanup(probe.stop)
         for module in (auth, devices):
             binding = patch.object(module, 'get_engine', return_value=self.engine)
             binding.start()
@@ -188,4 +193,17 @@ class DeviceReplacementTests(unittest.TestCase):
             devices.activate(self.payload(key))
         self.assertEqual(denied.exception.code, 'REPLACEMENT_SOURCE_INACTIVE')
         self.assertIsNone(b['activation_claimed_at'])
+
+    def test_normal_first_activation_works_before_replacement_migration(self):
+        key = 'WXYZ-ABCD-EFGH-JKLM'
+        with self.f.engine.begin() as db:
+            db.execute(text('ALTER TABLE org_devices DROP COLUMN replaces_device_id'))
+            db.execute(update(m.plans).values(device_limit=2))
+            db.execute(insert(m.devices).values(device_id=2, tenant_id=1, branch_id=1,
+                license_id=1, platform='android', status='active',
+                install_key_digest=devices.normalize_key(key)))
+        b = devices.activate(self.payload(key))
+        self.assertEqual(b['device_id'], 2)
+        self.assertNotEqual(bytes.fromhex(b['sqlite_key_hex']), self.old_key)
+        self.assertEqual(auth.authenticate_access_token(self.access)['device_id'], 1)
 

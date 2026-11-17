@@ -1,3 +1,23 @@
+## 2026-11-17 - Existing device reads survive optional replacement schema rollout
+
+Connected Admin screen showed a fetch error plus misleading 0 server records.
+Exact hosting SQL/connection cause remains unverified. Confirmed source defect:
+new replaces_device_id was selected unconditionally, breaking existing device
+lists/details and activation on the pre-ALTER schema. This is now corrected.
+Management reads inspect only that optional column and use NULL when absent;
+all mandatory-field/connection errors still fail. Numeric search, scope, keys,
+permissions and device caps are preserved. Normal activation locks the original
+registration before probing the optional replacement pointer. No grant fallback,
+automatic DDL, source revocation or key copying is introduced.
+Only replace-device is blocked with DEVICE_REPLACEMENT_SCHEMA_REQUIRED until the
+operator applies the reviewed additive migration. Existing activation/read and
+same-installation rotation no longer require that ALTER. The read-only readiness
+tool reports the replacement column separately. Older historical mandatory-ALTER
+notes apply to replacement enablement, not this compatibility correction.
+API full299 total:291 PASS /8 DB skips; focused device22 total:21 PASS /1 DB skip.
+Admin52 PASS; analyzer clean. Native MariaDB/physical post-deploy UAT pending.
+No production SQL, hosting deployment, grants, keys or phone installation changed.
+
 ## 2026-11-17 - Reviewed device replacement and Owner business restrictions
 
 New signed Admin operation replace-device creates B as a separate unclaimed

@@ -10,10 +10,11 @@ import secrets
 from werkzeug.security import generate_password_hash
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, String,
-                        DateTime, LargeBinary, select, update, insert, func, and_, or_)
+                        DateTime, LargeBinary, select, update, insert, func, and_, or_, literal)
 from . import crypto as c, tables as a
 from . import license_key_vault as vault
 from app.core import feature_policy
+from app.core.device_schema import has_device_replacement
 
 meta = MetaData()
 
@@ -165,12 +166,23 @@ def target_id(name, row):
     return '~'.join(str(row[key]) for key in keys)
 
 
+def read_columns(db, name, tbl):
+    if name != 'devices':
+        return list(tbl.c)
+    # Open the table in this transaction before inspecting its optional column.
+    # MySQL retains the metadata lock, so ALTER cannot race a legacy projection.
+    db.execute(select(tbl.c.device_id).limit(0))
+    replacement_ready = has_device_replacement(db)
+    return [column if column.name != 'replaces_device_id' or replacement_ready
+            else literal(None, type_=column.type).label(column.name) for column in tbl.c]
+
+
 def snapshot(db, name, target):
     tbl, pk, _ = resource(name)
     ordering = [tbl.c[key] for key in ((pk,) if isinstance(pk, str) else pk)]
     if name == 'tenants':
         ordering.append(tbl.c.branch_id)
-    rows = [dict(r) for r in db.execute(select(tbl).where(condition(name, target)).order_by(*ordering).with_for_update()).mappings()]
+    rows = [dict(r) for r in db.execute(select(*read_columns(db, name, tbl)).where(condition(name, target)).order_by(*ordering).with_for_update()).mappings()]
     if name == 'plans' and rows:
         rows[0]['enabled_features'] = list(db.execute(select(entitlements.c.feature_id).where(entitlements.c.plan_id == rows[0]['plan_id'], entitlements.c.is_enabled == 1).order_by(entitlements.c.feature_id).with_for_update()).scalars())
     return rows
@@ -214,6 +226,7 @@ def project(db, name, row, rows=None):
 
 def listing(db, name, params):
     tbl, pk, _ = resource(name)
+    columns = read_columns(db, name, tbl)
     page = number(params.get('page', 1))
     size = min(number(params.get('page_size', 20)), 50)
     if page > 10000:
@@ -266,13 +279,13 @@ def listing(db, name, params):
         clauses.append(tbl.c[status_field] == str(params['status'])[:20])
     if params.get('q'):
         query = str(params['q'])[:100].replace('!', '!!').replace('%', '!%').replace('_', '!_')
-        searchable = [col for col in tbl.c if col.name.endswith(('_name', '_code'))
+        searchable = [col for col in columns if col.name.endswith(('_name', '_code'))
                       or col.name in ('email', 'device_label', 'role_code', 'feature_group', 'module_code', 'timezone_name', 'platform')]
         matches = [col.like('%' + query + '%', escape='!') for col in searchable]
         # Exact numeric matches retain BIGINT precision and never interpolate SQL.
         raw_query = str(params['q'])[:100].strip()
         if re.fullmatch(r'[0-9]{1,19}', raw_query) and 0 <= int(raw_query) <= 2 ** 63 - 1:
-            matches.extend(col == int(raw_query) for col in tbl.c if col.name.endswith('_id'))
+            matches.extend(col == int(raw_query) for col in columns if col.name.endswith('_id'))
         if matches:
             clauses.append(or_(*matches))
     order = pk if isinstance(pk, str) else pk[0]
@@ -292,7 +305,7 @@ def listing(db, name, params):
             items.append(project(db, name, rows[0], rows))
     else:
         count = db.execute(select(func.count()).select_from(tbl).where(*clauses)).scalar_one()
-        rows = db.execute(select(tbl).where(*clauses).order_by(
+        rows = db.execute(select(*columns).where(*clauses).order_by(
             sort_col, *(tbl.c[k] for k in ((pk,) if isinstance(pk, str) else pk))
         ).limit(size).offset((page - 1) * size)).mappings()
         items = [project(db, name, dict(row)) for row in rows]
@@ -1024,6 +1037,9 @@ def verify_device_key_rotation(record):
 
 def verify_device_replacement(db, record):
     """A signed replacement preserves A and creates an unclaimed registration B."""
+    if not has_device_replacement(db):
+        c.fail('DEVICE_REPLACEMENT_SCHEMA_REQUIRED', 503,
+               'Device replacement requires the reviewed additive database migration')
     verify_device_key_rotation(record)
     if (record['activation_claimed_at'] is None
             or not record.get('activation_request_id')):

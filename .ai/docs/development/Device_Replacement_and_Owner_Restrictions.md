@@ -5,14 +5,40 @@ phone activation/reset or existing key mutation was performed by this task.
 
 ## Operator release prerequisite
 
-This is **not a code-only release**. Before deploying this API, an authorized
-operator must review/backup and apply
+Existing device reads, details, search, same-installation key rotation and normal
+activation now support the pre-migration schema. Deploying the compatibility
+correction does not require a production ALTER. Before **using device replacement**,
+an authorized operator must review/backup and apply
 `.ai/database/migrations/20261117_device_replacement.sql` to add the nullable
 `org_devices.replaces_device_id` column and its index. Check the column/index
 first; the ALTER is intentionally not a blind repeatable migration. Existing
 rows receive NULL. Do not run a tenant dump, seed script or key regeneration.
-The existing read-only activation readiness tool now checks the new column.
+The read-only activation readiness tool reports the new column separately from
+mandatory normal-activation prerequisites. Missing optional schema blocks only
+replacement with DEVICE_REPLACEMENT_SCHEMA_REQUIRED, before any claim/key write.
 Deployment and actual database execution remain pending operator action.
+
+## 2026-11-17 compatibility correction
+
+A connected Admin phone showed a Devices fetch error with misleading zero-record
+counts. Hosting's exact database error was not accessible. A source regression
+was independently reproduced: selecting the new replaces_device_id column made
+the entire existing device list and activation query fail before the ALTER.
+
+Device reads now probe only that optional column and project NULL when absent;
+all mandatory fields, exact scope, sorting/search and authorization stay intact.
+Missing mandatory fields/connection errors still fail rather than returning an
+empty list. The probe is not cached. The read opens the table in the same server
+transaction before inspection, retaining MySQL metadata locking against DDL races.
+Activation locks the original registration before probing the optional pointer.
+Replacement still requires its real column and all previous signed approval,
+license-cap, independent-key and atomic source-revocation protections.
+
+Evidence: full API299 total,291 PASS /8 DB-class skips; Admin52 PASS; analyzer
+clean. The added regression uses an actual in-memory pre-ALTER schema and covers
+list/detail/numeric search/rotation, ordinary first activation, replacement denial
+and mandatory-schema failure. Native MariaDB and physical post-deploy UAT remain
+pending. No hosting data, keys or grants were modified.
 
 ## Approved flow
 

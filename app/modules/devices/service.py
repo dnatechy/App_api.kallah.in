@@ -12,6 +12,7 @@ from werkzeug.security import check_password_hash
 
 from app.core.database import get_engine
 from app.core.errors import ApiError
+from app.core.device_schema import has_device_replacement
 from app.core.device_crypto import (
     wrap_device_key, unwrap_device_key, key_fingerprint, create_offline_lease,
 )
@@ -50,7 +51,7 @@ def _time_iso(value):
 CLAIM_SQL = text("""
 SELECT d.device_id,d.tenant_id,d.branch_id,d.license_id,d.install_key_digest,d.platform,
        d.status AS device_status,d.revoked_at,d.activation_claimed_at,
-       d.installation_instance_id,d.activation_request_id,d.replaces_device_id,
+       d.installation_instance_id,d.activation_request_id,
        l.status AS license_status,l.valid_from,l.valid_until,
        t.tenant_status,t.branch_status,t.tenant_name,t.branch_name,
        p.plan_code,p.device_limit,
@@ -167,7 +168,14 @@ def activate(data: dict):
                 db.execute(text("SELECT license_id FROM org_licenses "
                                 "WHERE license_id=:lid FOR UPDATE"),
                            {"lid": actor["license_id"]})
-                replacement = actor.get('replaces_device_id')
+                # CLAIM_SQL has already locked this table/registration. Only
+                # replacement needs the optional additive column; existing
+                # activation must keep working before the operator's migration.
+                replacement = None
+                if has_device_replacement(db):
+                    replacement = db.execute(text(
+                        'SELECT replaces_device_id FROM org_devices WHERE device_id=:did'
+                    ), {'did': actor['device_id']}).scalar_one()
                 if replacement is not None:
                     source = db.execute(text("""
                       SELECT device_id FROM org_devices

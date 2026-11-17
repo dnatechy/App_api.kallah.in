@@ -24,8 +24,7 @@ TABLES = (
 )
 COLUMNS = {
     "org_devices": ("activation_claimed_at", "installation_instance_id",
-                    "activation_request_id", "install_key_digest", "license_id",
-                    "replaces_device_id"),
+                    "activation_request_id", "install_key_digest", "license_id"),
     "org_device_sqlite_keys": ("device_id", "wrapped_key",
                                 "key_fingerprint", "tenant_id", "branch_id"),
     "org_auth_sessions": ("session_id", "current_refresh_hash",
@@ -93,6 +92,10 @@ def main() -> int:
                 for column in column_names:
                     ok = _report("Column exists: " + table + "." + column,
                                  (table, column) in columns) and ok
+            replacement_ready = ('org_devices', 'replaces_device_id') in columns
+            print('INFO Device replacement schema: ' + (
+                'PRESENT' if replacement_ready else
+                'NOT PRESENT; existing activation/read supported, replacement blocked'))
     except Exception as exc:
         # Never print raw DB exception text, SQL, credentials or host details.
         ok = _report("MySQL connection/schema inspection (" +
