@@ -111,6 +111,92 @@ class SaleChangesTests(unittest.TestCase):
         self.assertEqual(self.fixture.get('/sales/' + str(doc)).json['data']['document']['note'],
                          'Corrected from device B')
 
+    def test_pending_upi_draft_edit_updates_same_bill_amount_without_confirming_payment(self):
+        start = self.watermark()
+        made = self.fixture.post(self.fixture.sale(pending=True))
+        self.assertEqual(made.status_code, 200, made.json)
+        doc = made.json['data']['entity_id']
+        before = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        payment_id = before['payments'][0]['payment_id']
+        self.assertEqual(before['total_paise'], 1200)
+        with self.engine.connect() as db:
+            stock_before = db.execute(text("""
+                SELECT on_hand_qty,balance_version FROM inv_stock_balances
+                WHERE tenant_id=7 AND branch_id=11 AND product_id=10
+            """)).first()
+        action = self.fixture.op('sale_draft_update', {
+            'document_id': doc, 'expected_version': 1, 'customer_id': None,
+            'note': 'Updated before payment confirmation',
+            'lines': [{
+                'product_id': 10, 'quantity': '2', 'unit_price_paise': 1200,
+                'product_version': 1, 'balance_version': 1,
+            }],
+        })
+        saved = self.fixture.post(action)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertEqual(saved.json['data']['entity_id'], doc)
+        self.assertEqual(saved.json['data']['record_version'], 2)
+        after = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(after['document_id'], doc)
+        self.assertEqual(after['number'], before['number'])
+        self.assertEqual(after['status'], 'draft')
+        self.assertEqual(after['record_version'], 2)
+        self.assertEqual(after['total_paise'], 2400)
+        self.assertEqual(after['lines'][0]['quantity'], '2.000')
+        self.assertEqual(after['note'], 'Updated before payment confirmation')
+        self.assertEqual(after['payments'][0]['payment_id'], payment_id)
+        self.assertEqual(after['payments'][0]['amount_paise'], 2400)
+        self.assertEqual(after['payments'][0]['status'], 'pending')
+        with self.engine.connect() as db:
+            self.assertEqual(stock_before, db.execute(text("""
+                SELECT on_hand_qty,balance_version FROM inv_stock_balances
+                WHERE tenant_id=7 AND branch_id=11 AND product_id=10
+            """)).first())
+            self.assertEqual(db.execute(text("""
+                SELECT COUNT(*) FROM inv_stock_movements
+                WHERE tenant_id=7 AND branch_id=11 AND document_id=:doc
+            """), {'doc': doc}).scalar_one(), 0)
+        replay = self.fixture.post(action)
+        self.assertEqual(replay.status_code, 200, replay.json)
+        stale = self.fixture.post(self.fixture.op('sale_draft_update', action['payload']))
+        self.assertEqual(stale.status_code, 409, stale.json)
+        self.assertEqual(stale.json['error']['code'], 'SALE_VERSION_CONFLICT')
+        feed = self.feed(start)
+        self.assertEqual(feed.status_code, 200, feed.json)
+        self.assertEqual([e['operation_kind'] for e in feed.json['data']['changes']],
+                         ['post', 'update'])
+        self.assertEqual(feed.json['data']['changes'][-1]['summary']['record']['total_paise'], 2400)
+
+    def test_pending_upi_provider_reference_blocks_edit_and_delete(self):
+        created = self.fixture.post(self.fixture.sale(pending=True))
+        self.assertEqual(created.status_code, 200, created.json)
+        doc = created.json['data']['entity_id']
+        with self.engine.begin() as db:
+            db.execute(text("""
+                UPDATE fin_payments SET provider_name='Paytm',
+                  payment_reference='verified-provider-reference'
+                WHERE tenant_id=7 AND branch_id=11 AND document_id=:doc
+            """), {'doc': doc})
+        draft = self.fixture.op('sale_draft_update', {
+            'document_id': doc, 'expected_version': 1, 'customer_id': None,
+            'note': 'Attempted edit', 'lines': [{
+                'product_id': 10, 'quantity': '2', 'unit_price_paise': 1200,
+                'product_version': 1, 'balance_version': 1,
+            }],
+        })
+        edit = self.fixture.post(draft)
+        self.assertEqual(edit.status_code, 409, edit.json)
+        self.assertEqual(edit.json['error']['code'], 'UPI_PAYMENT_REVIEW_REQUIRED')
+        delete = self.fixture.post(self.fixture.op('sale_cancel_pending', {
+            'document_id': doc, 'expected_version': 1,
+        }))
+        self.assertEqual(delete.status_code, 409, delete.json)
+        self.assertEqual(delete.json['error']['code'], 'SALE_DELETE_REQUIRES_REVERSAL')
+        unchanged = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(unchanged['status'], 'draft')
+        self.assertEqual(unchanged['record_version'], 1)
+        self.assertEqual(unchanged['payments'][0]['status'], 'pending')
+
     def test_pending_upi_delete_is_versioned_and_never_physically_erases_bill(self):
         start = self.watermark()
         created = self.fixture.post(self.fixture.sale(pending=True))
