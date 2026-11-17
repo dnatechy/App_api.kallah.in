@@ -412,7 +412,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
     doc = sync._positive(payload['document_id'], 'document_id')
     expected = sync._positive(payload['expected_version'], 'expected_version')
     note = payload['note']
-    if not isinstance(note, str) or len(note) > 255 or any(ord(c) < 32 and c not in '\\n\\t' for c in note):
+    if not isinstance(note, str) or len(note) > 255 or any(ord(c) < 32 and c not in ('\n', '\t') for c in note):
         raise ApiError(400, 'INVALID_DOCUMENT', 'Invalid draft note')
     source = payload['lines']
     if not isinstance(source, list) or not 1 <= len(source) <= 100:
