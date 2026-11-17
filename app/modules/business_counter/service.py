@@ -31,7 +31,7 @@ FEATURES = {
     'cash_out': ('cash.cash_out',),
     'sale_cash': ('sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
     'sale_upi_pending': ('sales.create', 'sales.post'),
-    'sale_metadata_update': ('sales.post', 'sales.draft_edit'),
+    'sale_metadata_update': ('sales.view', 'sales.post', 'sales.draft_edit'),
     'customer_create': ('customer.manage',),
     'customer_update': ('customer.manage',),
     'customer_archive': ('customer.manage',),
