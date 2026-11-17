@@ -310,7 +310,7 @@ def _sale_metadata_update(db, scope, session, payload):
         raise ApiError(404, 'SALE_NOT_FOUND', 'Sale does not belong to this branch')
     if int(row['record_version']) != expected:
         raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed on another device; refresh before editing')
-    if row['doc_status'] not in ('draft', 'posted'):
+    if row['doc_status'] not in ('draft', 'confirmed', 'posted'):
         raise ApiError(409, 'SALE_NOT_EDITABLE', 'This sale status is not editable')
     if row['customer_id'] == customer and (row['document_note'] or '') == note:
         raise ApiError(409, 'SALE_UNCHANGED', 'No Sale details were changed')
