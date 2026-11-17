@@ -117,6 +117,10 @@ class SaleChangesTests(unittest.TestCase):
         self.assertEqual(made.status_code, 200, made.json)
         doc = made.json['data']['entity_id']
         before = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        # New UPI bills are recorded as confirmed even while funds are pending.
+        # This status must be editable, with provider/stock guards still intact.
+        self.assertEqual(before['status'], 'confirmed')
+        self.assertEqual(before['payments'][0]['status'], 'pending')
         payment_id = before['payments'][0]['payment_id']
         self.assertEqual(before['total_paise'], 1200)
         with self.engine.connect() as db:
