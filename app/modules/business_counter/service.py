@@ -32,6 +32,7 @@ FEATURES = {
     'sale_cash': ('sales.create', 'sales.post', 'sales.checkout_cash', 'cash.cash_sale_entry'),
     'sale_upi_pending': ('sales.create', 'sales.post'),
     'sale_metadata_update': ('sales.view', 'sales.post', 'sales.draft_edit'),
+    'sale_cancel_pending': ('sales.view', 'sales.post', 'sales.draft_edit'),
     'customer_create': ('customer.manage',),
     'customer_update': ('customer.manage',),
     'customer_archive': ('customer.manage',),
@@ -329,6 +330,73 @@ def _sale_metadata_update(db, scope, session, payload):
     return document_id, expected + 1
 
 
+def _sale_cancel_pending(db, scope, payload):
+    """Versioned cancellation, never destructive removal of posted financial data.
+
+    Only a draft with a pending UPI request, no paid funds, no cash ledger,
+    no stock movements and no dependent documents can be cancelled. The bill
+    identity, lines and payment evidence remain available for audit/recovery.
+    """
+    if set(payload) != {'document_id', 'expected_version'}:
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Exact sale cancellation fields required')
+    document_id = sync._positive(payload['document_id'], 'document_id')
+    expected = sync._positive(payload['expected_version'], 'expected_version')
+    args = {**scope, 'doc': document_id}
+    bill = db.execute(text("""
+        SELECT document_id,record_version,doc_status,posted_at
+        FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+          AND document_id=:doc AND doc_type='sale'
+    """), args).mappings().first()
+    if bill is None:
+        raise ApiError(404, 'SALE_NOT_FOUND', 'Bill not found in this branch')
+    if int(bill['record_version']) != expected:
+        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed on another device; refresh first')
+    if bill['doc_status'] != 'draft' or bill['posted_at'] is not None:
+        raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
+                       'Posted or paid sales require an audited refund/reversal, not Delete')
+    payments = db.execute(text("""
+        SELECT payment_id,payment_method,payment_status,direction
+        FROM fin_payments WHERE tenant_id=:tid AND branch_id=:bid
+          AND document_id=:doc
+    """), args).mappings().all()
+    if not payments or any(
+        p['payment_method'] != 'upi' or p['payment_status'] != 'pending'
+        or p['direction'] != 'in' for p in payments
+    ):
+        raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
+                       'Only unconfirmed pending UPI drafts can be cancelled')
+    has_cash = db.execute(text("""
+        SELECT 1 FROM fin_cash_entries e
+        JOIN fin_payments p ON p.payment_id=e.source_payment_id
+          AND p.tenant_id=e.tenant_id AND p.branch_id=e.branch_id
+        WHERE p.tenant_id=:tid AND p.branch_id=:bid AND p.document_id=:doc
+        LIMIT 1
+    """), args).first()
+    has_stock = db.execute(text("""
+        SELECT 1 FROM inv_stock_movements WHERE tenant_id=:tid
+          AND branch_id=:bid AND document_id=:doc LIMIT 1
+    """), args).first()
+    has_dependent = db.execute(text("""
+        SELECT 1 FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+          AND source_document_id=:doc LIMIT 1
+    """), args).first()
+    if has_cash or has_stock or has_dependent:
+        raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
+                       'Bill already has linked financial, stock or return activity')
+    db.execute(text("""
+        UPDATE fin_payments SET payment_status='void',updated_at=UTC_TIMESTAMP()
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+          AND direction='in' AND payment_method='upi' AND payment_status='pending'
+    """), args)
+    db.execute(text("""
+        UPDATE ops_documents SET doc_status='cancelled',
+          record_version=record_version+1,updated_at=UTC_TIMESTAMP()
+        WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
+          AND doc_type='sale' AND doc_status='draft' AND record_version=:ver
+    """), {**args, 'ver': expected})
+    return document_id, expected+1
+
+
 def post(session, operation):
     if not isinstance(operation, dict) or set(operation) != {'operation_id', 'local_sequence', 'actor_user_id', 'kind', 'payload'}:
         raise ApiError(400, 'INVALID_OPERATION', 'Exact counter operation fields required')
@@ -354,7 +422,10 @@ def post(session, operation):
             return _receipt(db, scope, opid)
         if sync._row(db, sync.SEQUENCE_SQL, args):
             raise ApiError(409, 'SEQUENCE_CONFLICT', 'Device sequence already used')
-        if kind == 'sale_metadata_update':
+        if kind == 'sale_cancel_pending':
+            entity, version = _sale_cancel_pending(db, scope, payload)
+            entity_type, events = 'sale_document', []
+        elif kind == 'sale_metadata_update':
             entity, version = _sale_metadata_update(db, scope, session, payload)
             entity_type, events = 'sale_document', []
         elif kind.startswith('customer_'):
@@ -409,7 +480,7 @@ def post(session, operation):
             request_sha256,entity_type,entity_key,operation_kind,process_status,result_code,result_entity_key,last_change_seq)
             VALUES(:tid,:bid,:did,:uid,:opid,:local_seq,:digest,:type,:key,:operation_kind,'applied',:code,:key,:change)"""),
             {**args, 'digest': digest, 'type': entity_type, 'key': str(entity), 'code': 'BUSINESS_' + kind.upper(), 'change': change,
-             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind == 'customer_archive' else 'post' if kind == 'order_convert_cash' else 'update' if kind == 'sale_metadata_update' or kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
+             'operation_kind': 'create' if kind in ('customer_create', 'asset_create', 'asset_maintenance_create', 'employee_profile_create', 'employee_clock_in', 'order_create', 'expense_create') else 'delete' if kind in ('customer_archive', 'sale_cancel_pending') else 'post' if kind == 'order_convert_cash' else 'update' if kind == 'sale_metadata_update' or kind.startswith(('customer_', 'asset_', 'employee_', 'order_', 'expense_', 'branch_', 'pos_')) else 'post'})
         return _receipt(db, scope, opid, replayed=False)
 
 
@@ -423,7 +494,7 @@ def _receipt(db, scope, opid, *, replayed=True):
     if kind not in FEATURES:
         raise ApiError(409, 'BUSINESS_RECEIPT_INVALID', 'Unsupported counter receipt')
     version = None
-    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')) or kind == 'sale_metadata_update':
+    if row['entity_type'] == 'branch_preferences' or kind == 'branch_profile_update' or kind.startswith(('customer_', 'asset_', 'employee_clock_', 'order_', 'expense_')) or kind in ('sale_metadata_update', 'sale_cancel_pending'):
         version = db.execute(text("SELECT record_version FROM ops_sync_changes WHERE tenant_id=:tid AND branch_id=:bid AND origin_operation_id=:opid AND entity_type=:type"), {**scope, 'opid': opid, 'type': row['entity_type']}).scalar_one()
     maintenance_id = None
     sale_document_id = None
