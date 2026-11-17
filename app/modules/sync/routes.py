@@ -54,6 +54,17 @@ def operational_dashboard_sources(kind):
     return response
 
 
+@blueprint.get('/sync/operational/sales/changes')
+@require_authentication
+def operational_sales_changes():
+    from . import sales_changes
+    from app.modules.business_counter.routes import query
+    response = make_response(success(sales_changes.read(
+        g.auth_session, **query('cursor', 'limit', 'policy_revision'))))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
 @blueprint.get('/sync/operational/customers/<mode>')
 @require_authentication
 def operational_customers(mode):
