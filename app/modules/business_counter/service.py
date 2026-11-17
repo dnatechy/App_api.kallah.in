@@ -416,7 +416,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
         raise ApiError(400, 'INVALID_DOCUMENT', 'Invalid draft note')
     source = payload['lines']
     if not isinstance(source, list) or not 1 <= len(source) <= 100:
-        raise ApiError(400, 'INVALID_DOCUMENT', 'Draft requires 1 to 100 products')
+        raise ApiError(400, 'INVALID_DOCUMENT', 'Recorded UPI Sale requires 1 to 100 products')
     args = {**scope, 'doc': doc}
     bill = db.execute(text("""
         SELECT document_id,record_version,doc_status,posted_at,customer_id,
@@ -427,7 +427,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
     if bill is None:
         raise ApiError(404, 'SALE_NOT_FOUND', 'Bill unavailable in current branch')
     if int(bill['record_version']) != expected:
-        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed; reopen the current draft')
+        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Sale changed; reopen the current bill')
     if bill['doc_status'] != 'draft' or bill['posted_at'] is not None:
         raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Only unverified UPI sales are editable here')
     payments = db.execute(text("""
@@ -454,7 +454,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
         SELECT 1 FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
           AND source_document_id=:doc LIMIT 1
     """), args).first():
-        raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Financially linked draft cannot be changed')
+        raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Financially linked UPI Sale cannot be changed')
     customer = payload['customer_id']
     if customer is not None:
         customer = sync._positive(customer, 'customer_id')
@@ -481,7 +481,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
             raise ApiError(400, 'INVALID_DOCUMENT', 'Exact product, quantity and price required')
         pid = sync._positive(raw['product_id'], 'product_id')
         if pid in seen:
-            raise ApiError(400, 'INVALID_DOCUMENT', 'Combine duplicate draft items')
+            raise ApiError(400, 'INVALID_DOCUMENT', 'Combine duplicate UPI Sale items')
         seen.add(pid)
         current = product(db, scope, pid)
         price = finance.integer(raw['unit_price_paise'], 'unit_price_paise')
@@ -498,14 +498,14 @@ def _sale_draft_update(db, scope, session, payload, engine):
         if sync._positive(raw['balance_version'], 'balance_version', allow_zero=True) != balance:
             raise ApiError(409, 'STOCK_VERSION_CONFLICT', 'Stock baseline changed; reload product')
         if current['track_stock'] and before < qty:
-            raise ApiError(409, 'NEGATIVE_STOCK_BLOCKED', 'Insufficient stock for draft')
+            raise ApiError(409, 'NEGATIVE_STOCK_BLOCKED', 'Insufficient stock for UPI Sale')
         lines.append((pid, stock.decimal_text(qty), price, amount, current))
     if total <= 0:
         raise ApiError(400, 'INVALID_AMOUNT', 'Draft total must be positive')
     new_signature = [(line[0], line[1], line[2]) for line in lines]
     if (new_signature == current_signature and customer == bill['customer_id']
             and note == (bill['document_note'] or '')):
-        raise ApiError(409, 'SALE_UNCHANGED', 'No UPI draft details changed')
+        raise ApiError(409, 'SALE_UNCHANGED', 'No UPI Sale details changed')
     # Replacing unpaid draft lines is safe only after all checks above. It is
     # NOT a posted-sale refund or an inventory adjustment.
     db.execute(text("""
