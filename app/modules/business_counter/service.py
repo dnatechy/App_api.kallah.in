@@ -256,7 +256,7 @@ def _sale(db, scope, session, opid, kind, payload, engine):
     doc = db.execute(text("""INSERT INTO ops_documents(tenant_id,branch_id,doc_type,doc_number,request_key,
         doc_status,customer_id,created_by_user_id,document_note,subtotal_amount,grand_total_amount,document_at,posted_at)
         VALUES(:tid,:bid,'sale',:number,:key,:status,:customer,:uid,:note,:total,:total,:stamp,:posted)"""),
-        {**scope, 'number': number, 'key': 'sale:' + opid, 'status': 'draft' if pending else 'posted',
+        {**scope, 'number': number, 'key': 'sale:' + opid, 'status': 'confirmed' if pending else 'posted',
          'customer': customer, 'note': 'UPI pending trusted provider verification' if pending else 'Cash received; zero tax/discount',
          'total': finance.money(total), 'stamp': stamp, 'posted': None if pending else stamp}).lastrowid
     events = []
@@ -334,7 +334,7 @@ def _sale_metadata_update(db, scope, session, payload):
 def _sale_cancel_pending(db, scope, payload):
     """Versioned cancellation, never destructive removal of posted financial data.
 
-    Only a draft with a pending UPI request, no paid funds, no cash ledger,
+    Only a recorded unpaid UPI sale, no paid funds, no cash ledger,
     no stock movements and no dependent documents can be cancelled. The bill
     identity, lines and payment evidence remain available for audit/recovery.
     """
@@ -352,7 +352,7 @@ def _sale_cancel_pending(db, scope, payload):
         raise ApiError(404, 'SALE_NOT_FOUND', 'Bill not found in this branch')
     if int(bill['record_version']) != expected:
         raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed on another device; refresh first')
-    if bill['doc_status'] != 'draft' or bill['posted_at'] is not None:
+    if bill['doc_status'] not in ('draft', 'confirmed') or bill['posted_at'] is not None:
         raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
                        'Posted or paid sales require an audited refund/reversal, not Delete')
     payments = db.execute(text("""
@@ -367,7 +367,7 @@ def _sale_cancel_pending(db, scope, payload):
         or p['confirmed_at'] is not None for p in payments
     ):
         raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
-                       'Only unconfirmed pending UPI drafts can be cancelled')
+                       'Only unverified UPI sales can be cancelled')
     has_cash = db.execute(text("""
         SELECT 1 FROM fin_cash_entries e
         JOIN fin_payments p ON p.payment_id=e.source_payment_id
@@ -395,7 +395,7 @@ def _sale_cancel_pending(db, scope, payload):
         UPDATE ops_documents SET doc_status='cancelled',
           record_version=record_version+1,updated_at=UTC_TIMESTAMP()
         WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
-          AND doc_type='sale' AND doc_status='draft' AND record_version=:ver
+          AND doc_type='sale' AND doc_status IN ('draft','confirmed') AND record_version=:ver
     """), {**args, 'ver': expected})
     return document_id, expected+1
 
@@ -429,7 +429,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
     if int(bill['record_version']) != expected:
         raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed; reopen the current draft')
     if bill['doc_status'] != 'draft' or bill['posted_at'] is not None:
-        raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Only unpaid UPI drafts are editable here')
+        raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Only unverified UPI sales are editable here')
     payments = db.execute(text("""
         SELECT payment_id,payment_method,payment_status,direction,
                provider_name,payment_reference,confirmed_at
@@ -532,7 +532,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
           subtotal_amount=:total,grand_total_amount=:total,
           record_version=record_version+1,updated_at=UTC_TIMESTAMP()
         WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc
-          AND doc_status='draft' AND record_version=:version
+          AND doc_status IN ('draft','confirmed') AND record_version=:version
     """), {**args, 'customer': customer, 'note': note, 'total': finance.money(total), 'version': expected})
     return doc, expected + 1
 
