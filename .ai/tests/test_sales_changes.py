@@ -111,6 +111,79 @@ class SaleChangesTests(unittest.TestCase):
         self.assertEqual(self.fixture.get('/sales/' + str(doc)).json['data']['document']['note'],
                          'Corrected from device B')
 
+    def test_pending_upi_delete_is_versioned_and_never_physically_erases_bill(self):
+        start = self.watermark()
+        created = self.fixture.post(self.fixture.sale(pending=True))
+        self.assertEqual(created.status_code, 200, created.json)
+        doc = created.json['data']['entity_id']
+        before = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(before['status'], 'draft')
+        self.assertEqual(before['payments'][0]['status'], 'pending')
+        pending_operation = self.fixture.op('sale_cancel_pending', {
+            'document_id': doc, 'expected_version': 1,
+        })
+        cancelled = self.fixture.post(pending_operation)
+        self.assertEqual(cancelled.status_code, 200, cancelled.json)
+        self.assertEqual(cancelled.json['data']['entity_id'], doc)
+        self.assertEqual(cancelled.json['data']['record_version'], 2)
+        after = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(after['document_id'], doc)
+        self.assertEqual(after['number'], before['number'])
+        self.assertEqual(after['status'], 'cancelled')
+        self.assertEqual(after['record_version'], 2)
+        self.assertEqual(after['lines'], before['lines'])
+        self.assertEqual(after['total_paise'], before['total_paise'])
+        self.assertEqual(after['payments'][0]['status'], 'void')
+        self.assertEqual(self.fixture.post(pending_operation).status_code, 200)
+        self.assertEqual(self.fixture.post(self.fixture.op('sale_cancel_pending', {
+            'document_id': doc, 'expected_version': 1,
+        })).status_code, 409)
+        changes = self.feed(start)
+        self.assertEqual(changes.status_code, 200, changes.json)
+        self.assertEqual(
+            [row['operation_kind'] for row in changes.json['data']['changes']],
+            ['post', 'delete'],
+        )
+        self.assertEqual(
+            changes.json['data']['changes'][-1]['summary']['record']['status'],
+            'cancelled',
+        )
+
+    def test_delete_rejects_confirmed_cash_without_stock_or_payment_mutation(self):
+        opened = self.fixture.post(self.fixture.op('cash_open', {'opening_paise': 0}))
+        self.assertEqual(opened.status_code, 200, opened.json)
+        created = self.fixture.post(self.fixture.sale())
+        self.assertEqual(created.status_code, 200, created.json)
+        doc = created.json['data']['entity_id']
+        before = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        with self.engine.connect() as db:
+            stock_before = db.execute(text("""
+                SELECT on_hand_qty,balance_version FROM inv_stock_balances
+                WHERE tenant_id=7 AND branch_id=11 AND product_id=10
+            """)).first()
+            cash_before = db.execute(text("""
+                SELECT COUNT(*) FROM fin_cash_entries e
+                JOIN fin_payments p ON p.payment_id=e.source_payment_id
+                WHERE p.tenant_id=7 AND p.branch_id=11 AND p.document_id=:doc
+            """), {'doc': doc}).scalar_one()
+        outcome = self.fixture.post(self.fixture.op('sale_cancel_pending', {
+            'document_id': doc, 'expected_version': before['record_version'],
+        }))
+        self.assertEqual(outcome.status_code, 409, outcome.json)
+        self.assertEqual(outcome.json['error']['code'], 'SALE_DELETE_REQUIRES_REVERSAL')
+        after = self.fixture.get('/sales/' + str(doc)).json['data']['document']
+        self.assertEqual(after, before)
+        with self.engine.connect() as db:
+            self.assertEqual(stock_before, db.execute(text("""
+                SELECT on_hand_qty,balance_version FROM inv_stock_balances
+                WHERE tenant_id=7 AND branch_id=11 AND product_id=10
+            """)).first())
+            self.assertEqual(cash_before, db.execute(text("""
+                SELECT COUNT(*) FROM fin_cash_entries e
+                JOIN fin_payments p ON p.payment_id=e.source_payment_id
+                WHERE p.tenant_id=7 AND p.branch_id=11 AND p.document_id=:doc
+            """), {'doc': doc}).scalar_one())
+
     def test_scope_capabilities_and_strict_parameters(self):
         self.assertEqual(self.fixture.get('/sync/operational/sales/changes').status_code, 409)
         for suffix in ('&tenant_id=8', '&cursor=-1', '&cursor=1&cursor=2',
