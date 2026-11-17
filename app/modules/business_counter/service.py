@@ -309,7 +309,7 @@ def _sale_metadata_update(db, scope, session, payload):
     if row is None:
         raise ApiError(404, 'SALE_NOT_FOUND', 'Sale does not belong to this branch')
     if int(row['record_version']) != expected:
-        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed on another device; refresh before editing')
+        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill version differs from the saved edit; refresh before editing')
     if row['doc_status'] not in ('draft', 'confirmed', 'posted'):
         raise ApiError(409, 'SALE_NOT_EDITABLE', 'This sale status is not editable')
     if row['customer_id'] == customer and (row['document_note'] or '') == note:
@@ -351,7 +351,7 @@ def _sale_cancel_pending(db, scope, payload):
     if bill is None:
         raise ApiError(404, 'SALE_NOT_FOUND', 'Bill not found in this branch')
     if int(bill['record_version']) != expected:
-        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill changed on another device; refresh first')
+        raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Bill version differs from the saved cancellation; refresh first')
     if bill['doc_status'] not in ('draft', 'confirmed') or bill['posted_at'] is not None:
         raise ApiError(409, 'SALE_DELETE_REQUIRES_REVERSAL',
                        'Posted or paid sales require an audited refund/reversal, not Delete')
@@ -428,7 +428,7 @@ def _sale_draft_update(db, scope, session, payload, engine):
         raise ApiError(404, 'SALE_NOT_FOUND', 'Bill unavailable in current branch')
     if int(bill['record_version']) != expected:
         raise ApiError(409, 'SALE_VERSION_CONFLICT', 'Sale changed; reopen the current bill')
-    if bill['doc_status'] != 'draft' or bill['posted_at'] is not None:
+    if bill['doc_status'] not in ('draft', 'confirmed') or bill['posted_at'] is not None:
         raise ApiError(409, 'SALE_DRAFT_NOT_EDITABLE', 'Only unverified UPI sales are editable here')
     payments = db.execute(text("""
         SELECT payment_id,payment_method,payment_status,direction,
