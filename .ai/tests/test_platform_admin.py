@@ -41,6 +41,7 @@ class AdminSecurityTests(unittest.TestCase):
             db.execute(insert(m.licenses).values(license_id=1, tenant_id=1, branch_id=1, plan_id=1, status='active', activation_key_digest=b'x'*32, valid_from=m.utc()-timedelta(days=1), valid_until=m.utc()+timedelta(days=30), created_at=m.utc(), updated_at=m.utc()))
         self.auth = {}
         self.csrf = ''
+        self.pos_session_id = c.uid()
 
     def tearDown(self):
         self.vault_env.stop()
@@ -52,6 +53,21 @@ class AdminSecurityTests(unittest.TestCase):
         extra.update(headers or {})
         return (self.phone if phone else self.web).open('/api/v1/admin'+path, method=method,
             json=data, headers=extra, base_url='https://api.kallah.in')
+
+    def pos_call(self, path, data=None, method='POST', actor=None):
+        pos_actor = actor or {
+            'session_id': self.pos_session_id,
+            'user_id': 77,
+            'device_id': 501,
+            'tenant_id': 1,
+            'branch_id': 1,
+            'role_code': 'owner',
+        }
+        with patch('app.modules.auth.service.authenticate_access_token',
+                   return_value=pos_actor):
+            return self.web.open('/api/v1' + path, method=method, json=data,
+                headers={'Authorization': 'Bearer test-pos-session'},
+                base_url='https://api.kallah.in')
 
     def data(self, response):
         self.assertEqual(response.status_code, 200, response.get_json())
@@ -317,6 +333,98 @@ class AdminSecurityTests(unittest.TestCase):
             after = db.execute(select(m.devices.c.install_key_digest).where(
                 m.devices.c.device_id == 3)).scalar_one()
             self.assertEqual(after, b'x' * 32)
+
+
+    def test_09_pos_secret_access_requires_signed_admin_confirmation_and_is_device_bound(self):
+        self.mobile()
+        requested = self.data(self.pos_call(
+            '/devices/secret-access/request', {'purpose': 'secret_page'}))
+        rid = requested['request_id']
+        self.assertEqual(requested['status'], 'pending')
+        self.assertNotIn('code', requested)
+
+        pending = self.data(self.call(
+            '/pos-secret-access/pending', method='GET', phone=True))
+        self.assertEqual(len(pending['items']), 1)
+        self.assertEqual(pending['items'][0]['request_id'], rid)
+        self.assertNotIn('code_hash', pending['items'][0])
+
+        challenge = self.data(self.call(
+            '/pos-secret-access/' + rid + '/challenge',
+            {'decision': 'confirm'}, phone=True))
+        with patch('secrets.randbelow', return_value=42):
+            confirmed = self.data(self.call(
+                '/pos-secret-access/' + rid + '/confirm',
+                self.signed(challenge), phone=True))
+        self.assertEqual(confirmed['code'], '0042')
+        self.assertEqual(confirmed['status'], 'confirmed')
+
+        with self.engine.connect() as db:
+            row = db.execute(select(t.pos_secret_access).where(
+                t.pos_secret_access.c.request_id == rid)).mappings().one()
+            self.assertNotEqual(row['code_hash'], '0042')
+            self.assertEqual(row['status'], 'confirmed')
+            self.assertEqual(row['phone_id'], self.phone_id)
+
+        wrong_actor = {
+            'session_id': c.uid(), 'user_id': 77, 'device_id': 502,
+            'tenant_id': 1, 'branch_id': 1, 'role_code': 'owner',
+        }
+        denied = self.pos_call('/devices/secret-access/verify',
+            {'request_id': rid, 'code': '0042'}, actor=wrong_actor)
+        self.assertEqual(denied.status_code, 409)
+        self.assertEqual(denied.get_json()['error']['code'], 'CODE_UNAVAILABLE')
+
+        verified = self.data(self.pos_call('/devices/secret-access/verify',
+            {'request_id': rid, 'code': '0042'}))
+        self.assertTrue(verified['verified'])
+        self.assertEqual(verified['status'], 'consumed')
+        replay = self.pos_call('/devices/secret-access/verify',
+            {'request_id': rid, 'code': '0042'})
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.get_json()['error']['code'], 'CODE_UNAVAILABLE')
+        with self.engine.connect() as db:
+            row = db.execute(select(t.pos_secret_access).where(
+                t.pos_secret_access.c.request_id == rid)).mappings().one()
+            self.assertEqual(row['status'], 'consumed')
+            self.assertIsNone(row['code_hash'])
+
+    def test_10_pos_secret_access_wrong_code_locks_after_three_attempts(self):
+        self.mobile()
+        requested = self.data(self.pos_call(
+            '/devices/secret-access/request', {'purpose': 'secret_page'}))
+        rid = requested['request_id']
+        challenge = self.data(self.call(
+            '/pos-secret-access/' + rid + '/challenge',
+            {'decision': 'confirm'}, phone=True))
+        with patch('secrets.randbelow', return_value=42):
+            confirmed = self.data(self.call(
+                '/pos-secret-access/' + rid + '/confirm',
+                self.signed(challenge), phone=True))
+        self.assertEqual(confirmed['code'], '0042')
+
+        for _ in range(3):
+            bad = self.pos_call('/devices/secret-access/verify',
+                {'request_id': rid, 'code': '9999'})
+            self.assertEqual(bad.status_code, 401, bad.get_json())
+            self.now.return_value += 10
+
+        locked = self.pos_call('/devices/secret-access/verify',
+            {'request_id': rid, 'code': '0042'})
+        self.assertEqual(locked.status_code, 409)
+        self.assertEqual(locked.get_json()['error']['code'], 'CODE_UNAVAILABLE')
+        with self.engine.connect() as db:
+            row = db.execute(select(t.pos_secret_access).where(
+                t.pos_secret_access.c.request_id == rid)).mappings().one()
+            self.assertEqual(row['attempts'], 3)
+            self.assertEqual(row['status'], 'locked')
+
+    def test_11_pos_secret_access_is_disabled_with_platform_admin_flag(self):
+        self.app.config['PLATFORM_ADMIN_ENABLED'] = False
+        response = self.pos_call('/devices/secret-access/request',
+            {'purpose': 'secret_page'})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['error']['code'], 'ADMIN_DISABLED')
 
 
 if __name__ == '__main__':

@@ -243,6 +243,172 @@ def verify_login(db, body):
     return result
 
 
+def pos_secret_code_binding(row):
+    return ':'.join(str(row[key]) for key in (
+        'request_id', 'session_id', 'device_id', 'tenant_id',
+        'branch_id', 'user_id', 'expires_at'))
+
+
+def pos_secret_access_visible(row):
+    return {
+        'request_id': row['request_id'],
+        'device_id': row['device_id'],
+        'tenant_id': row['tenant_id'],
+        'branch_id': row['branch_id'],
+        'user_id': row['user_id'],
+        'role_code': row['role_code'],
+        'status': 'expired' if row['expires_at'] <= c.now() and row['status'] == 'pending'
+                  else row['status'],
+        'created_at': row['created_at'],
+        'expires_at': row['expires_at'],
+    }
+
+
+def create_pos_secret_access(db, actor):
+    # Bind to the exact live POS session, not a client-supplied device identifier.
+    required = ('session_id', 'device_id', 'tenant_id', 'branch_id', 'user_id')
+    if any(type(actor.get(key)) is not int or actor[key] <= 0
+           for key in required[1:]) or not isinstance(actor.get('role_code'), str):
+        c.fail('DEVICE_SESSION_REQUIRED', 401, 'An active POS device session is required')
+    sid = c.uuid(actor.get('session_id'))
+    if actor['role_code'] not in ('owner', 'manager', 'senior_employee', 'employee'):
+        c.fail('DEVICE_SESSION_REQUIRED', 401, 'An active POS user session is required')
+
+    existing = db.execute(select(t.pos_secret_access).where(
+        t.pos_secret_access.c.session_id == sid,
+        t.pos_secret_access.c.status == 'pending',
+        t.pos_secret_access.c.expires_at > c.now()
+    ).with_for_update()).mappings().first()
+    if existing:
+        return pos_secret_access_visible(existing)
+
+    count = db.execute(select(func.count()).select_from(t.pos_secret_access).where(
+        t.pos_secret_access.c.status.in_(['pending', 'confirmed']),
+        t.pos_secret_access.c.expires_at > c.now()
+    )).scalar_one()
+    if count >= 3:
+        c.fail('SECRET_ACCESS_QUEUE_FULL', 429,
+               'Resolve existing POS Secret Access requests before retrying')
+
+    stamp = c.now()
+    row = {
+        'request_id': c.uid(),
+        'session_id': sid,
+        'device_id': actor['device_id'],
+        'tenant_id': actor['tenant_id'],
+        'branch_id': actor['branch_id'],
+        'user_id': actor['user_id'],
+        'role_code': actor['role_code'],
+        'status': 'pending',
+        'code_hash': None,
+        'phone_id': None,
+        'attempts': 0,
+        'next_attempt': 0,
+        'expires_at': stamp + 90,
+        'created_at': stamp,
+        'confirmed_at': None,
+        'consumed_at': None,
+    }
+    db.execute(insert(t.pos_secret_access).values(**row))
+    audit(db, 'pos.secret_access.requested', row['request_id'], 'pending', actor)
+    return pos_secret_access_visible(row)
+
+
+def pending_pos_secret_access(db, actor):
+    rows = db.execute(select(t.pos_secret_access).where(
+        t.pos_secret_access.c.status == 'pending',
+        t.pos_secret_access.c.expires_at > c.now()
+    ).order_by(t.pos_secret_access.c.created_at).limit(3)).mappings()
+    return {'items': [pos_secret_access_visible(row) for row in rows]}
+
+
+def pos_secret_access_binding(row, decision):
+    return {
+        'request_id': row['request_id'],
+        'pos_session_id': row['session_id'],
+        'device_id': row['device_id'],
+        'tenant_id': row['tenant_id'],
+        'branch_id': row['branch_id'],
+        'user_id': row['user_id'],
+        'role_code': row['role_code'],
+        'expires_at': row['expires_at'],
+        'decision': decision,
+    }
+
+
+def pos_secret_access_challenge(db, actor, request_id, decision):
+    if decision not in ('confirm', 'reject'):
+        c.fail('INVALID_INPUT', 400, 'Choose confirm or reject')
+    rid = c.uuid(request_id)
+    row = one(db, t.pos_secret_access, t.pos_secret_access.c.request_id == rid)
+    if row['status'] != 'pending' or row['expires_at'] <= c.now():
+        c.fail('SECRET_ACCESS_EXPIRED', 409, 'POS Secret Access request is no longer pending')
+    return challenge(
+        db, actor['installation_id'], actor['session_id'],
+        'pos-secret.' + decision, rid,
+        pos_secret_access_binding(row, decision),
+        '/pos-secret-access/' + rid + '/' + decision,
+    )
+
+
+def decide_pos_secret_access(db, actor, request_id, body, decision):
+    rid = c.uuid(request_id)
+    row = one(db, t.pos_secret_access, t.pos_secret_access.c.request_id == rid)
+    if row['status'] != 'pending' or row['expires_at'] <= c.now():
+        c.fail('SECRET_ACCESS_EXPIRED', 409, 'POS Secret Access request is no longer pending')
+    proof(
+        db, body, actor['installation_id'], actor['session_id'],
+        'pos-secret.' + decision, rid,
+        pos_secret_access_binding(row, decision),
+    )
+    if decision == 'reject':
+        db.execute(update(t.pos_secret_access).where(
+            t.pos_secret_access.c.request_id == rid
+        ).values(status='rejected', phone_id=actor['installation_id'],
+                 consumed_at=c.now()))
+        audit(db, 'pos.secret_access.rejected', rid, 'rejected', actor)
+        return {'request_id': rid, 'status': 'rejected'}
+
+    code, verifier = c.code_verifier(
+        secret(), 'pos-secret4', pos_secret_code_binding(row), 4)
+    db.execute(update(t.pos_secret_access).where(
+        t.pos_secret_access.c.request_id == rid
+    ).values(status='confirmed', code_hash=verifier,
+             phone_id=actor['installation_id'], confirmed_at=c.now()))
+    audit(db, 'pos.secret_access.confirmed', rid, 'completed', actor)
+    return {
+        'request_id': rid,
+        'status': 'confirmed',
+        'code': code,
+        'expires_at': row['expires_at'],
+    }
+
+
+def verify_pos_secret_access(db, actor, body):
+    rid = c.uuid(body.get('request_id'))
+    row = one(db, t.pos_secret_access, t.pos_secret_access.c.request_id == rid)
+    matches = all(row[key] == actor.get(key) for key in (
+        'session_id', 'device_id', 'tenant_id', 'branch_id', 'user_id'))
+    if not matches:
+        c.fail('CODE_UNAVAILABLE', 409,
+               'Request does not belong to this POS device session')
+    error = attempt(
+        db, t.pos_secret_access, t.pos_secret_access.c.request_id,
+        row, 'confirmed', body.get('code'), 'pos-secret4',
+        pos_secret_code_binding(row), 4,
+    )
+    if error:
+        return error
+    if not row.get('phone_id'):
+        c.fail('CODE_UNAVAILABLE', 409, 'Admin phone confirmation is required')
+    device(db, row['phone_id'])
+    db.execute(update(t.pos_secret_access).where(
+        t.pos_secret_access.c.request_id == rid
+    ).values(status='consumed', code_hash=None, consumed_at=c.now()))
+    audit(db, 'pos.secret_access.verified', rid, 'completed', actor)
+    return {'request_id': rid, 'verified': True, 'status': 'consumed'}
+
+
 def public_change(payload):
     """Never expose password hashes or password material in approval listings/signatures."""
     change = json.loads(payload) if isinstance(payload, str) else dict(payload)

@@ -54,6 +54,23 @@ rates = Table('org_admin_rate_limits', metadata,
     C('count', Integer, nullable=False))
 versions = Table('org_admin_record_versions', metadata,
     C('resource_key', String(160), primary_key=True), C('revision', BigInteger, nullable=False))
+pos_secret_access = Table('org_admin_pos_secret_requests', metadata,
+    C('request_id', String(36), primary_key=True),
+    C('session_id', String(36), nullable=False),
+    C('device_id', BigInteger, nullable=False),
+    C('tenant_id', BigInteger, nullable=False),
+    C('branch_id', BigInteger, nullable=False),
+    C('user_id', BigInteger, nullable=False),
+    C('role_code', String(32), nullable=False),
+    C('status', String(16), nullable=False),
+    C('code_hash', String(64)),
+    C('phone_id', String(36), ForeignKey(devices.c.installation_id)),
+    C('attempts', Integer, nullable=False),
+    C('next_attempt', BigInteger, nullable=False),
+    C('expires_at', BigInteger, nullable=False),
+    C('created_at', BigInteger, nullable=False),
+    C('confirmed_at', BigInteger),
+    C('consumed_at', BigInteger))
 
 # Retention/polling indexes only; no background cleanup is installed.
 Index('ix_admin_sessions_expiry', sessions.c.expires_at)
@@ -63,6 +80,8 @@ Index('ix_admin_logins_pending', logins.c.status, logins.c.expires_at)
 Index('ix_admin_approvals_pending', approvals.c.status, approvals.c.expires_at)
 Index('ix_admin_audit_time', audit.c.created_at)
 Index('ix_admin_rates_window', rates.c.window_start)
+Index('ix_admin_pos_secret_pending', pos_secret_access.c.status, pos_secret_access.c.expires_at)
+Index('ix_admin_pos_secret_session', pos_secret_access.c.session_id, pos_secret_access.c.status)
 admins.append_constraint(CheckConstraint('admin_id = 1', name='ck_single_platform_admin'))
 for _table in metadata.tables.values():
     _table.dialect_options['mysql']['engine'] = 'InnoDB'

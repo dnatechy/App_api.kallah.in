@@ -1,9 +1,11 @@
-"""Verified one-time activation and authenticated daily license check."""
-from flask import Blueprint, g, request
+"""Verified activation, device status and server-approved secret access."""
+from flask import Blueprint, current_app, g, request
+from sqlalchemy.exc import SQLAlchemyError
 from app.core.errors import ApiError
 from app.core.response import success
 from app.core.security import require_authentication
 from app.modules.devices import service
+from app.modules.platform_admin import service as admin_service
 
 blueprint = Blueprint("devices", __name__)
 
@@ -28,3 +30,52 @@ def activation_check():
 @require_authentication
 def status():
     return success(service.get_status(g.auth_session))
+
+
+
+def _secret_access_guard():
+    if not request.is_secure:
+        raise ApiError(403, "HTTPS_REQUIRED", "HTTPS is required")
+    if not current_app.config.get("PLATFORM_ADMIN_ENABLED"):
+        raise ApiError(503, "ADMIN_DISABLED", "Platform Admin is not enabled")
+    admin_service.secret()
+
+
+@blueprint.post("/devices/secret-access/request")
+@require_authentication
+def request_secret_access():
+    _secret_access_guard()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or body.get("purpose") != "secret_page":
+        raise ApiError(400, "INVALID_INPUT", "purpose=secret_page is required")
+    try:
+        admin_service.limit("pos-secret-access", request.remote_addr or "unknown")
+        with admin_service.transaction() as db:
+            result = admin_service.create_pos_secret_access(db, g.auth_session)
+    except (SQLAlchemyError, RuntimeError) as error:
+        raise ApiError(
+            503, "SECRET_ACCESS_UNAVAILABLE",
+            "Secret Access is not configured or its migration is pending",
+        ) from error
+    return success(result)
+
+
+@blueprint.post("/devices/secret-access/verify")
+@require_authentication
+def verify_secret_access():
+    _secret_access_guard()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    try:
+        admin_service.limit("pos-secret-code", request.remote_addr or "unknown")
+        with admin_service.transaction() as db:
+            result = admin_service.verify_pos_secret_access(db, g.auth_session, body)
+    except (SQLAlchemyError, RuntimeError) as error:
+        raise ApiError(
+            503, "SECRET_ACCESS_UNAVAILABLE",
+            "Secret Access is not configured or its migration is pending",
+        ) from error
+    if isinstance(result, ApiError):
+        raise result
+    return success(result)

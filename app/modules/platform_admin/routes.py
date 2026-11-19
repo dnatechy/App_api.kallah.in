@@ -196,6 +196,30 @@ def reject(db, actor, lid):
     return s.confirm_login(db, actor, lid, body(), 'reject')
 
 
+@blueprint.get('/pos-secret-access/pending')
+@authenticated(mobile=True)
+def pending_pos_secret_access(db, actor):
+    return s.pending_pos_secret_access(db, actor)
+
+
+@blueprint.post('/pos-secret-access/<rid>/challenge')
+@authenticated(mobile=True)
+def pos_secret_access_challenge(db, actor, rid):
+    return s.pos_secret_access_challenge(db, actor, rid, body().get('decision'))
+
+
+@blueprint.post('/pos-secret-access/<rid>/confirm')
+@authenticated(mobile=True)
+def pos_secret_access_confirm(db, actor, rid):
+    return s.decide_pos_secret_access(db, actor, rid, body(), 'confirm')
+
+
+@blueprint.post('/pos-secret-access/<rid>/reject')
+@authenticated(mobile=True)
+def pos_secret_access_reject(db, actor, rid):
+    return s.decide_pos_secret_access(db, actor, rid, body(), 'reject')
+
+
 @blueprint.get('/sessions')
 @authenticated(mobile=True)
 def sessions(db, actor):
