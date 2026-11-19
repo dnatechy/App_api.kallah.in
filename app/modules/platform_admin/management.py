@@ -10,7 +10,7 @@ import secrets
 from werkzeug.security import generate_password_hash
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, String,
-                        DateTime, LargeBinary, select, update, insert, func, and_, or_, literal)
+                        DateTime, LargeBinary, select, update, insert, func, and_, or_, literal, text)
 from . import crypto as c, tables as a
 from . import license_key_vault as vault
 from app.core import feature_policy
@@ -1129,8 +1129,9 @@ def execute(db, change):
     elif operation == 'rotate-key':
         if name == 'devices':
             # Re-check under the committing transaction, not only at staging.
-            # Only the install-key digest changes; never reset the claim,
-            # installation/request IDs, sessions or org_device_sqlite_keys.
+            # Rotating a device installation key revokes prior active sessions
+            # and clears the claim so the rotated key can re-activate once while
+            # preserving the existing per-device key in org_device_sqlite_keys.
             verify_device_key_rotation(old)
         elif old.get('status') == 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked records cannot rotate keys')
@@ -1140,7 +1141,17 @@ def execute(db, change):
         if name == 'licenses':
             new_values['activation_key_wrapped'] = vault.wrap_license_key(
                 one_time, old['license_id'], old['tenant_id'], old['branch_id'])
+        elif name == 'devices':
+            new_values['activation_claimed_at'] = None
+            new_values['installation_instance_id'] = None
+            new_values['activation_request_id'] = None
         db.execute(update(tbl).where(condition(name, target)).values(**new_values))
+        if name == 'devices':
+            db.execute(text(
+                "UPDATE org_auth_sessions SET revoked_at=:now "
+                "WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid "
+                "AND revoked_at IS NULL"
+            ), dict(now=stamp, did=old['device_id'], tid=old['tenant_id'], bid=old['branch_id']))
     elif operation == 'update':
         validate(db, name, values, old)
         if name == 'plans' and 'enabled_features' in values:
