@@ -1,4 +1,4 @@
-"""Eight focused local tests. Ephemeral SQL double; NEVER connects to MySQL.
+"""Focused local tests. Ephemeral SQL double; NEVER connects to MySQL.
 
 Exercises real Flask routes, real P-256 signatures and transaction decisions.
 SQLite is only a test double; MySQL locking/migration acceptance remains manual.
