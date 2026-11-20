@@ -32,6 +32,21 @@ def status():
     return success(service.get_status(g.auth_session))
 
 
+@blueprint.get("/devices/system-sync")
+@require_authentication
+def system_sync():
+    from app.modules.devices import system_sync as hourly
+    allowed = {"catalog_revision", "notices_revision", "app_version"}
+    if set(request.args) - allowed:
+        raise ApiError(400, "INVALID_SYSTEM_SYNC_QUERY", "Unknown system sync parameter")
+    return success(hourly.snapshot(
+        g.auth_session,
+        catalog_revision=request.args.get("catalog_revision"),
+        notices_revision=request.args.get("notices_revision"),
+        app_version=request.args.get("app_version", "1.0.0"),
+    ))
+
+
 
 def _secret_access_guard():
     if not request.is_secure:

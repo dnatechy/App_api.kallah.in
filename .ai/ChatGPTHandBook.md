@@ -138,3 +138,20 @@ on the actual deployed environment. Deploy using the existing approved
 API source commit `15f0293` on `Publish` was pushed. The focused local suite passed **24 tests**: 11 recovery identity/Admin-OTP tests, 10 app-update/startup regression tests and 3 existing normal Secret Access tests. Fixtures use SQLite and synthetic signing material; hosted MariaDB concurrency and a completed physical-phone Admin OTP exchange are separate acceptance checks. No migration or environment-variable change is required. Normal login middleware remains unchanged. The POS counterpart is included in source commit `9ce95a8` on `v1.0.1`; that commit also fixes fresh reactivation being overwritten by an older stored session.
 
 The user requires detailed continuity documentation plus descriptive commit and push after every implementation. This is now recorded in root `AGENTS.md`. Do not describe a pushed commit as a hosting deployment or claim device acceptance from unit tests.
+
+
+## 2026-11-20 — Lightweight hourly System Sync (API Publish)
+
+**Owner scope:** Only device activation validity, effective modules/features, app-update notices, license renewal (30-day window) and extension detection in the Flutter client. No promotions, general announcements, orders, WebView, 2-second business PUSH/PULL or notification delivery workers. These require separate approval.
+
+**Endpoint:** `GET /api/v1/devices/system-sync` with the existing authenticated device Bearer token and optional `catalog_revision`, `notices_revision`, `app_version=major.minor.patch`. It reuses the live `load_business_policy` evaluation and activated device + valid license checks; never trusts client tenant/branch/device IDs. Returns stable SHA-256 revisions and sends modules/features or notice payloads only when the corresponding revision differs. Absent change => `catalog_changed=false` and/or `notices_changed=false`, arrays `null`. Platform is read from registered server device, never client query parameters.
+
+**Module contract:** The canonical 15 feature groups map to the existing Flutter asset IDs (`admin -> administration`, `customer -> customers`, `supplier -> suppliers`, etc.). Effective module visibility is true only if at least one live scoped feature is allowed; each feature decision supplies `module_key`, `feature_key`, `enabled`, `reason_code`. These are display/cache hints and NOT offline posting authorization.
+
+**Notices:** Only `APP_UPDATE` rows from the optional, manually provisioned `org_system_notices` table; version comparison is numeric major/minor/patch. Independently, a license renewal notice is derived from the authoritative license expiry only when 1–30 calendar days remain. App detects a license extension by comparing successive authenticated expiry snapshots. Notice payload includes unique `id`, `kind`, `title`, `message`, `dismiss_policy` (`once` or `repeat`), and `condition`. This API does not send advertisements, announcements, push notifications or order actions.
+
+**Paths:** `app/modules/devices/routes.py` (existing), `app/modules/devices/system_sync.py` (new), `.ai/database/migrations/20261120_system_notices.sql` (new manual DDL), `.ai/tests/test_device_system_sync.py` (new synthetic tests) and this existing handbook. Existing device status service and business policy files are reused unchanged.
+
+**Deployment:** The migration is NOT auto-applied. SQL backup, operator review/manual apply and `Publish` hosting pull/restart are separate steps. Until migration, `app_updates_configured=false` and license/module checks continue safely; no fake update notices are generated.
+
+**Verification limitation:** Source-level contract and synthetic unit tests authored; integration against hosted MariaDB, staging and physical Android/Windows UAT must be reported separately. Do not claim server deployment/SQL execution merely because code was pushed.
