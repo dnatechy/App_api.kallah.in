@@ -1,0 +1,185 @@
+"""Read-only App Update API tests; fake R2 only (never hosting / real credentials)."""
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from botocore.exceptions import ClientError
+
+from app import create_app
+from app.modules.app_updates import service
+
+
+class FakeR2:
+    def __init__(self, manifest=None):
+        self.manifest = manifest if manifest is not None else {
+            "version": "1.0.2", "version_code": 2,
+            "apk_key": "kallah-pos-v1.0.2.apk", "sha256": "A" * 64,
+            "force_update": False, "release_notes": "Fixes",
+        }
+        self.get_keys = []
+        self.head_keys = []
+        self.signed = []
+        self.manifest_error = None
+        self.head_error = None
+        self.sign_error = None
+        self.body = None
+
+    def get_object(self, *, Bucket, Key):
+        self.get_keys.append((Bucket, Key))
+        if self.manifest_error:
+            raise self.manifest_error
+        raw = (self.manifest if isinstance(self.manifest, bytes)
+               else json.dumps(self.manifest).encode("utf-8"))
+        self.body = io.BytesIO(raw)
+        return {"Body": self.body, "ContentLength": len(raw)}
+
+    def head_object(self, *, Bucket, Key):
+        self.head_keys.append((Bucket, Key))
+        if self.head_error:
+            raise self.head_error
+        return {"ContentLength": 12345}
+
+    def generate_presigned_url(self, operation_name, *, Params, ExpiresIn):
+        self.signed.append((operation_name, Params, ExpiresIn))
+        if self.sign_error:
+            raise self.sign_error
+        return "https://r2.example.invalid/download?X-Amz-Signature=REDACTED"
+
+
+def r2_error(code):
+    return ClientError({"Error": {"Code": code, "Message": "PRIVATE_R2_CREDENTIAL_CANARY"}}, "HeadObject")
+
+
+class AppUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.r2 = FakeR2()
+        self.client_patch = patch.object(service, "get_r2_client", return_value=self.r2)
+        self.bucket_patch = patch.object(service, "bucket_name", return_value="kallah")
+        self.client_patch.start()
+        self.bucket_patch.start()
+        self.addCleanup(self.client_patch.stop)
+        self.addCleanup(self.bucket_patch.stop)
+        self.app = create_app({"TESTING": True})
+        self.client = self.app.test_client()
+
+    def get(self, app="kallah-pos", platform="android"):
+        return self.client.get(f"/api/v1/app-updates/latest?app={app}&platform={platform}")
+
+    def test_existing_null_template_is_unpublished_without_signing(self):
+        self.r2.manifest = {"version": None, "version_code": None, "apk_key": None,
+                            "sha256": None, "force_update": False, "release_notes": ""}
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()["data"]
+        self.assertFalse(data["release_available"])
+        self.assertIsNone(data["download_url"])
+        self.assertEqual(self.r2.head_keys, [])
+        self.assertEqual(self.r2.signed, [])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_android_release_is_scoped_and_signed_ten_minutes(self):
+        response = self.get()
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()["data"]
+        self.assertTrue(data["release_available"])
+        self.assertEqual(data["version_code"], 2)
+        self.assertEqual(data["sha256"], "a" * 64)
+        self.assertEqual(data["file_size_bytes"], 12345)
+        self.assertEqual(data["url_expires_in_seconds"], 600)
+        self.assertEqual(self.r2.get_keys, [("kallah", "app-updates/kallah-pos/android/latest.json")])
+        self.assertEqual(self.r2.head_keys, [("kallah", "app-updates/kallah-pos/android/releases/kallah-pos-v1.0.2.apk")])
+        method, params, expiry = self.r2.signed[0]
+        self.assertEqual(method, "get_object")
+        self.assertEqual(expiry, 600)
+        self.assertEqual(params["Key"], self.r2.head_keys[0][1])
+        self.assertNotIn("PRIVATE_R2_CREDENTIAL_CANARY", str(data))
+
+    def test_full_r2_key_and_future_apps(self):
+        self.r2.manifest["apk_key"] = "app-updates/kallah-mybook/android/releases/book-v1.0.2.apk"
+        response = self.get(app="kallah-mybook")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.r2.head_keys[0][1], self.r2.manifest["apk_key"])
+
+    def test_windows_installer_uses_same_endpoint(self):
+        self.r2.manifest = {"version": "1.0.2", "version_code": 2,
+                            "artifact_key": "kallah-myhome-v1.0.2.msix", "sha256": "b" * 64,
+                            "force_update": True, "release_notes": "Windows release"}
+        response = self.get(app="kallah-myhome", platform="windows")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()["data"]["force_update"])
+        self.assertEqual(self.r2.head_keys[0][1],
+                         "app-updates/kallah-myhome/windows/releases/kallah-myhome-v1.0.2.msix")
+
+    def test_invalid_query_rejected_without_touching_r2(self):
+        urls = ["/api/v1/app-updates/latest", "/api/v1/app-updates/latest?app=kallah-pos",
+                "/api/v1/app-updates/latest?app=kallah-pos&platform=android&unexpected=1",
+                "/api/v1/app-updates/latest?app=kallah-pos&app=kallah-mybook&platform=android",
+                "/api/v1/app-updates/latest?app=../private&platform=android",
+                "/api/v1/app-updates/latest?app=kallah-pos&platform=linux"]
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertEqual(self.client.get(url).status_code, 400)
+        self.assertEqual(self.r2.get_keys, [])
+        self.assertEqual(self.r2.head_keys, [])
+
+    def test_path_escape_wrong_extensions_and_invalid_hash_rejected(self):
+        keys = ["../secret.apk", "app-updates/other/android/releases/evil.apk",
+                "app-updates/kallah-pos/android/releases/nested/evil.apk",
+                "https://evil.invalid/evil.apk", "evil.exe", "evil..apk"]
+        for key in keys:
+            with self.subTest(key=key):
+                self.r2.manifest["apk_key"] = key
+                response = self.get()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.get_json()["error"]["code"], "UPDATE_MANIFEST_INVALID")
+        self.r2.manifest["apk_key"] = "valid.apk"
+        self.r2.manifest["sha256"] = "wrong"
+        self.assertEqual(self.get().status_code, 503)
+        self.assertEqual(self.r2.head_keys, [])
+        self.assertEqual(self.r2.signed, [])
+
+    def test_partial_metadata_rejected(self):
+        self.r2.manifest["version_code"] = None
+        self.assertEqual(self.get().status_code, 503)
+        self.r2.manifest["version_code"] = True
+        self.assertEqual(self.get().status_code, 503)
+        self.r2.manifest["version_code"] = 2
+        self.r2.manifest["force_update"] = "yes"
+        self.assertEqual(self.get().status_code, 503)
+        self.assertEqual(self.r2.signed, [])
+
+    def test_malformed_and_oversized_json_never_sign(self):
+        for bad in [b"{bad", b"[]", b"\xff", b" " * (service.MAX_MANIFEST_BYTES + 1)]:
+            with self.subTest(bad=bad[:20]):
+                self.r2.manifest = bad
+                response = self.get()
+                self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.r2.head_keys, [])
+        self.assertEqual(self.r2.signed, [])
+
+    def test_storage_errors_are_secret_safe_and_missing_manifest_is_404(self):
+        self.r2.manifest_error = r2_error("NoSuchKey")
+        self.assertEqual(self.get().status_code, 404)
+        self.r2.manifest_error = r2_error("AccessDenied")
+        response = self.get()
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("PRIVATE_R2_CREDENTIAL_CANARY", response.get_data(as_text=True))
+        self.r2.manifest_error = None
+        self.r2.head_error = r2_error("NotFound")
+        self.assertEqual(self.get().status_code, 404)
+        self.r2.head_error = r2_error("AccessDenied")
+        response = self.get()
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("PRIVATE_R2_CREDENTIAL_CANARY", response.get_data(as_text=True))
+        self.assertEqual(self.r2.signed, [])
+
+    def test_signed_url_failure_never_exposes_provider_exception(self):
+        self.r2.sign_error = RuntimeError("PRIVATE_R2_CREDENTIAL_CANARY")
+        response = self.get()
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("PRIVATE_R2_CREDENTIAL_CANARY", response.get_data(as_text=True))
+
+
+if __name__ == "__main__":
+    unittest.main()
