@@ -122,3 +122,12 @@ provider failures. An isolated 6-case service mock test passed during
 preparation; complete repository/CI and hosted smoke test must still run
 on the actual deployed environment. Deploy using the existing approved
 `Scripts/hosting/deploy.sh` path and verify with a populated release.
+
+
+## 2026-11-20: Activation-screen Secret Access recovery
+
+- Added POST `/api/v1/devices/secret-access/recovery/request` and `/recovery/verify`. They accept the original saved signed POS bearer token (including an expired timestamp) plus `installation_instance_id`; request also requires `purpose: secret_page`, verify requires `request_id` and `code`.
+- An inactive/expired/revoked **login session** can establish historical identity for recovery. The original server session row, enrolled installation, active device/user/tenant/branch and current active branch assignment must still match. Revoked devices and revoked licenses remain denied. License date expiry alone does not block Admin-authorized local recovery.
+- Recovery never issues or refreshes business-login tokens. Its OTP binding uses a separate deterministic UUIDv5 identity, preventing interchange with normal-session OTPs. The Admin pending response includes `access_mode: recovery`. Existing signed Admin-phone confirmation, 90-second OTP expiry, three-attempt lock, one-time consumption, rate limits and audit records are reused.
+- Existing normal POS auth remains unchanged. No SQL migration or new environment variable is needed. Deploy API before installing the updated POS build. The existing Admin pending-request/confirmation UI remains compatible.
+- POS opens only its existing SQLCipher file with the original protected key after the API returns `verified: true`. It creates no replacement database or key and does not reactivate business access.

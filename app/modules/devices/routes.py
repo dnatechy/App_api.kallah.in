@@ -79,3 +79,40 @@ def verify_secret_access():
     if isinstance(result, ApiError):
         raise result
     return success(result)
+
+
+def _secret_recovery(verify=False):
+    from app.modules.devices.secret_recovery import authenticate_recovery
+    _secret_access_guard()
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, 'INVALID_JSON', 'A JSON object is required')
+    if not verify and body.get('purpose') != 'secret_page':
+        raise ApiError(400, 'INVALID_INPUT', 'purpose=secret_page is required')
+    header = request.headers.get('Authorization', '')
+    token = header[7:].strip() if header.startswith('Bearer ') else None
+    try:
+        admin_service.limit('pos-secret-recovery-code' if verify else
+                            'pos-secret-recovery', request.remote_addr or 'unknown')
+        with admin_service.transaction() as db:
+            actor = authenticate_recovery(db, token, body.get('installation_instance_id'))
+            if verify:
+                result = admin_service.verify_pos_secret_access(db, actor, body)
+            else:
+                result = admin_service.create_pos_secret_access(db, actor)
+    except (SQLAlchemyError, RuntimeError) as error:
+        raise ApiError(503, 'SECRET_ACCESS_UNAVAILABLE',
+                       'Secret recovery setup or database connection is unavailable') from error
+    if isinstance(result, ApiError):
+        raise result
+    return success(result)
+
+
+@blueprint.post('/devices/secret-access/recovery/request')
+def request_secret_recovery():
+    return _secret_recovery()
+
+
+@blueprint.post('/devices/secret-access/recovery/verify')
+def verify_secret_recovery():
+    return _secret_recovery(verify=True)

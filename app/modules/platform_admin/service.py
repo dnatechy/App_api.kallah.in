@@ -1,6 +1,7 @@
 """Transactional platform identity, browser codes and immutable approvals."""
 import json
 import hmac
+from uuid import UUID
 from contextlib import contextmanager
 from sqlalchemy import select, update, insert, func, text
 from sqlalchemy.exc import IntegrityError
@@ -257,6 +258,7 @@ def pos_secret_access_visible(row):
         'branch_id': row['branch_id'],
         'user_id': row['user_id'],
         'role_code': row['role_code'],
+        'access_mode': 'recovery' if UUID(row['session_id']).version == 5 else 'active',
         'status': 'expired' if row['expires_at'] <= c.now() and row['status'] == 'pending'
                   else row['status'],
         'created_at': row['created_at'],
@@ -265,7 +267,8 @@ def pos_secret_access_visible(row):
 
 
 def create_pos_secret_access(db, actor):
-    # Bind to the exact live POS session, not a client-supplied device identifier.
+    # Bind to a server-verified POS session or isolated recovery identity.
+    # Never trust a client-supplied device/user/tenant identifier.
     required = ('session_id', 'device_id', 'tenant_id', 'branch_id', 'user_id')
     if any(type(actor.get(key)) is not int or actor[key] <= 0
            for key in required[1:]) or not isinstance(actor.get('role_code'), str):
