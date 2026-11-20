@@ -86,22 +86,22 @@ records tests, preserved environment backup and dirty rollback worktrees.
 ## 2026-11-20 — Common R2 app-updates API (Publish)
 
 Scope: API Publish only; no Flutter, Admin, database schema, R2 object writes, or hosting deployment.
-Public read-only endpoint: \`GET /api/v1/app-updates/latest?app=kallah-pos&platform=android\`.
+Public read-only endpoint: `GET /api/v1/app-updates/latest?app=kallah-pos&platform=android`.
 Supports lowercase hyphenated app slugs such as kallah-pos, kallah-mybook, kallah-myhome,
 with Android and future Windows as platforms; no per-app Python route needed.
 
 Storage reuses the existing private R2 bucket and existing boto3 client:
-\`app-updates/{app}/{platform}/latest.json\` and
-\`app-updates/{app}/{platform}/releases/{installer-filename}\`.
-The operator-maintained JSON fields are: \`version\` (e.g. 1.0.2),
-\`version_code\` (positive integer), \`apk_key\` (Android release filename or full
-R2 key; \`artifact_key\` also accepted), \`sha256\` (64 hex digits),
-\`force_update\` (Boolean), \`release_notes\` (text). Future Windows
-metadata uses \`artifact_key\` or \`installer_key\`, and extension
+`app-updates/{app}/{platform}/latest.json` and
+`app-updates/{app}/{platform}/releases/{installer-filename}`.
+The operator-maintained JSON fields are: `version` (e.g. 1.0.2),
+`version_code` (positive integer), `apk_key` (Android release filename or full
+R2 key; `artifact_key` also accepted), `sha256` (64 hex digits),
+`force_update` (Boolean), `release_notes` (text). Future Windows
+metadata uses `artifact_key` or `installer_key`, and extension
 .exe/.msi/.msix/.zip, with the same other fields.
 
 The starter latest.json containing null version/version_code/apk_key/sha256
-returns HTTP 200 with \`release_available:false\` and no download URL.
+returns HTTP 200 with `release_available:false` and no download URL.
 Published manifests are size-limited and validated. Only a direct installer
 under the matching app/platform releases/ prefix can be signed; the
 installer's existence is checked via R2 HeadObject. The GET link expires in
@@ -116,9 +116,9 @@ The APK signature must still be checked by Android, and the Flutter client
 will later verify SHA-256 and request Android's installation confirmation.
 No silent installation is implemented.
 
-Tests: \`.ai/tests/test_app_updates.py\` mocks R2; covers placeholder,
+Tests: `.ai/tests/test_app_updates.py` mocks R2; covers placeholder,
 signed Android and Windows paths, validation, missing objects, and safe
 provider failures. An isolated 6-case service mock test passed during
 preparation; complete repository/CI and hosted smoke test must still run
 on the actual deployed environment. Deploy using the existing approved
-\`Scripts/hosting/deploy.sh\` path and verify with a populated release.
+`Scripts/hosting/deploy.sh` path and verify with a populated release.
