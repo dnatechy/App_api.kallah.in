@@ -155,3 +155,14 @@ The user requires detailed continuity documentation plus descriptive commit and 
 **Deployment:** The migration is NOT auto-applied. SQL backup, operator review/manual apply and `Publish` hosting pull/restart are separate steps. Until migration, `app_updates_configured=false` and license/module checks continue safely; no fake update notices are generated.
 
 **Verification limitation:** Source-level contract and synthetic unit tests authored; integration against hosted MariaDB, staging and physical Android/Windows UAT must be reported separately. Do not claim server deployment/SQL execution merely because code was pushed.
+
+
+## 2026-11-20 — System Sync: same-branch device + assigned-user roster
+
+**Approved scope:** Only hourly System Sync identity metadata for all activated devices registered to the authenticated tenant/branch, and employees/users with *currently active* assignment to that same branch. No Sales History, business event sync, orders, promotions, announcements, notification worker or WebView changes.
+
+**No migration/SQL table:** Existing hosted `org_devices`, `org_user_branches`, `org_users`, and optional `org_staff_profiles` are queried read-only. SQL binds both `tenant_id` and `branch_id` from the authenticated session, never from URL params. Active, activated, non-revoked branch devices only; active assignments within `access_from/access_until` and users with status active/disabled only. Staff profile is optional for human-readable display names; fallback is `User {user_id}`. Per-user private email, phone, credential, key, installation token and authorization grants are never returned.
+
+**One existing System Sync endpoint:** `GET /api/v1/devices/system-sync`. Keep its existing `catalog_revision` query parameter. That SHA-256 revision now hashes the effective module/feature catalog *plus* two branch lists; no new endpoint, param or network call. On revision change, `branch_devices` is an array of `device_id,label,platform,status` and `branch_users` is an array of `user_id,display_name,role_code,status`; when unchanged both are `null`. Bound read projections at 100 devices and 300 users with explicit error instead of silent truncation. The current token's own device identity remains checked by the existing System Sync authentication flow. Every device in the same branch receives the same branch roster, while effective feature entitlements remain device/user-specific.
+
+**Existing modified code:** `app/modules/devices/system_sync.py`, `.ai/tests/test_device_system_sync.py`, and this handbook. Device activation/status, sales and business sync modules are not modified. Synthetic tests cover 4 active devices, branch isolation, label updates, removal, optional staff profile and revision no-change behavior. Run full API regression and hosted MariaDB UAT separately before claiming verified deployment.

@@ -91,6 +91,70 @@ def _catalog(decisions):
     return modules, features
 
 
+
+MAX_BRANCH_DEVICES = 100
+MAX_BRANCH_USERS = 300
+
+
+def _branch_roster(db, scope, now):
+    """Live branch roster. No installation secrets, passwords, phone or email.
+
+    The WHERE clauses are derived exclusively from authenticated session scope.
+    Disabled/revoked devices and expired user assignments are not broadcast.
+    """
+    devices_rows = db.execute(text("""
+        SELECT device_id, device_label, platform, status
+        FROM org_devices
+        WHERE tenant_id=:tid AND branch_id=:bid
+          AND activation_claimed_at IS NOT NULL
+          AND status='active' AND revoked_at IS NULL
+        ORDER BY device_id LIMIT :size
+    """), {**scope, "size": MAX_BRANCH_DEVICES + 1}).mappings().all()
+    if len(devices_rows) > MAX_BRANCH_DEVICES:
+        raise ApiError(503, "SYSTEM_ROSTER_TOO_LARGE",
+                       "Branch device list exceeds its supported bound")
+    devices = [{
+        "device_id": int(row["device_id"]),
+        "label": (row["device_label"] or "").strip() or f"Device {row['device_id']}",
+        "platform": row["platform"],
+        "status": row["status"],
+    } for row in devices_rows]
+
+    # Older isolated installations may lack optional staff profile metadata;
+    # role/id/status still work without exposing a login email.
+    has_profiles = inspect(db).has_table("org_staff_profiles")
+    profile_join = ("LEFT JOIN org_staff_profiles p "
+                    "ON p.tenant_id=b.tenant_id AND p.user_id=b.user_id"
+                    if has_profiles else "")
+    profile_name = "p.display_name" if has_profiles else "NULL"
+    user_rows = db.execute(text(f"""
+        SELECT b.user_id, b.role_code, u.status AS user_status,
+               {profile_name} AS display_name
+        FROM org_user_branches b
+        JOIN org_users u ON u.tenant_id=b.tenant_id AND u.user_id=b.user_id
+        {profile_join}
+        WHERE b.tenant_id=:tid AND b.branch_id=:bid
+          AND b.status='active'
+          AND u.status IN ('active','disabled')
+          AND b.access_from<=:now
+          AND (b.access_until IS NULL OR b.access_until>:now)
+        ORDER BY b.user_id LIMIT :size
+    """), {
+        **scope, "now": now.replace(tzinfo=None),
+        "size": MAX_BRANCH_USERS + 1,
+    }).mappings().all()
+    if len(user_rows) > MAX_BRANCH_USERS:
+        raise ApiError(503, "SYSTEM_ROSTER_TOO_LARGE",
+                       "Branch user list exceeds its supported bound")
+    users = [{
+        "user_id": int(row["user_id"]),
+        "display_name": (row["display_name"] or "").strip() or f"User {row['user_id']}",
+        "role_code": row["role_code"],
+        "status": row["user_status"],
+    } for row in user_rows]
+    return devices, users
+
+
 def _app_update_notices(db, *, platform, app_version, now):
     # Migration is additive. Missing optional table does not break activation
     # or module refresh; it is explicitly reported as not configured.
@@ -152,7 +216,13 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
         days_remaining = (expiry - now).days + int((expiry - now).seconds > 0)
 
         modules, features = _catalog(decisions)
-        catalog_hash = _hash({"modules": modules, "features": features})
+        branch_devices, branch_users = _branch_roster(db, scope, now)
+        # Share the existing catalog revision request parameter. This keeps
+        # the route backwards-compatible and avoids adding a poll/API call.
+        catalog_hash = _hash({
+            "modules": modules, "features": features,
+            "branch_devices": branch_devices, "branch_users": branch_users,
+        })
         platform = row["platform"]
         if platform not in ("android", "windows"):
             platform = "all"
@@ -186,6 +256,8 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "catalog_changed": catalog_changed,
             "modules": modules if catalog_changed else None,
             "features": features if catalog_changed else None,
+            "branch_devices": branch_devices if catalog_changed else None,
+            "branch_users": branch_users if catalog_changed else None,
             "notices_revision": notices_hash,
             "notices_changed": notices_changed,
             "notices": notices if notices_changed else None,

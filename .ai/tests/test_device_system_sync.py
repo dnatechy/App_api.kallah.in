@@ -35,10 +35,53 @@ class _Connection:
             "revoked_at": None,
         }
         self.update_rows = []
+        self.devices = [
+            {"tenant_id": 11, "branch_id": 22, "device_id": did,
+             "device_label": f"POS Device {did}", "platform": "android",
+             "status": "active", "activation_claimed_at": True,
+             "revoked_at": None} for did in (33, 34, 35, 36)
+        ] + [{"tenant_id": 11, "branch_id": 99, "device_id": 99,
+              "device_label": "OTHER BRANCH SECRET", "platform": "windows",
+              "status": "active", "activation_claimed_at": True,
+              "revoked_at": None}]
+        self.users = [
+            {"tenant_id": 11, "branch_id": 22, "user_id": 44,
+             "role_code": "owner", "user_status": "active",
+             "display_name": "Owner One", "assignment_status": "active"},
+            {"tenant_id": 11, "branch_id": 22, "user_id": 45,
+             "role_code": "employee", "user_status": "active",
+             "display_name": "Staff Two", "assignment_status": "active"},
+            {"tenant_id": 11, "branch_id": 99, "user_id": 46,
+             "role_code": "manager", "user_status": "active",
+             "display_name": "OTHER BRANCH SECRET", "assignment_status": "active"},
+        ]
         self.queries = []
 
     def execute(self, sql, params=None):
         self.queries.append((str(sql), params))
+        if "SELECT device_id, device_label, platform, status" in str(sql):
+            return _Rows([
+                {"device_id": item["device_id"],
+                 "device_label": item["device_label"],
+                 "platform": item["platform"], "status": item["status"]}
+                for item in self.devices
+                if item["tenant_id"] == params["tid"]
+                and item["branch_id"] == params["bid"]
+                and item["status"] == "active"
+                and item["activation_claimed_at"]
+                and item["revoked_at"] is None
+            ][:params["size"]])
+        if "FROM org_user_branches b" in str(sql):
+            return _Rows([
+                {"user_id": item["user_id"], "role_code": item["role_code"],
+                 "user_status": item["user_status"],
+                 "display_name": (None if "NULL AS display_name" in str(sql)
+                                  else item["display_name"])}
+                for item in self.users
+                if item["tenant_id"] == params["tid"]
+                and item["branch_id"] == params["bid"]
+                and item["assignment_status"] == "active"
+            ][:params["size"]])
         if "FROM org_devices" in str(sql):
             return _Rows([self.device] if self.device else [])
         if "FROM org_system_notices" in str(sql):
@@ -106,6 +149,71 @@ class SystemSyncTests(unittest.TestCase):
         self.assertIsNone(second["modules"])
         self.assertIsNone(second["features"])
         self.assertIsNone(second["notices"])
+
+    def test_same_branch_four_devices_and_only_assigned_users(self):
+        data = system_sync.snapshot(self.session, app_version="1.0.0")
+        self.assertEqual([d["device_id"] for d in data["branch_devices"]],
+                         [33, 34, 35, 36])
+        self.assertEqual([u["user_id"] for u in data["branch_users"]],
+                         [44, 45])
+        self.assertEqual(data["branch_users"][0]["display_name"], "User 44")
+        # Synthetic profile table is absent, so safe ID fallback is used.
+        self.assertNotIn("email", str(data["branch_users"]))
+        self.assertNotIn("OTHER BRANCH SECRET", str(data))
+        self.assertTrue(any("branch_id=:bid" in q[0]
+                            for q in self.db.queries
+                            if "FROM org_user_branches b" in q[0]))
+        self.assertTrue(any("branch_id=:bid" in q[0]
+                            for q in self.db.queries
+                            if "SELECT device_id, device_label" in q[0]))
+
+    def test_staff_profile_display_names_when_available(self):
+        self.mocks[-1].return_value.has_table.return_value = True
+        result = system_sync.snapshot(self.session)
+        self.assertEqual(result["branch_users"][0]["display_name"], "Owner One")
+        self.assertEqual(result["branch_users"][1]["display_name"], "Staff Two")
+
+    def test_roster_revision_detects_label_and_membership_changes(self):
+        initial = system_sync.snapshot(self.session)
+        previous = initial["catalog_revision"]
+        unchanged = system_sync.snapshot(
+            self.session, catalog_revision=previous)
+        self.assertFalse(unchanged["catalog_changed"])
+        self.assertIsNone(unchanged["branch_devices"])
+        self.assertIsNone(unchanged["branch_users"])
+        self.db.devices[1]["device_label"] = "Front Cash Counter"
+        changed = system_sync.snapshot(
+            self.session, catalog_revision=previous)
+        self.assertTrue(changed["catalog_changed"])
+        self.assertEqual(changed["branch_devices"][1]["label"],
+                         "Front Cash Counter")
+        self.db.users[1]["assignment_status"] = "revoked"
+        changed_again = system_sync.snapshot(
+            self.session, catalog_revision=changed["catalog_revision"])
+        self.assertTrue(changed_again["catalog_changed"])
+        self.assertEqual([u["user_id"] for u in changed_again["branch_users"]],
+                         [44])
+
+    def test_revoked_device_not_broadcast_and_same_tenant_other_branch_hidden(self):
+        self.db.devices[2]["revoked_at"] = datetime.now(timezone.utc)
+        data = system_sync.snapshot(self.session)
+        self.assertEqual([v["device_id"] for v in data["branch_devices"]],
+                         [33, 34, 36])
+        self.assertEqual([v["user_id"] for v in data["branch_users"]],
+                         [44, 45])
+        self.assertNotIn("OTHER BRANCH SECRET", str(data))
+
+    def test_branch_roster_bounds_do_not_silently_truncate(self):
+        self.db.devices = [
+            {"tenant_id": 11, "branch_id": 22, "device_id": did,
+             "device_label": str(did), "platform": "android",
+             "status": "active", "activation_claimed_at": True,
+             "revoked_at": None}
+            for did in range(1001, 1102)
+        ]
+        with self.assertRaises(ApiError) as error:
+            system_sync.snapshot(self.session)
+        self.assertEqual(error.exception.code, "SYSTEM_ROSTER_TOO_LARGE")
 
     def test_renewal_only_inside_thirty_days(self):
         self.plan["license_valid_until"] = datetime.now(timezone.utc) + timedelta(days=29)
