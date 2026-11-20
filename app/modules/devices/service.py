@@ -356,7 +356,6 @@ def activate(data: dict, *, check_only=False):
                 "activated": True,"device_id":actor["device_id"],
                 "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
                 "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],
-"branch_code":actor["branch_code"],"business_type":actor["business_type"],
                 "branch_code":actor["branch_code"],"business_type":actor["business_type"],
                 "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
                 "installation_key_revision":hashlib.sha256(
@@ -411,6 +410,7 @@ def get_status(session: dict):
         "activated":True,"device_id":actor["device_id"],
         "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
         "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],
+        "branch_code":actor["branch_code"],"business_type":actor["business_type"],
         "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
         "installation_key_revision":hashlib.sha256(
             b"kallah-install-key-revision-v1:" + bytes(actor["install_key_digest"])
