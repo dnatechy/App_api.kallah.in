@@ -239,11 +239,23 @@ def activate(data: dict, *, check_only=False):
                 actor['activation_request_id'] = None
             claimed = actor["activation_claimed_at"]
             if claimed is not None:
-                if (actor["installation_instance_id"] != instance_id
-                    or actor["activation_request_id"] != request_id):
+                if actor["installation_instance_id"] != instance_id:
                     raise ApiError(409, "DEVICE_ALREADY_ACTIVATED", "Device already activated")
-                # Same enrolled installation can reauthenticate after session expiry.
-                # Do not re-deliver SQLite key after the first 10-minute retry window.
+                # Same enrolled installation can reauthenticate with valid 4 credentials
+                # (e.g. after session expiry or license key rotation). Expire prior sessions
+                # and record the latest activation_request_id; do not re-deliver SQLite key
+                # after the first 10-minute retry window.
+                db.execute(text("""
+                  UPDATE org_auth_sessions SET revoked_at=:now
+                  WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid
+                    AND revoked_at IS NULL
+                """), dict(now=now, did=actor["device_id"],
+                           tid=actor["tenant_id"], bid=actor["branch_id"]))
+                db.execute(text("""
+                  UPDATE org_devices SET
+                    activation_request_id=:request, last_verified_at=:now, updated_at=:now
+                  WHERE device_id=:did
+                """), dict(request=request_id, now=now, did=actor["device_id"]))
             else:
                 # Serialize device claims under the existing license row lock.
                 db.execute(text("SELECT license_id FROM org_licenses "
