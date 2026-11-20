@@ -131,3 +131,10 @@ on the actual deployed environment. Deploy using the existing approved
 - Recovery never issues or refreshes business-login tokens. Its OTP binding uses a separate deterministic UUIDv5 identity, preventing interchange with normal-session OTPs. The Admin pending response includes `access_mode: recovery`. Existing signed Admin-phone confirmation, 90-second OTP expiry, three-attempt lock, one-time consumption, rate limits and audit records are reused.
 - Existing normal POS auth remains unchanged. No SQL migration or new environment variable is needed. Deploy API before installing the updated POS build. The existing Admin pending-request/confirmation UI remains compatible.
 - POS opens only its existing SQLCipher file with the original protected key after the API returns `verified: true`. It creates no replacement database or key and does not reactivate business access.
+
+
+### Recovery validation and delivery checkpoint
+
+API source commit `15f0293` on `Publish` was pushed. The focused local suite passed **24 tests**: 11 recovery identity/Admin-OTP tests, 10 app-update/startup regression tests and 3 existing normal Secret Access tests. Fixtures use SQLite and synthetic signing material; hosted MariaDB concurrency and a completed physical-phone Admin OTP exchange are separate acceptance checks. No migration or environment-variable change is required. Normal login middleware remains unchanged. The POS counterpart is included in source commit `9ce95a8` on `v1.0.1`; that commit also fixes fresh reactivation being overwritten by an older stored session.
+
+The user requires detailed continuity documentation plus descriptive commit and push after every implementation. This is now recorded in root `AGENTS.md`. Do not describe a pushed commit as a hosting deployment or claim device acceptance from unit tests.
