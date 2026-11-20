@@ -106,7 +106,6 @@ def _branch_roster(db, scope, now):
         SELECT device_id, device_label, platform, status
         FROM org_devices
         WHERE tenant_id=:tid AND branch_id=:bid
-          AND activation_claimed_at IS NOT NULL
           AND status='active' AND revoked_at IS NULL
         ORDER BY device_id LIMIT :size
     """), {**scope, "size": MAX_BRANCH_DEVICES + 1}).mappings().all()
@@ -115,7 +114,7 @@ def _branch_roster(db, scope, now):
                        "Branch device list exceeds its supported bound")
     devices = [{
         "device_id": int(row["device_id"]),
-        "label": (row["device_label"] or "").strip() or f"Device {row['device_id']}",
+        "label": (row["device_label"] or "").strip() or "POS Device",
         "platform": row["platform"],
         "status": row["status"],
     } for row in devices_rows]

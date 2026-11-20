@@ -68,7 +68,6 @@ class _Connection:
                 if item["tenant_id"] == params["tid"]
                 and item["branch_id"] == params["bid"]
                 and item["status"] == "active"
-                and item["activation_claimed_at"]
                 and item["revoked_at"] is None
             ][:params["size"]])
         if "FROM org_user_branches b" in str(sql):
@@ -172,6 +171,21 @@ class SystemSyncTests(unittest.TestCase):
         result = system_sync.snapshot(self.session)
         self.assertEqual(result["branch_users"][0]["display_name"], "Owner One")
         self.assertEqual(result["branch_users"][1]["display_name"], "Staff Two")
+
+    def test_device_labels_use_admin_name_never_numeric_id(self):
+        self.db.devices[0]["device_label"] = "Main Cash Counter"
+        self.db.devices[1]["device_label"] = None
+        response = system_sync.snapshot(self.session)
+        names = [row["label"] for row in response["branch_devices"]]
+        self.assertEqual(names[0], "Main Cash Counter")
+        self.assertEqual(names[1], "POS Device")
+        self.assertNotIn("Device 34", names)
+
+    def test_active_registered_device_without_activation_is_listed(self):
+        self.db.devices[3]["activation_claimed_at"] = None
+        roster = system_sync.snapshot(self.session)["branch_devices"]
+        self.assertEqual([item["device_id"] for item in roster],
+                         [33, 34, 35, 36])
 
     def test_roster_revision_detects_label_and_membership_changes(self):
         initial = system_sync.snapshot(self.session)
