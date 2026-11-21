@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from app import create_app
 from app.core.errors import ApiError
-from app.core.feature_policy import Decision
+from app.core.feature_policy import Decision, MODULE_GROUPS, module_from_group
 from app.modules.devices import system_sync
 
 
@@ -35,6 +35,14 @@ class _Connection:
             "revoked_at": None,
         }
         self.update_rows = []
+        self.feature_rows = [
+            {
+                "feature_code": f"{module}.view",
+                "feature_name": f"{group} View",
+                "feature_group": group,
+            }
+            for group, module in MODULE_GROUPS.items()
+        ]
         self.plan_row = {
             "plan_id": 3, "plan_code": "gold", "plan_name": "Gold",
             "device_limit": 4, "status": "active",
@@ -63,6 +71,11 @@ class _Connection:
 
     def execute(self, sql, params=None):
         self.queries.append((str(sql), params))
+        if "FROM org_features ORDER BY feature_group,feature_code" in str(sql):
+            return _Rows(sorted(
+                self.feature_rows,
+                key=lambda row: (row["feature_group"], row["feature_code"]),
+            ))
         if "SELECT device_id, device_label, platform, status" in str(sql):
             return _Rows([
                 {"device_id": item["device_id"],
@@ -168,6 +181,79 @@ class SystemSyncTests(unittest.TestCase):
         self.assertIsNone(second["notices"])
         self.assertIsNone(second["plan"])
         self.assertIsNone(second["plan_limits"])
+
+    def test_every_group_from_org_features_is_included_even_without_grants(self):
+        first = system_sync.snapshot(self.session)
+        self.assertEqual(len(first["modules"]), 15)
+        self.db.feature_rows.append({
+            "feature_code": "credit",
+            "feature_name": "Credit & Dues",
+            "feature_group": "Credit",
+        })
+        changed = system_sync.snapshot(
+            self.session, catalog_revision=first["catalog_revision"])
+        self.assertTrue(changed["catalog_changed"])
+        self.assertEqual(len(changed["modules"]), 16)
+        credit = next(x for x in changed["modules"] if x["module_key"] == "credit")
+        self.assertEqual(credit["title"], "Credit")
+        self.assertFalse(credit["enabled"])
+        row = next(x for x in changed["features"] if x["feature_key"] == "credit")
+        self.assertEqual(row["module_key"], "credit")
+        self.assertEqual(row["feature_name"], "Credit & Dues")
+        self.assertEqual(row["feature_group"], "Credit")
+        self.assertFalse(row["enabled"])
+        self.assertEqual(row["reason_code"], "POLICY_DECISION_MISSING")
+
+        # Existing role/plan policy alone controls the 0/1 flag.
+        self.decisions["credit"] = Decision(True, "ROLE_GRANTED", "Allowed")
+        enabled = system_sync.snapshot(
+            self.session, catalog_revision=changed["catalog_revision"])
+        self.assertTrue(enabled["catalog_changed"])
+        self.assertTrue(next(x for x in enabled["modules"]
+                             if x["module_key"] == "credit")["enabled"])
+        self.assertTrue(next(x for x in enabled["features"]
+                             if x["feature_key"] == "credit")["enabled"])
+
+    def test_renamed_and_unknown_groups_are_not_silently_filtered(self):
+        self.db.feature_rows.append({
+            "feature_code": "gift_card.issue",
+            "feature_name": "Issue Gift Card",
+            "feature_group": "Gift Cards & Vouchers",
+        })
+        first = system_sync.snapshot(self.session)
+        group_code = module_from_group("Gift Cards & Vouchers")
+        self.assertTrue(any(x["module_key"] == group_code
+                            and x["title"] == "Gift Cards & Vouchers"
+                            and x["enabled"] is False
+                            for x in first["modules"]))
+        self.assertTrue(any(x["feature_key"] == "gift_card.issue"
+                            and x["module_key"] == group_code
+                            for x in first["features"]))
+        revision = first["catalog_revision"]
+        self.db.feature_rows[-1]["feature_group"] = "Membership Rewards"
+        changed = system_sync.snapshot(
+            self.session, catalog_revision=revision)
+        self.assertTrue(changed["catalog_changed"])
+        self.assertTrue(any(x["title"] == "Membership Rewards"
+                            for x in changed["modules"]))
+        self.assertFalse(any(x["title"] == "Gift Cards & Vouchers"
+                             for x in changed["modules"]))
+
+    def test_all_feature_rows_sync_even_when_permission_denied(self):
+        self.db.feature_rows.extend([
+            {
+                "feature_code": f"sales.synthetic_{i}",
+                "feature_name": f"Synthetic Sales Option {i}",
+                "feature_group": "Sales & Billing",
+            }
+            for i in range(400)
+        ])
+        result = system_sync.snapshot(self.session)
+        self.assertEqual(len(result["modules"]), 15)
+        self.assertEqual(len(result["features"]), 415)
+        self.assertEqual(sum(f["enabled"] for f in result["features"]), 1)
+        self.assertTrue(any(f["feature_key"] == "sales.synthetic_399"
+                            for f in result["features"]))
 
     def test_same_branch_four_devices_and_only_assigned_users(self):
         data = system_sync.snapshot(self.session, app_version="1.0.0")

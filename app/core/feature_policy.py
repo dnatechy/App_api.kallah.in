@@ -4,6 +4,9 @@ Callers load current authenticated scope from their own trust domain. This
 module neither provisions permissions nor issues offline authority.
 """
 from dataclasses import dataclass
+import hashlib
+import re
+import unicodedata
 
 
 PLAN_LEVELS = {'mini': 1, 'silver': 2, 'gold': 3, 'diamond': 4}
@@ -11,7 +14,9 @@ MODULES = frozenset(('dashboard', 'sales', 'purchase', 'supplier', 'customer',
     'inventory', 'cash', 'assets', 'admin', 'expense', 'returns', 'employee',
     'orders', 'branches', 'reports'))
 
-# The catalog has 15 feature groups. Admin deliberately includes license.*
+# Original 15 feature groups keep their existing stable module keys.
+# All additional groups (including Credit) come directly from org_features.
+# Admin deliberately includes license.*
 # and permissions.* as well as admin.*; prefix-only gates would miss them.
 MODULE_GROUPS = {
     'Dashboard': 'dashboard', 'Sales & Billing': 'sales',
@@ -25,15 +30,44 @@ MODULE_GROUPS = {
 }
 
 
+def module_from_group(group):
+    """Stable module identity for EVERY distinct org_features.feature_group.
+
+    Existing 15 names retain their historical ID and UI mapping. Other groups
+    are not filtered: 'Credit' -> 'credit'. Complex/unicode names receive a
+    deterministic hash suffix to avoid slug collisions and length overflow.
+    """
+    if not isinstance(group, str) or not group.strip():
+        return 'uncategorized'
+    group = group.strip()
+    existing = MODULE_GROUPS.get(group)
+    if existing is not None:
+        return existing
+    normalized = unicodedata.normalize('NFKD', group)
+    ascii_name = normalized.encode('ascii', 'ignore').decode('ascii')
+    slug = re.sub(r'[^a-z0-9]+', '_', ascii_name.lower()).strip('_')
+    digest = hashlib.sha256(group.encode('utf-8')).hexdigest()[:10]
+    # A single unseen word (Credit, etc.) can use its readable ID, unless it
+    # clashes with one of the 15 legacy IDs (sales, supplier, admin ...).
+    legacy_local_ids = {'administration', 'suppliers', 'customers',
+                        'expenses', 'employees'}
+    if (re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', group)
+            and slug not in MODULES and slug not in legacy_local_ids
+            and len(slug) <= 64):
+        return slug
+    return f"{(slug or 'group')[:53]}_{digest}"
+
+
 def module_for_feature(feature):
-    """Map canonical feature groups; tolerate pre-existing synthetic code prefixes."""
-    module = MODULE_GROUPS.get(feature.get('feature_group'))
-    if module:
-        return module
+    """Permission-policy module mapping; one shared group identity rule."""
+    group = feature.get('feature_group')
+    if isinstance(group, str) and group.strip():
+        return module_from_group(group)
+    # Backward compatibility for synthetic records with no feature_group.
     prefix = (feature.get('feature_code') or '').split('.', 1)[0]
     if prefix in ('license', 'permissions'):
         return 'admin'
-    return prefix if prefix in MODULES else None
+    return prefix if prefix in MODULES else module_from_group(group)
 
 
 @dataclass(frozen=True)

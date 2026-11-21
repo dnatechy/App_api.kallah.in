@@ -15,7 +15,7 @@ from sqlalchemy import inspect, text
 from app.core.business_access import load_business_policy
 from app.core.database import get_engine
 from app.core.errors import ApiError
-from app.core.feature_policy import MODULES, module_for_feature
+from app.core.feature_policy import MODULES, module_from_group
 
 
 # Existing Flutter asset IDs differ slightly from canonical permission groups.
@@ -67,30 +67,60 @@ def _hash(value):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _catalog(decisions):
-    # Only effective allowed/denied values from the existing live policy are
-    # presented. A cached widget can never become an authorization grant.
+def _catalog(db, decisions):
+    """Module catalog = ALL distinct org_features.feature_group values.
+
+    No feature status, plan, role, permission, or group WHERE filter is used
+    for discovering module rows. Access policy only supplies enabled=0/1 and
+    reason_code; it never decides whether a group exists in the catalog.
+    """
+    rows = db.execute(text("""
+        SELECT feature_code,feature_name,feature_group
+        FROM org_features ORDER BY feature_group,feature_code
+    """)).mappings().all()
+
+    modules = {}
     features = []
-    enabled = {code: False for code in FLUTTER_MODULE_KEYS}
-    for code, decision in sorted(decisions.items()):
-        module = module_for_feature({"feature_code": code})
-        if module not in FLUTTER_MODULE_KEYS:
-            continue
-        local_key = FLUTTER_MODULE_KEYS[module]
-        feature = {
-            "module_key": local_key,
+    feature_codes = set()
+    for row in rows:
+        code = row["feature_code"]
+        group = row["feature_group"]
+        title = group.strip() if isinstance(group, str) and group.strip() else "Uncategorized"
+        canonical = module_from_group(group)
+        key = FLUTTER_MODULE_KEYS.get(canonical, canonical)
+        if (not isinstance(code, str) or not code.strip() or len(code) > 255
+                or code in feature_codes):
+            raise ApiError(503, "SYSTEM_CATALOG_INVALID", "Invalid org_features identity")
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
+            raise ApiError(503, "SYSTEM_CATALOG_INVALID", "Invalid feature group identity")
+        feature_codes.add(code)
+        item = modules.get(key)
+        if item is None:
+            item = {"module_key": key, "title": title, "enabled": False}
+            modules[key] = item
+        elif item["title"] != title:
+            # Never silently coalesce two genuinely different group names.
+            raise ApiError(503, "SYSTEM_CATALOG_COLLISION", "Feature groups have colliding keys")
+
+        # The existing policy already enforces plan entitlements, branch
+        # overrides, user/role grants and system-owner restrictions.
+        decision = decisions.get(code)
+        allowed = bool(decision.allowed) if decision is not None else False
+        if allowed:
+            item["enabled"] = True
+        features.append({
+            "module_key": key,
             "feature_key": code,
-            "enabled": bool(decision.allowed),
-            "reason_code": decision.reason_code,
-        }
-        features.append(feature)
-        if decision.allowed:
-            enabled[module] = True
-    modules = [{"module_key": FLUTTER_MODULE_KEYS[key], "enabled": enabled[key]}
-               for key in sorted(FLUTTER_MODULE_KEYS)]
-    return modules, features
-
-
+            "feature_name": row["feature_name"],
+            "feature_group": title,
+            "enabled": allowed,
+            "reason_code": decision.reason_code if decision is not None
+                           else "POLICY_DECISION_MISSING",
+        })
+    return (
+        [modules[key] for key in sorted(modules)],
+        sorted(features, key=lambda item: item["feature_key"]),
+    )
 
 
 def _current_plan(db, policy, expiry):
@@ -250,7 +280,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             raise ApiError(403, "LICENSE_EXPIRED", "License has expired")
         days_remaining = (expiry - now).days + int((expiry - now).seconds > 0)
 
-        modules, features = _catalog(decisions)
+        modules, features = _catalog(db, decisions)
         branch_devices, branch_users = _branch_roster(db, scope, now)
         plan_snapshot, plan_limits = _current_plan(db, plan, expiry)
         # Share the existing catalog revision request parameter. This keeps
