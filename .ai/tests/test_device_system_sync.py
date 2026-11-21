@@ -35,6 +35,10 @@ class _Connection:
             "revoked_at": None,
         }
         self.update_rows = []
+        self.plan_row = {
+            "plan_id": 3, "plan_code": "gold", "plan_name": "Gold",
+            "device_limit": 4, "status": "active",
+        }
         self.devices = [
             {"tenant_id": 11, "branch_id": 22, "device_id": did,
              "device_label": f"POS Device {did}", "platform": "android",
@@ -81,6 +85,11 @@ class _Connection:
                 and item["branch_id"] == params["bid"]
                 and item["assignment_status"] == "active"
             ][:params["size"]])
+        if "FROM org_plans WHERE plan_id=:pid" in str(sql):
+            return _Rows([self.plan_row] if (
+                self.plan_row and self.plan_row["plan_id"] == params["pid"]
+                and self.plan_row["status"] == "active"
+            ) else [])
         if "FROM org_devices" in str(sql):
             return _Rows([self.device] if self.device else [])
         if "FROM org_system_notices" in str(sql):
@@ -111,6 +120,8 @@ class SystemSyncTests(unittest.TestCase):
             "user_id": 44, "role_code": "employee", "session_id": "session",
         }
         self.plan = {
+            "plan_id": 3,
+            "plan_code": "gold",
             "license_valid_until": datetime.now(timezone.utc) + timedelta(days=45),
         }
         self.decisions = {
@@ -134,6 +145,13 @@ class SystemSyncTests(unittest.TestCase):
         self.assertEqual(len(first["modules"]), 15)
         self.assertTrue(first["catalog_changed"])
         self.assertEqual(first["notices"], [])
+        self.assertEqual(first["plan"]["code"], "gold")
+        self.assertEqual(first["plan"]["name"], "Gold")
+        self.assertEqual(first["plan"]["status"], "ACTIVE")
+        self.assertEqual(first["plan"]["valid_until"], first["license_expires_at"])
+        self.assertEqual(first["plan_limits"], {"devices": 4})
+        self.assertNotIn("employees", first["plan_limits"])
+        self.assertNotIn("products", first["plan_limits"])
         by_key = {row["module_key"]: row["enabled"] for row in first["modules"]}
         self.assertTrue(by_key["sales"])
         self.assertFalse(by_key["cash"])
@@ -148,6 +166,8 @@ class SystemSyncTests(unittest.TestCase):
         self.assertIsNone(second["modules"])
         self.assertIsNone(second["features"])
         self.assertIsNone(second["notices"])
+        self.assertIsNone(second["plan"])
+        self.assertIsNone(second["plan_limits"])
 
     def test_same_branch_four_devices_and_only_assigned_users(self):
         data = system_sync.snapshot(self.session, app_version="1.0.0")
@@ -228,6 +248,64 @@ class SystemSyncTests(unittest.TestCase):
         with self.assertRaises(ApiError) as error:
             system_sync.snapshot(self.session)
         self.assertEqual(error.exception.code, "SYSTEM_ROSTER_TOO_LARGE")
+
+    def test_plan_revision_changes_when_limit_or_name_changes(self):
+        first = system_sync.snapshot(self.session)
+        revision = first["catalog_revision"]
+        self.assertEqual(first["plan_limits"], {"devices": 4})
+
+        self.db.plan_row["device_limit"] = 6
+        changed = system_sync.snapshot(self.session, catalog_revision=revision)
+        self.assertTrue(changed["catalog_changed"])
+        self.assertEqual(changed["plan_limits"], {"devices": 6})
+        self.assertNotEqual(changed["catalog_revision"], revision)
+
+        revision = changed["catalog_revision"]
+        self.db.plan_row["plan_name"] = "Gold Plus"
+        changed = system_sync.snapshot(self.session, catalog_revision=revision)
+        self.assertTrue(changed["catalog_changed"])
+        self.assertEqual(changed["plan"]["name"], "Gold Plus")
+
+    def test_license_extension_invalidates_plan_snapshot(self):
+        first = system_sync.snapshot(self.session)
+        revision = first["catalog_revision"]
+        self.plan["license_valid_until"] += timedelta(days=30)
+        changed = system_sync.snapshot(self.session, catalog_revision=revision)
+        self.assertTrue(changed["catalog_changed"])
+        self.assertEqual(changed["plan"]["valid_until"], changed["license_expires_at"])
+        self.assertNotEqual(changed["catalog_revision"], revision)
+
+    def test_plan_is_scoped_by_authorized_policy_plan_id(self):
+        system_sync.snapshot(self.session)
+        plan_queries = [
+            (sql, params) for sql, params in self.db.queries
+            if "FROM org_plans WHERE plan_id=:pid" in sql
+        ]
+        self.assertEqual(len(plan_queries), 1)
+        self.assertEqual(plan_queries[0][1], {"pid": 3})
+        self.assertNotIn("branch_id", plan_queries[0][1])
+        self.assertTrue(any(
+            "FROM org_devices" in sql and params == self.scope
+            for sql, params in self.db.queries
+        ))
+
+    def test_missing_or_invalid_plan_data_fails_closed(self):
+        for patch_data in [
+            {"status": "disabled"},
+            {"plan_code": "silver"},
+            {"plan_name": ""},
+            {"device_limit": 0},
+            {"device_limit": None},
+        ]:
+            original = self.db.plan_row.copy()
+            try:
+                self.db.plan_row.update(patch_data)
+                with self.assertRaises(ApiError) as err:
+                    system_sync.snapshot(self.session)
+                self.assertEqual(err.exception.status, 503)
+                self.assertEqual(err.exception.code, "SYSTEM_PLAN_UNAVAILABLE")
+            finally:
+                self.db.plan_row = original
 
     def test_renewal_only_inside_thirty_days(self):
         self.plan["license_valid_until"] = datetime.now(timezone.utc) + timedelta(days=29)

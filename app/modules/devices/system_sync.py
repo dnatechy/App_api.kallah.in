@@ -92,6 +92,42 @@ def _catalog(decisions):
 
 
 
+
+def _current_plan(db, policy, expiry):
+    """Read only quotas that really exist in org_plans; never invent staff/product limits.
+
+    plan_id comes from load_business_policy() for the authenticated active
+    device's active branch/license, not from client-provided parameters.
+    """
+    plan_id = policy.get("plan_id")
+    if type(plan_id) is not int or plan_id <= 0:
+        raise ApiError(503, "SYSTEM_PLAN_UNAVAILABLE", "Current plan ID is unavailable")
+    row = db.execute(text("""
+        SELECT plan_code,plan_name,device_limit,status
+        FROM org_plans WHERE plan_id=:pid AND status='active'
+    """), {"pid": plan_id}).mappings().first()
+    if row is None:
+        raise ApiError(503, "SYSTEM_PLAN_UNAVAILABLE", "Current plan is unavailable")
+    code, name, status, limit = (
+        row["plan_code"], row["plan_name"], row["status"], row["device_limit"]
+    )
+    if (not isinstance(code, str) or not code.strip()
+            or code != policy.get("plan_code")
+            or not isinstance(name, str) or not name.strip()
+            or status != "active" or type(limit) is not int or limit < 1):
+        raise ApiError(503, "SYSTEM_PLAN_UNAVAILABLE", "Invalid current plan data")
+    plan = {
+        "code": code,
+        "name": name,
+        "status": "ACTIVE",
+        "valid_until": expiry.isoformat(),
+    }
+    # Confirmed schema only has a device limit. An absent employee/product
+    # quota means unknown, NOT zero and NOT unlimited.
+    limits = {"devices": limit}
+    return plan, limits
+
+
 MAX_BRANCH_DEVICES = 100
 MAX_BRANCH_USERS = 300
 
@@ -216,11 +252,13 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
 
         modules, features = _catalog(decisions)
         branch_devices, branch_users = _branch_roster(db, scope, now)
+        plan_snapshot, plan_limits = _current_plan(db, plan, expiry)
         # Share the existing catalog revision request parameter. This keeps
         # the route backwards-compatible and avoids adding a poll/API call.
         catalog_hash = _hash({
             "modules": modules, "features": features,
             "branch_devices": branch_devices, "branch_users": branch_users,
+            "plan": plan_snapshot, "plan_limits": plan_limits,
         })
         platform = row["platform"]
         if platform not in ("android", "windows"):
@@ -257,6 +295,8 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "features": features if catalog_changed else None,
             "branch_devices": branch_devices if catalog_changed else None,
             "branch_users": branch_users if catalog_changed else None,
+            "plan": plan_snapshot if catalog_changed else None,
+            "plan_limits": plan_limits if catalog_changed else None,
             "notices_revision": notices_hash,
             "notices_changed": notices_changed,
             "notices": notices if notices_changed else None,

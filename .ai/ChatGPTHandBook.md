@@ -175,3 +175,28 @@ The user requires detailed continuity documentation plus descriptive commit and 
 **Existing API route remains unchanged:** `GET /api/v1/devices/system-sync` already returns only branch-scoped users/devices and SHA-based changed-data detection. It now returns all non-revoked ACTIVE registered branch devices, even when activation_claimed_at is null, so a branch assigned four devices receives all four. Access is still restricted to the invoking session's activated/verified device. `branch_devices[].label` is the Admin `org_devices.device_label` stripped of surrounding whitespace; a missing label uses generic `POS Device` with **NO numeric ID**. Device IDs remain available only internally as stable record identity; UI provider strips them from display data. No sensitive identity, registration keys, passwords, phone numbers or token fields returned.
 
 **Modified API files only:** `app/modules/devices/system_sync.py`, `.ai/tests/test_device_system_sync.py`, this handbook. No new route, SQL migration, table, branch or folder. Synthetic tests cover exact custom label, no-ID fallback and pending activation registration. Production hosting deploy and API CI verification are separate.
+
+
+## 2026-11-21 — Hourly System Sync branch plan snapshot (Publish)
+
+**Approved API-only scope:** The existing authenticated `GET /api/v1/devices/system-sync` now supplies `data.plan` and `data.plan_limits`, for the pre-existing Flutter `applySystemPlan()` projection into SQLCipher `app_settings` keys `plan.current` and `plan.import_limits`. No new endpoint, new file/folder, database migration, Flutter change, business PUSH/PULL, or marketing/order alerts.
+
+**Authoritative lookup:** The existing `load_business_policy` validates the active user+device+branch+license and returns its server-owned `plan_id` and `license_valid_until`. One indexed `org_plans` read by that *verified* plan_id returns `plan_code`, `plan_name`, `status='active'`, and `device_limit`. No plan/branch/device selector is accepted from the client. Inconsistent/missing plan data returns `SYSTEM_PLAN_UNAVAILABLE` 503, never fabricated values.
+
+**Response when `catalog_changed=true`:**
+```json
+{
+  "plan": {
+    "code": "gold",
+    "name": "Gold",
+    "status": "ACTIVE",
+    "valid_until": "<license-valid-until UTC ISO 8601>"
+  },
+  "plan_limits": {"devices": 4}
+}
+```
+The numbers above illustrate a configured Gold device quota, not a hardcoded lookup. All values come from the current hosting tables. **Important:** Current `org_plans` has `device_limit`, but no authoritative employee or product import quota columns. Never send guessed `employees`/`products` values (including zero, unlimited or draft proposal numbers). Add those keys only after approved quotas exist in hosted schema.
+
+**Lightweight revisions:** `catalog_revision` now hashes plan and device limit alongside modules/features/branch devices/branch users. A plan name, plan limit, or license expiry extension invalidates the revision. When `catalog_changed=false`, both `plan` and `plan_limits` are `null` so Flutter avoids repeated SQLite writes; the existing `license_expires_at` remains present for activation/renewal checks. The first hourly request from an older client receives a different revision and automatically seeds the local plan settings. `notices_revision` remains independent.
+
+**Files:** `app/modules/devices/system_sync.py`, `.ai/tests/test_device_system_sync.py`, and this handbook only. Synthetic regression tests cover expected plan shape, no-change payload, name/limit change, expiry extension, authorized plan-id binding, and fail-closed invalid/missing plan records. No production data or hosting migration is modified. Deploying/restarting the Passenger API and running Flask tests against MariaDB are separate required actions.
