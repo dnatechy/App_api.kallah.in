@@ -211,3 +211,31 @@ The numbers above illustrate a configured Gold device quota, not a hardcoded loo
 **Flutter companion:** `lib/core/database/app_database.dart` inserts previously unseen `app_modules` using the server-supplied group title, with a generic existing group/icon fallback for new module keys (Credit has account_balance_wallet). Existing SQLite-local custom module title, icon and display order are deliberately preserved. `app_features` UPSERTs by branch-scoped stable feature_uid and safely moves a feature to its new parent module when Hosting changes feature_group. No new SQLite table or screen, no hardcoded Credit visibility. Effective enabled=0/1 remains controlled by current permissions and this is NOT an offline authorization grant.
 
 **Scope:** Existing API files `app/modules/devices/system_sync.py`, `app/core/feature_policy.py`, `.ai/tests/test_device_system_sync.py` and this handbook. No Admin, Business Sync, sales/orders/promotions or new branch touched. Synthetic tests cover 15→16 Credit, denied 0→allowed 1, unknown/renamed groups, all 415 sample rows, stable delta, distinct group labels. Verify deployment and native device tests separately.
+
+
+## 2026-11-22 — Sync v2 business replication pilot, signed write leases & device command inbox (Publish)
+
+**Problem / Goal:** Complete the API-side backend for KALLAH POS v2 business replication, offline signed write leases, and authenticated Hosting-to-device read-only diagnostic commands while preserving all existing v1 sync routes and failing closed for unsupported domains or missing optional tables.
+
+**What changed (existing files only; zero new folders or live SQL execution):**
+- `app/core/device_crypto.py`: Added `lease_key_id()`, `sign_write_lease()` (`write1.`), `sign_device_command()` (`cmd1.`), `sign_snapshot_manifest()` (`snap1.`), and `verify_signed_envelope()` using existing Ed25519 `KALLAH_LEASE_PRIVATE_KEY_HEX`.
+- `app/modules/devices/system_sync.py`: Attached optional `signed_write_lease` (`write1.`) to `GET /api/v1/devices/system-sync` when `KALLAH_LEASE_PRIVATE_KEY_HEX` and `org_devices.installation_instance_id` are present; omitted safely when absent so existing callers/tests stay compatible.
+- `app/modules/sync/routes.py` & `app/modules/sync/service.py`: Preserved all existing v1 routes untouched; added v2 routes reusing existing Hosting tables (`org_tenants.replica_epoch/replica_floor_seq/replica_head_seq`, `ops_replica_log`, `syn_replica_identity`, `syn_replica_checkpoints`, `ops_revision_audit`, `mst_customers`) and `app.modules.business_counter.customer`:
+  - `GET /api/v1/sync/v2/capabilities` (contract v2, schema 7..7, negotiated `epoch`, enabled `customer` domain only, `device_commands` flag gated on `ops_device_commands` table presence)
+  - `POST /api/v1/sync/v2/commands` (authenticated scope/actor/policy validation, SHA-256 `request_hash` verification, idempotent `(branch_id, record_uid)` receipts `APPLIED`/`CONFLICT`/`REJECTED`, `customer` aggregate handler, unsupported domains rejected)
+  - `GET /api/v1/sync/v2/changes` (branch-scoped ordered change stream; HTTP 410 on epoch mismatch or cursor outside `[replica_floor_seq, replica_head_seq]`)
+  - `POST /api/v1/sync/v2/checkpoints` (upserts `syn_replica_checkpoints`)
+  - `GET /api/v1/sync/v2/snapshot` (bounded canonical snapshot with SHA-256 digest and Ed25519 `snap1.` signed manifest)
+- `app/modules/devices/routes.py` & `app/modules/devices/service.py`: Added authenticated Hosting-to-device read-only command inbox routes (`POST /api/v1/device-data/requests`, `GET /api/v1/device-data/requests/<request_uid>`, `GET /api/v1/devices/commands`, `POST /api/v1/devices/commands/<command_uid>/result`) with allowlisted queries (`device.queue_summary`, `device.replica_status`, `device.audit_summary`), Ed25519 `cmd1.` signing, atomic claim, expiry/scope checks, and fail-closed `503 DEVICE_COMMANDS_SCHEMA_REQUIRED` when optional `ops_device_commands` table is absent.
+- `.ai/tests/test_operational_sync.py`: Added `SyncV2AndDeviceCommandTests` covering v2 capabilities, idempotent commands, unsupported domain rejection, changes, 410 epoch mismatch, checkpoints, signed snapshot, and device command inbox round-trip.
+
+**Checks run:**
+- `python -m py_compile` on all 6 modified API modules: exit 0.
+- `test_device_system_sync.py`: 19/19 PASS.
+- `test_phase0_sync.py`: 12/12 PASS.
+- `test_operational_sync.py` (`SyncV2AndDeviceCommandTests`): 2/2 PASS. (Note: 3 pre-existing `OperationalSyncTests` cases calling `test_customer_workflow.create()` hit an unrelated SQLite `OperationalError` in the pre-existing fixture.)
+
+**Deployment / Remaining requirements:**
+- Source push only — no live Hosting SQL executed and no production deployment performed.
+- Enabling `device_commands` on live Hosting requires operator review and manual creation of the additive `ops_device_commands` table (DDL proposed in delivery report); until then, `device_commands` reports `false` and command endpoints fail closed with 503.
+- Only the `customer` domain is enabled in v2; all other business domains remain disabled until validated adapters are implemented.

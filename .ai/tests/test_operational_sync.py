@@ -37,6 +37,8 @@ class OperationalSyncTests(unittest.TestCase):
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
         env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
         env.start(); self.addCleanup(env.stop)
+        dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
+        dev_engine.start(); self.addCleanup(dev_engine.stop)
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
@@ -263,3 +265,239 @@ class OperationalSyncTests(unittest.TestCase):
             db.execute(text('DELETE FROM org_tenant_role_permissions WHERE is_allowed=0'))
             db.execute(text("UPDATE org_licenses SET valid_until='2020-01-01'"))
         self.assertEqual(self.get('/lease').status_code, 403)
+
+
+class SyncV2AndDeviceCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.base = fixture.CustomerWorkflowTests()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.client, self.engine = self.base.client, self.base.engine
+        self.inst = '11111111-1111-4111-8111-111111111111'
+        with self.engine.begin() as db:
+            db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
+            db.execute(text("UPDATE org_devices SET installation_instance_id=:inst"), {'inst': self.inst})
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
+            db.execute(text('ALTER TABLE org_tenants ADD COLUMN replica_epoch TEXT'))
+            db.execute(text('ALTER TABLE org_tenants ADD COLUMN replica_floor_seq INTEGER DEFAULT 0'))
+            db.execute(text('ALTER TABLE org_tenants ADD COLUMN replica_head_seq INTEGER DEFAULT 0'))
+            db.execute(text("""
+                CREATE TABLE syn_replica_identity (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, entity_kind TEXT NOT NULL,
+                    entity_uid TEXT NOT NULL, host_key TEXT,
+                    server_revision INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE syn_replica_checkpoints (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    stream_key TEXT NOT NULL, filter_version INTEGER NOT NULL,
+                    epoch TEXT NOT NULL, applied_seq INTEGER NOT NULL,
+                    snapshot_uid TEXT, confirmed_ms INTEGER,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE ops_replica_log (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    local_seq INTEGER NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, actor_uid TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL, base_revision INTEGER NOT NULL,
+                    result_revision INTEGER, result_code TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, change_seq INTEGER,
+                    event_body TEXT, processed_ms INTEGER NOT NULL,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE ops_device_commands (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    device_id INTEGER NOT NULL, installation_uid TEXT NOT NULL,
+                    request_uid TEXT NOT NULL, command_uid TEXT NOT NULL,
+                    requester_user_id INTEGER NOT NULL, query_id TEXT NOT NULL,
+                    query_version INTEGER NOT NULL, purpose TEXT NOT NULL,
+                    permission TEXT NOT NULL, policy_revision TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL, signed_envelope TEXT NOT NULL,
+                    status TEXT NOT NULL, reason TEXT, result_json TEXT,
+                    created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL,
+                    claimed_ms INTEGER, completed_ms INTEGER, modified_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (branch_id, command_uid)
+                )
+            """))
+        env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
+        env.start(); self.addCleanup(env.stop)
+        dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
+        dev_engine.start(); self.addCleanup(dev_engine.stop)
+
+    def test_v2_capabilities_commands_changes_checkpoints_and_signed_snapshot(self):
+        import hashlib
+        from app.core.device_crypto import verify_signed_envelope
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.base.headers)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        self.assertEqual(cd['contract_version'], 2)
+        self.assertTrue(cd['business_writes'])
+        self.assertTrue(cd['device_commands'])
+        self.assertEqual(cd['domains'], ['customer'])
+        epoch = cd['epoch']
+        self.assertTrue(epoch)
+
+        scope = {
+            'installation_uid': self.inst,
+            'tenant_uid': '7',
+            'branch_uid': '11',
+            'device_uid': '21',
+            'epoch': epoch,
+        }
+        agg_uid = str(uuid4())
+        op_uid = str(uuid4())
+        cmd_body = json.dumps({
+            'action': 'upsert',
+            'fields': {
+                'customer_code': 'C-V2-01',
+                'customer_name': 'V2 Customer',
+                'contact_name': None,
+                'phone_e164': '+919876543210',
+                'email': None,
+                'address_line': None,
+                'gstin': None,
+                'status': 'active',
+            },
+        }, sort_keys=True, separators=(',', ':'))
+        req_hash = hashlib.sha256(cmd_body.encode('utf-8')).hexdigest()
+        cmd_payload = {
+            **scope,
+            'commands': [{
+                'operation_uid': op_uid,
+                'installation_sequence': 1,
+                'aggregate_kind': 'customer',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'customer.manage',
+                'policy_revision': 'rev1',
+                'command_body': cmd_body,
+                'request_hash': req_hash,
+            }],
+        }
+        res = self.client.post('/api/v1/sync/v2/commands', json=cmd_payload, headers=self.base.headers)
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertEqual(res.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        # Idempotent replay returns same APPLIED receipt.
+        replay = self.client.post('/api/v1/sync/v2/commands', json=cmd_payload, headers=self.base.headers)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(replay.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        # Unsupported domain is rejected.
+        bad_body = json.dumps({'action': 'upsert'})
+        bad_res = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': str(uuid4()),
+                'installation_sequence': 2,
+                'aggregate_kind': 'sales',
+                'aggregate_uid': str(uuid4()),
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'sales.view',
+                'policy_revision': 'rev1',
+                'command_body': bad_body,
+                'request_hash': hashlib.sha256(bad_body.encode()).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(bad_res.status_code, 200, bad_res.json)
+        self.assertEqual(bad_res.json['data']['receipts'][0]['status'], 'REJECTED')
+
+        # Pull changes.
+        qs = f"installation_uid={self.inst}&tenant_uid=7&branch_uid=11&device_uid=21&epoch={epoch}&stream=general&filter_version=1&after=0&limit=50"
+        changes = self.client.get(f'/api/v1/sync/v2/changes?{qs}', headers=self.base.headers)
+        self.assertEqual(changes.status_code, 200, changes.json)
+        self.assertEqual(len(changes.json['data']['changes']), 1)
+        self.assertEqual(changes.json['data']['changes'][0]['aggregate']['customer_code'], 'C-V2-01')
+
+        # Epoch mismatch returns 410 for snapshot recovery.
+        bad_epoch_qs = qs.replace(epoch, 'wrong-epoch')
+        self.assertEqual(self.client.get(f'/api/v1/sync/v2/changes?{bad_epoch_qs}', headers=self.base.headers).status_code, 410)
+
+        # Acknowledge checkpoint.
+        ack = self.client.post('/api/v1/sync/v2/checkpoints', json={
+            **scope, 'stream': 'general', 'filter_version': 1, 'applied_seq': 1,
+        }, headers=self.base.headers)
+        self.assertEqual(ack.status_code, 200, ack.json)
+        self.assertEqual(ack.json['data']['applied_seq'], 1)
+
+        # Signed snapshot recovery.
+        snap = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst}&tenant_uid=7&branch_uid=11&device_uid=21&epoch={epoch}&stream=general&filter_version=1',
+            headers=self.base.headers,
+        )
+        self.assertEqual(snap.status_code, 200, snap.json)
+        sd = snap.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['snapshot_uid'], sd['snapshot_uid'])
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        self.assertEqual(len(sd['items']), 1)
+
+    def test_device_command_inbox_roundtrip_and_expiry(self):
+        from app.core.device_crypto import verify_signed_envelope
+        created = self.client.post('/api/v1/device-data/requests', json={
+            'device_id': 21,
+            'query_id': 'device.queue_summary',
+            'parameters': {},
+        }, headers=self.base.headers)
+        self.assertEqual(created.status_code, 200, created.json)
+        req_uid = created.json['data']['request_uid']
+        cmd_uid = created.json['data']['command_uid']
+
+        # Claim signed command from inbox.
+        inbox = self.client.get(
+            f'/api/v1/devices/commands?installation_uid={self.inst}&limit=1',
+            headers=self.base.headers,
+        )
+        self.assertEqual(inbox.status_code, 200, inbox.json)
+        cmds = inbox.json['data']['commands']
+        self.assertEqual(len(cmds), 1)
+        claim = verify_signed_envelope(cmds[0]['signed_envelope'], 'cmd1')
+        self.assertEqual(claim['command_uid'], cmd_uid)
+        self.assertEqual(claim['query_id'], 'device.queue_summary')
+
+        # Second claim sees empty inbox.
+        inbox2 = self.client.get(
+            f'/api/v1/devices/commands?installation_uid={self.inst}&limit=1',
+            headers=self.base.headers,
+        )
+        self.assertEqual(inbox2.json['data']['commands'], [])
+
+        # Submit result.
+        submit = self.client.post(f'/api/v1/devices/commands/{cmd_uid}/result', json={
+            'request_uid': req_uid,
+            'command_uid': cmd_uid,
+            'installation_uid': self.inst,
+            'tenant_uid': '7',
+            'branch_uid': '11',
+            'device_uid': '21',
+            'status': 'COMPLETED',
+            'query_id': 'device.queue_summary',
+            'query_version': 1,
+            'executed_ms': 1700000000000,
+            'fields': ['pending_count'],
+            'row_count': 1,
+            'truncated': False,
+            'rows': [{'pending_count': 0}],
+        }, headers=self.base.headers)
+        self.assertEqual(submit.status_code, 200, submit.json)
+        self.assertTrue(submit.json['data']['accepted'])
+
+        # Requester reads completed result.
+        fetched = self.client.get(f'/api/v1/device-data/requests/{req_uid}', headers=self.base.headers)
+        self.assertEqual(fetched.status_code, 200, fetched.json)
+        self.assertEqual(fetched.json['data']['status'], 'COMPLETED')
+        self.assertEqual(fetched.json['data']['result']['rows'], [{'pending_count': 0}])

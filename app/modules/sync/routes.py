@@ -123,3 +123,49 @@ def pull():
         g.auth_session, cursor=request.args.get("cursor", "0"),
         limit=request.args.get("limit", "50"),
     ))
+
+
+@blueprint.get("/sync/v2/capabilities")
+@require_authentication
+def v2_capabilities():
+    response = make_response(success(service.v2_capabilities(g.auth_session)))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@blueprint.post("/sync/v2/commands")
+@require_authentication
+def v2_commands():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    response = make_response(success(service.v2_commands(g.auth_session, body)))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@blueprint.get("/sync/v2/changes")
+@require_authentication
+def v2_changes():
+    response = make_response(success(service.v2_changes(g.auth_session, request.args)))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@blueprint.post("/sync/v2/checkpoints")
+@require_authentication
+def v2_checkpoints():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    response = make_response(success(service.v2_checkpoints(g.auth_session, body)))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@blueprint.get("/sync/v2/snapshot")
+@require_authentication
+def v2_snapshot():
+    response = make_response(success(service.v2_snapshot(g.auth_session, request.args)))
+    response.headers["Cache-Control"] = "no-store"
+    return response

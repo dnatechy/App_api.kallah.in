@@ -391,3 +391,675 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
         "server_cursor": latest,
         "has_more": has_more,
     }
+
+
+# ---------------------------------------------------------------------------
+# Sync v2: Authenticated business replication (commands, changes, checkpoints,
+# signed snapshot recovery). Unsupported domains remain disabled.
+# ---------------------------------------------------------------------------
+
+V2_CONTRACT_VERSION = 2
+V2_SCHEMA_MIN = 7
+V2_SCHEMA_MAX = 7
+V2_FILTER_VERSION = 1
+V2_MAX_COMMANDS = 20
+V2_MAX_CHANGES = 50
+V2_MAX_SNAPSHOT_ITEMS = 5000
+
+# Only validated, domain-owned adapters are enabled.
+V2_ENABLED_DOMAINS = frozenset({"customer"})
+V2_PAGE_DOMAINS = {
+    "customers": frozenset({"customer"}),
+    "people": frozenset({"customer"}),
+    "sales": frozenset({"customer"}),
+}
+V2_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+V2_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _v2_now_ms() -> int:
+    from datetime import datetime, timezone
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def _v2_has_schema(db) -> bool:
+    from sqlalchemy import inspect as sa_inspect
+    insp = sa_inspect(db)
+    for table in ("ops_replica_log", "syn_replica_identity", "syn_replica_checkpoints"):
+        if not insp.has_table(table):
+            return False
+    cols = {c["name"] for c in insp.get_columns("org_tenants")}
+    return {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(cols)
+
+
+def _v2_has_device_commands_table(db) -> bool:
+    from sqlalchemy import inspect as sa_inspect
+    return sa_inspect(db).has_table("ops_device_commands")
+
+
+def _v2_load_context(db, session, *, lock_branch=False, engine=None):
+    from app.core.business_access import load_business_policy, policy_snapshot
+    scope, plan, decisions = load_business_policy(db, session)
+    _, _, policy_rev = policy_snapshot(scope, plan, decisions)
+    dev = db.execute(text("""
+        SELECT installation_instance_id, status, revoked_at, activation_claimed_at
+        FROM org_devices
+        WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+    """), scope).mappings().first()
+    if (dev is None or dev["activation_claimed_at"] is None
+            or dev["status"] != "active" or dev["revoked_at"] is not None):
+        raise ApiError(403, "DEVICE_DISABLED", "Activated device is unavailable")
+    installation_uid = (dev["installation_instance_id"] or "").strip()
+    if not installation_uid:
+        raise ApiError(403, "INSTALLATION_REQUIRED", "Registered installation identity required")
+    branch_sql = (
+        "SELECT tenant_id, branch_id, replica_epoch, replica_floor_seq, replica_head_seq "
+        "FROM org_tenants WHERE tenant_id=:tid AND branch_id=:bid "
+        "AND tenant_status='active' AND branch_status='active'"
+    )
+    if lock_branch and engine is not None:
+        branch_sql += _lock_clause(engine)
+    branch = db.execute(text(branch_sql), scope).mappings().first()
+    if branch is None:
+        raise ApiError(403, "BRANCH_REVOKED", "Branch is unavailable")
+    return scope, plan, decisions, policy_rev, installation_uid, dict(branch)
+
+
+def _v2_ensure_epoch(db, scope, branch):
+    from uuid import uuid4
+    epoch = branch.get("replica_epoch")
+    if isinstance(epoch, str) and epoch.strip():
+        return epoch.strip()
+    epoch = str(uuid4())
+    db.execute(text("""
+        UPDATE org_tenants
+        SET replica_epoch=:epoch,
+            replica_floor_seq=COALESCE(replica_floor_seq, 0),
+            replica_head_seq=COALESCE(replica_head_seq, 0)
+        WHERE tenant_id=:tid AND branch_id=:bid AND replica_epoch IS NULL
+    """), {**scope, "epoch": epoch})
+    row = db.execute(text("""
+        SELECT replica_epoch FROM org_tenants WHERE tenant_id=:tid AND branch_id=:bid
+    """), scope).mappings().first()
+    return (row["replica_epoch"] or epoch).strip()
+
+
+def _v2_enabled_domains_for_policy(decisions) -> list[str]:
+    allowed = []
+    if (decisions.get("customer.view") and decisions["customer.view"].allowed) or (
+        decisions.get("customer.manage") and decisions["customer.manage"].allowed
+    ):
+        allowed.append("customer")
+    return sorted(d for d in allowed if d in V2_ENABLED_DOMAINS)
+
+
+def _v2_verify_scope(payload: dict, scope: dict, installation_uid: str, epoch: str | None = None):
+    if (str(payload.get("tenant_uid", "")) != str(scope["tid"])
+            or str(payload.get("branch_uid", "")) != str(scope["bid"])
+            or str(payload.get("device_uid", "")) != str(scope["did"])
+            or str(payload.get("installation_uid", "")) != installation_uid):
+        raise ApiError(403, "SCOPE_MISMATCH", "Request scope does not match authenticated installation")
+    if epoch is not None and str(payload.get("epoch", "")) != epoch:
+        raise ApiError(410, "REPLICA_EPOCH_MISMATCH", "Replica epoch changed; snapshot recovery required")
+
+
+def _v2_scope_envelope(scope: dict, installation_uid: str, epoch: str) -> dict:
+    return {
+        "installation_uid": installation_uid,
+        "tenant_uid": str(scope["tid"]),
+        "branch_uid": str(scope["bid"]),
+        "device_uid": str(scope["did"]),
+        "epoch": epoch,
+    }
+
+
+def _v2_stream_domains(stream: str, enabled: list[str]) -> set[str]:
+    if not isinstance(stream, str) or not stream or len(stream) > 64:
+        raise ApiError(400, "INVALID_STREAM", "Invalid replica stream")
+    if stream == "general":
+        return set(enabled)
+    if stream.startswith("page:"):
+        page = stream[5:]
+        domains = V2_PAGE_DOMAINS.get(page)
+        if not domains:
+            raise ApiError(400, "UNSUPPORTED_STREAM", "Unsupported page stream")
+        return set(enabled) & set(domains)
+    raise ApiError(400, "INVALID_STREAM", "Unsupported replica stream")
+
+
+def v2_capabilities(session: dict) -> dict:
+    from app.core.business_access import load_business_policy
+    from app.core.device_crypto import lease_public_key_hex
+    engine = get_engine()
+    with engine.begin() as db:
+        has_v2 = _v2_has_schema(db)
+        has_cmd = _v2_has_device_commands_table(db)
+        try:
+            lease_public_key_hex()
+            has_signing_key = True
+        except RuntimeError:
+            has_signing_key = False
+        if not has_v2:
+            scope, _, _ = load_business_policy(db, session)
+            dev = db.execute(text("""
+                SELECT installation_instance_id FROM org_devices
+                WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+            """), scope).mappings().first()
+            inst = (dev["installation_instance_id"] or "").strip() if dev else ""
+            return {
+                "contract_version": V2_CONTRACT_VERSION,
+                "schema_min": V2_SCHEMA_MIN,
+                "schema_max": V2_SCHEMA_MAX,
+                "tenant_id": scope["tid"],
+                "branch_id": scope["bid"],
+                "device_id": scope["did"],
+                "installation_uid": inst,
+                "epoch": None,
+                "filter_version": V2_FILTER_VERSION,
+                "domains": [],
+                "business_writes": False,
+                "device_commands": bool(has_cmd and has_signing_key and inst),
+            }
+        scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+            db, session, lock_branch=True, engine=engine
+        )
+        epoch = _v2_ensure_epoch(db, scope, branch)
+        domains = _v2_enabled_domains_for_policy(decisions)
+        return {
+            "contract_version": V2_CONTRACT_VERSION,
+            "schema_min": V2_SCHEMA_MIN,
+            "schema_max": V2_SCHEMA_MAX,
+            "tenant_id": scope["tid"],
+            "branch_id": scope["bid"],
+            "device_id": scope["did"],
+            "installation_uid": installation_uid,
+            "epoch": epoch,
+            "filter_version": V2_FILTER_VERSION,
+            "domains": domains,
+            "business_writes": bool(domains and has_signing_key),
+            "device_commands": bool(has_cmd and has_signing_key),
+        }
+
+
+def _v2_apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
+    from uuid import uuid4
+    from app.modules.business_counter import customer as cust
+    action = body_obj.get("action")
+    if action not in ("upsert", "archive"):
+        return "REJECTED", None, None, None
+    identity = db.execute(text("""
+        SELECT record_uid, host_key, server_revision
+        FROM syn_replica_identity
+        WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
+    known_rev = int(identity["server_revision"]) if identity is not None else 0
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
+
+    before_img = None
+    cid = int(identity["host_key"]) if (identity and identity["host_key"]) else None
+    if cid is not None:
+        existing = db.execute(text("""
+            SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
+                   phone_e164,email,address_line,gstin,status,record_version
+            FROM mst_customers
+            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+        """), {**scope, "cid": cid}).mappings().first()
+        if existing is not None:
+            before_img = dict(existing)
+
+    if action == "archive":
+        if cid is None or before_img is None:
+            return "REJECTED", None, None, None
+        db.execute(text("""
+            UPDATE mst_customers
+            SET status='deleted', record_version=record_version+1
+            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+        """), {**scope, "cid": cid})
+    else:
+        raw_fields = body_obj.get("fields")
+        try:
+            normalized = cust.fields(raw_fields)
+        except ApiError:
+            return "REJECTED", None, None, None
+        dup = db.execute(text("""
+            SELECT customer_id FROM mst_customers
+            WHERE tenant_id=:tid AND branch_id=:bid
+              AND customer_id<>:cid
+              AND (customer_code=:code OR client_record_id=:client)
+        """), {
+            **scope, "cid": cid or 0,
+            "code": normalized["customer_code"], "client": aggregate_uid,
+        }).first()
+        if dup is not None:
+            return "CONFLICT", None, None, None
+        args = {**scope, **normalized, "client": aggregate_uid}
+        if cid is None:
+            cid = db.execute(text(
+                "INSERT INTO mst_customers(tenant_id,branch_id,client_record_id,"
+                + ",".join(cust.FIELDS)
+                + ",record_version,marketing_opt_in) VALUES(:tid,:bid,:client,"
+                + ",".join(":" + f for f in cust.FIELDS)
+                + ",1,0)"
+            ), args).lastrowid
+        else:
+            db.execute(text(
+                "UPDATE mst_customers SET client_record_id=:client,"
+                + ",".join(f + "=:" + f for f in cust.FIELDS)
+                + ",record_version=record_version+1 "
+                "WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid"
+            ), {**args, "cid": cid})
+
+    updated = db.execute(text("""
+        SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
+               phone_e164,email,address_line,gstin,status,record_version
+        FROM mst_customers
+        WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+    """), {**scope, "cid": cid}).mappings().one()
+    new_rev = known_rev + 1
+    if identity is None:
+        db.execute(text("""
+            INSERT INTO syn_replica_identity
+            (tenant_id,branch_id,record_uid,entity_kind,entity_uid,host_key,
+             server_revision,record_version,modified_at_ms)
+            VALUES (:tid,:bid,:ruid,'customer',:uid,:hkey,:srev,1,:now)
+        """), {
+            **scope, "ruid": str(uuid4()), "uid": aggregate_uid,
+            "hkey": str(cid), "srev": new_rev, "now": now_ms,
+        })
+    else:
+        db.execute(text("""
+            UPDATE syn_replica_identity
+            SET host_key=:hkey, server_revision=:srev,
+                record_version=record_version+1, modified_at_ms=:now
+            WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+        """), {
+            "bid": scope["bid"], "hkey": str(cid), "srev": new_rev,
+            "now": now_ms, "uid": aggregate_uid,
+        })
+    aggregate = {
+        "customer_uid": aggregate_uid,
+        "customer_code": updated["customer_code"],
+        "customer_name": updated["customer_name"],
+        "contact_name": updated["contact_name"],
+        "phone_e164": updated["phone_e164"],
+        "email": updated["email"],
+        "address_line": updated["address_line"],
+        "gstin": updated["gstin"],
+        "status": updated["status"],
+        "deleted": updated["status"] == "deleted",
+    }
+    return "APPLIED", new_rev, aggregate, before_img
+
+
+def v2_commands(session: dict, body: dict) -> dict:
+    from uuid import uuid4
+    from sqlalchemy import inspect as sa_inspect
+    commands = body.get("commands")
+    if not isinstance(commands, list) or not 1 <= len(commands) <= V2_MAX_COMMANDS:
+        raise ApiError(400, "INVALID_INPUT", "Expected 1 to 20 commands")
+    seen_ops = set()
+    parsed = []
+    for item in commands:
+        if not isinstance(item, dict):
+            raise ApiError(400, "INVALID_COMMAND", "Command must be an object")
+        op_uid = item.get("operation_uid")
+        agg_kind = item.get("aggregate_kind")
+        agg_uid = item.get("aggregate_uid")
+        actor_uid = item.get("actor_uid")
+        fn_key = item.get("function_key")
+        pol_rev = item.get("policy_revision")
+        cmd_body = item.get("command_body")
+        req_hash = item.get("request_hash")
+        local_seq = _positive(item.get("installation_sequence"), "installation_sequence")
+        base_rev = _positive(item.get("base_revision"), "base_revision", allow_zero=True)
+        if (not isinstance(op_uid, str) or not V2_IDENTIFIER_RE.fullmatch(op_uid)
+                or op_uid in seen_ops
+                or not isinstance(agg_kind, str) or not V2_IDENTIFIER_RE.fullmatch(agg_kind)
+                or not isinstance(agg_uid, str) or not V2_IDENTIFIER_RE.fullmatch(agg_uid)
+                or not isinstance(actor_uid, str) or not V2_IDENTIFIER_RE.fullmatch(actor_uid)
+                or not isinstance(fn_key, str) or not V2_IDENTIFIER_RE.fullmatch(fn_key)
+                or not isinstance(pol_rev, str) or not V2_IDENTIFIER_RE.fullmatch(pol_rev)
+                or not isinstance(cmd_body, str) or not cmd_body
+                or not isinstance(req_hash, str) or not V2_HEX64_RE.fullmatch(req_hash)):
+            raise ApiError(400, "INVALID_COMMAND", "Malformed business command envelope")
+        actual_hash = hashlib.sha256(cmd_body.encode("utf-8")).hexdigest()
+        if actual_hash != req_hash:
+            raise ApiError(400, "HASH_MISMATCH", "Command request_hash does not match command_body")
+        try:
+            body_obj = json.loads(cmd_body)
+        except ValueError:
+            raise ApiError(400, "INVALID_COMMAND", "command_body must be valid JSON") from None
+        if not isinstance(body_obj, dict):
+            raise ApiError(400, "INVALID_COMMAND", "command_body must be a JSON object")
+        seen_ops.add(op_uid)
+        parsed.append({
+            "operation_uid": op_uid,
+            "local_seq": local_seq,
+            "aggregate_kind": agg_kind,
+            "aggregate_uid": agg_uid,
+            "base_revision": base_rev,
+            "actor_uid": actor_uid,
+            "function_key": fn_key,
+            "policy_revision": pol_rev,
+            "command_body": cmd_body,
+            "body_obj": body_obj,
+            "request_hash": req_hash,
+        })
+
+    engine = get_engine()
+    receipts = []
+    envelope = None
+    for cmd in parsed:
+        with engine.begin() as db:
+            if not _v2_has_schema(db):
+                raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+            scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+                db, session, lock_branch=True, engine=engine
+            )
+            epoch = _v2_ensure_epoch(db, scope, branch)
+            _v2_verify_scope(body, scope, installation_uid, epoch)
+            envelope = _v2_scope_envelope(scope, installation_uid, epoch)
+            if cmd["actor_uid"] != str(scope["uid"]):
+                raise ApiError(403, "ACTOR_MISMATCH", "Command actor does not match authenticated user")
+
+            existing = db.execute(text("""
+                SELECT installation_uid, request_hash, result_code
+                FROM ops_replica_log
+                WHERE branch_id=:bid AND record_uid=:op
+            """), {"bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
+            if existing is not None:
+                if (existing["installation_uid"] != installation_uid
+                        or existing["request_hash"] != cmd["request_hash"]):
+                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation UID reused with different content")
+                receipts.append({
+                    "operation_uid": cmd["operation_uid"],
+                    "request_hash": cmd["request_hash"],
+                    "status": existing["result_code"],
+                })
+                continue
+
+            dup_seq = db.execute(text("""
+                SELECT record_uid FROM ops_replica_log
+                WHERE branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
+            """), {"bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
+            if dup_seq is not None:
+                raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Installation sequence reused")
+
+            now_ms = _v2_now_ms()
+            decision = decisions.get(cmd["function_key"])
+            enabled_domains = _v2_enabled_domains_for_policy(decisions)
+            if (cmd["aggregate_kind"] not in enabled_domains
+                    or decision is None or not decision.allowed):
+                status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+            elif cmd["aggregate_kind"] == "customer":
+                status, new_rev, aggregate, before_img = _v2_apply_customer(
+                    db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                )
+            else:
+                status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+
+            change_seq = None
+            event_body = None
+            if status == "APPLIED":
+                head = int(branch.get("replica_head_seq") or 0)
+                change_seq = head + 1
+                db.execute(text("""
+                    UPDATE org_tenants SET replica_head_seq=:next
+                    WHERE tenant_id=:tid AND branch_id=:bid
+                """), {**scope, "next": change_seq})
+                event_body = json.dumps(
+                    aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                if sa_inspect(db).has_table("ops_revision_audit"):
+                    db.execute(text("""
+                        INSERT INTO ops_revision_audit
+                        (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,
+                         actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,
+                         record_version,modified_at_ms)
+                        VALUES (:tid,:bid,:ruid,:kind,:auid,:rev,:actor,:dev,:op,:now,
+                                :before,:after,1,:now)
+                    """), {
+                        **scope, "ruid": str(uuid4()), "kind": cmd["aggregate_kind"],
+                        "auid": cmd["aggregate_uid"], "rev": new_rev,
+                        "actor": cmd["actor_uid"], "dev": str(scope["did"]),
+                        "op": cmd["operation_uid"], "now": now_ms,
+                        "before": None if before_img is None else json.dumps(before_img, default=str),
+                        "after": event_body,
+                    })
+
+            db.execute(text("""
+                INSERT INTO ops_replica_log
+                (tenant_id,branch_id,record_uid,installation_uid,local_seq,
+                 aggregate_kind,aggregate_uid,actor_uid,policy_revision,
+                 base_revision,result_revision,result_code,request_hash,
+                 change_seq,event_body,processed_ms,record_version,modified_at_ms)
+                VALUES (:tid,:bid,:op,:inst,:lseq,:kind,:auid,:actor,:pol,
+                        :base,:res_rev,:status,:rhash,:cseq,:ebody,:now,1,:now)
+            """), {
+                **scope, "op": cmd["operation_uid"], "inst": installation_uid,
+                "lseq": cmd["local_seq"], "kind": cmd["aggregate_kind"],
+                "auid": cmd["aggregate_uid"], "actor": cmd["actor_uid"],
+                "pol": cmd["policy_revision"], "base": cmd["base_revision"],
+                "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
+                "cseq": change_seq, "ebody": event_body, "now": now_ms,
+            })
+            receipts.append({
+                "operation_uid": cmd["operation_uid"],
+                "request_hash": cmd["request_hash"],
+                "status": status,
+            })
+    return {**(envelope or {}), "receipts": receipts}
+
+
+def v2_changes(session: dict, args) -> dict:
+    stream = args.get("stream", "general")
+    filter_ver = _positive(args.get("filter_version", V2_FILTER_VERSION), "filter_version")
+    after = _positive(args.get("after", 0), "after", allow_zero=True)
+    limit = _positive(args.get("limit", V2_MAX_CHANGES), "limit", maximum=V2_MAX_CHANGES)
+    if filter_ver != V2_FILTER_VERSION:
+        raise ApiError(400, "UNSUPPORTED_FILTER_VERSION", "Unsupported filter_version")
+    engine = get_engine()
+    with engine.begin() as db:
+        if not _v2_has_schema(db):
+            raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+        scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+            db, session, lock_branch=False, engine=engine
+        )
+        epoch = _v2_ensure_epoch(db, scope, branch)
+        _v2_verify_scope(dict(args), scope, installation_uid, epoch)
+        floor_seq = int(branch.get("replica_floor_seq") or 0)
+        head_seq = int(branch.get("replica_head_seq") or 0)
+        if after < floor_seq or after > head_seq:
+            raise ApiError(410, "REPLICA_SNAPSHOT_REQUIRED", "Cursor outside retained change window")
+        enabled = _v2_enabled_domains_for_policy(decisions)
+        domains = sorted(_v2_stream_domains(stream, enabled))
+        if not domains:
+            return {
+                **_v2_scope_envelope(scope, installation_uid, epoch),
+                "stream": stream,
+                "filter_version": filter_ver,
+                "after": after,
+                "more": False,
+                "changes": [],
+            }
+        placeholders = ",".join(f":d{i}" for i in range(len(domains)))
+        dom_params = {f"d{i}": d for i, d in enumerate(domains)}
+        rows = db.execute(text(f"""
+            SELECT change_seq, aggregate_kind, aggregate_uid, base_revision,
+                   result_revision, event_body
+            FROM ops_replica_log
+            WHERE branch_id=:bid AND result_code='APPLIED'
+              AND change_seq>:after AND aggregate_kind IN ({placeholders})
+            ORDER BY change_seq ASC
+            LIMIT :lim
+        """), {"bid": scope["bid"], "after": after, "lim": limit + 1, **dom_params}).mappings().all()
+    more = len(rows) > limit
+    page = rows[:limit]
+    changes = [{
+        "sequence": int(r["change_seq"]),
+        "aggregate_kind": r["aggregate_kind"],
+        "aggregate_uid": r["aggregate_uid"],
+        "base_revision": int(r["base_revision"]),
+        "revision": int(r["result_revision"]),
+        "branch_uid": str(scope["bid"]),
+        "tenant_uid": str(scope["tid"]),
+        "aggregate": json.loads(r["event_body"]) if r["event_body"] else {},
+    } for r in page]
+    return {
+        **_v2_scope_envelope(scope, installation_uid, epoch),
+        "stream": stream,
+        "filter_version": filter_ver,
+        "after": after,
+        "more": more,
+        "changes": changes,
+    }
+
+
+def v2_checkpoints(session: dict, body: dict) -> dict:
+    from uuid import uuid4
+    stream = body.get("stream")
+    filter_ver = _positive(body.get("filter_version"), "filter_version")
+    applied_seq = _positive(body.get("applied_seq"), "applied_seq", allow_zero=True)
+    if filter_ver != V2_FILTER_VERSION:
+        raise ApiError(400, "UNSUPPORTED_FILTER_VERSION", "Unsupported filter_version")
+    engine = get_engine()
+    with engine.begin() as db:
+        if not _v2_has_schema(db):
+            raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+        scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+            db, session, lock_branch=True, engine=engine
+        )
+        epoch = _v2_ensure_epoch(db, scope, branch)
+        _v2_verify_scope(body, scope, installation_uid, epoch)
+        _v2_stream_domains(stream, _v2_enabled_domains_for_policy(decisions))
+        head_seq = int(branch.get("replica_head_seq") or 0)
+        if applied_seq > head_seq:
+            raise ApiError(400, "INVALID_CHECKPOINT", "applied_seq exceeds branch head sequence")
+        now_ms = _v2_now_ms()
+        existing = db.execute(text("""
+            SELECT record_uid FROM syn_replica_checkpoints
+            WHERE branch_id=:bid AND installation_uid=:inst
+              AND stream_key=:stream AND filter_version=:fver
+        """), {
+            "bid": scope["bid"], "inst": installation_uid,
+            "stream": stream, "fver": filter_ver,
+        }).mappings().first()
+        if existing is None:
+            db.execute(text("""
+                INSERT INTO syn_replica_checkpoints
+                (tenant_id,branch_id,record_uid,installation_uid,stream_key,
+                 filter_version,epoch,applied_seq,confirmed_ms,record_version,modified_at_ms)
+                VALUES (:tid,:bid,:ruid,:inst,:stream,:fver,:epoch,:seq,:now,1,:now)
+            """), {
+                **scope, "ruid": str(uuid4()), "inst": installation_uid,
+                "stream": stream, "fver": filter_ver, "epoch": epoch,
+                "seq": applied_seq, "now": now_ms,
+            })
+        else:
+            db.execute(text("""
+                UPDATE syn_replica_checkpoints
+                SET epoch=:epoch, applied_seq=:seq, confirmed_ms=:now,
+                    record_version=record_version+1, modified_at_ms=:now
+                WHERE branch_id=:bid AND record_uid=:ruid
+            """), {
+                "epoch": epoch, "seq": applied_seq, "now": now_ms,
+                "bid": scope["bid"], "ruid": existing["record_uid"],
+            })
+    return {
+        **_v2_scope_envelope(scope, installation_uid, epoch),
+        "stream": stream,
+        "filter_version": filter_ver,
+        "applied_seq": applied_seq,
+    }
+
+
+def v2_snapshot(session: dict, args) -> dict:
+    from uuid import uuid4
+    from app.core.device_crypto import lease_key_id, sign_snapshot_manifest
+    from app.modules.business_counter import customer as cust
+    stream = args.get("stream", "general")
+    filter_ver = _positive(args.get("filter_version", V2_FILTER_VERSION), "filter_version")
+    if filter_ver != V2_FILTER_VERSION:
+        raise ApiError(400, "UNSUPPORTED_FILTER_VERSION", "Unsupported filter_version")
+    engine = get_engine()
+    with engine.begin() as db:
+        if not _v2_has_schema(db):
+            raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+        scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+            db, session, lock_branch=True, engine=engine
+        )
+        epoch = _v2_ensure_epoch(db, scope, branch)
+        _v2_verify_scope(dict(args), scope, installation_uid, epoch)
+        enabled = _v2_enabled_domains_for_policy(decisions)
+        domains = sorted(_v2_stream_domains(stream, enabled))
+        head_seq = int(branch.get("replica_head_seq") or 0)
+        items = []
+        if "customer" in domains:
+            rows = db.execute(text("""
+                SELECT c.customer_id, c.client_record_id, c.customer_code, c.customer_name,
+                       c.contact_name, c.phone_e164, c.email, c.address_line, c.gstin,
+                       c.status, c.record_version,
+                       COALESCE(i.server_revision, c.record_version) AS server_revision
+                FROM mst_customers c
+                LEFT JOIN syn_replica_identity i
+                  ON i.branch_id=c.branch_id AND i.entity_kind='customer'
+                 AND i.host_key=CAST(c.customer_id AS CHAR)
+                WHERE c.tenant_id=:tid AND c.branch_id=:bid
+                ORDER BY c.customer_id ASC
+                LIMIT :lim
+            """), {**scope, "lim": V2_MAX_SNAPSHOT_ITEMS + 1}).mappings().all()
+            if len(rows) > V2_MAX_SNAPSHOT_ITEMS:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "Snapshot exceeds bounded item limit")
+            for r in rows:
+                uid = r["client_record_id"] or cust.legacy_client(scope, r["customer_id"])
+                items.append({
+                    "aggregate_kind": "customer",
+                    "aggregate_uid": uid,
+                    "revision": int(r["server_revision"]),
+                    "aggregate": {
+                        "customer_uid": uid,
+                        "customer_code": r["customer_code"],
+                        "customer_name": r["customer_name"],
+                        "contact_name": r["contact_name"],
+                        "phone_e164": r["phone_e164"],
+                        "email": r["email"],
+                        "address_line": r["address_line"],
+                        "gstin": r["gstin"],
+                        "status": r["status"],
+                        "deleted": r["status"] == "deleted",
+                    },
+                })
+    canonical_items = json.dumps(
+        items, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    digest_sha256 = hashlib.sha256(canonical_items).hexdigest()
+    snapshot_uid = str(uuid4())
+    manifest_claims = {
+        "v": 1,
+        "key_id": lease_key_id(),
+        "snapshot_uid": snapshot_uid,
+        **_v2_scope_envelope(scope, installation_uid, epoch),
+        "stream": stream,
+        "filter_version": filter_ver,
+        "sequence": head_seq,
+        "domains": domains,
+        "item_count": len(items),
+        "digest_sha256": digest_sha256,
+        "issued_ms": _v2_now_ms(),
+    }
+    try:
+        signed_manifest = sign_snapshot_manifest(manifest_claims)
+    except RuntimeError as exc:
+        raise ApiError(503, "SNAPSHOT_SIGNING_UNAVAILABLE", "Snapshot signing key unavailable") from exc
+    return {
+        **_v2_scope_envelope(scope, installation_uid, epoch),
+        "snapshot_uid": snapshot_uid,
+        "stream": stream,
+        "filter_version": filter_ver,
+        "sequence": head_seq,
+        "domains": domains,
+        "digest_sha256": digest_sha256,
+        "signed_manifest": signed_manifest,
+        "items": items,
+    }

@@ -8,12 +8,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import inspect, text
 
-from app.core.business_access import load_business_policy
+from app.core.business_access import load_business_policy, policy_snapshot
 from app.core.database import get_engine
+from app.core.device_crypto import lease_key_id, sign_write_lease
 from app.core.errors import ApiError
 from app.core.feature_policy import MODULES, module_from_group
 
@@ -257,6 +258,44 @@ def _app_update_notices(db, *, platform, app_version, now):
     return items, True
 
 
+def _maybe_signed_write_lease(scope, plan, decisions, device_row, expiry, now):
+    installation_uid = device_row.get("installation_instance_id")
+    if not isinstance(installation_uid, str) or not installation_uid.strip():
+        return None
+    _, _, policy_rev = policy_snapshot(scope, plan, decisions)
+    assignment_expiries = [
+        _utc(v) for v in (plan.get("assignment_expiries") or []) if v is not None
+    ]
+    lease_expiry = min([now + timedelta(hours=24), expiry] + assignment_expiries)
+    if lease_expiry <= now:
+        return None
+    now_ms = int(now.timestamp() * 1000)
+    expires_ms = int(lease_expiry.timestamp() * 1000)
+    allowed_functions = sorted(
+        code for code, decision in decisions.items() if getattr(decision, "allowed", False)
+    )
+    try:
+        payload = {
+            "v": 1,
+            "purpose": "business_write",
+            "key_id": lease_key_id(),
+            "tenant_uid": str(scope["tid"]),
+            "branch_uid": str(scope["bid"]),
+            "device_uid": str(scope["did"]),
+            "installation_uid": installation_uid.strip(),
+            "actor_uid": str(scope["uid"]),
+            "policy_revision": policy_rev,
+            "issued_ms": now_ms,
+            "server_time_ms": now_ms,
+            "expires_ms": expires_ms,
+            "functions": allowed_functions,
+        }
+        return sign_write_lease(payload)
+    except RuntimeError:
+        # Lease signing key not configured in this environment.
+        return None
+
+
 def snapshot(session, *, catalog_revision=None, notices_revision=None, app_version="1.0.0"):
     if not isinstance(session, dict):
         raise ApiError(401, "AUTH_REQUIRED", "Device authentication required")
@@ -267,7 +306,8 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
     with get_engine().connect() as db:
         scope, plan, decisions = load_business_policy(db, session)
         row = db.execute(text("""
-            SELECT platform,activation_claimed_at,status,revoked_at
+            SELECT platform,activation_claimed_at,status,revoked_at,
+                   installation_instance_id
             FROM org_devices
             WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
         """), scope).mappings().first()
@@ -283,6 +323,9 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
         modules, features = _catalog(db, decisions)
         branch_devices, branch_users = _branch_roster(db, scope, now)
         plan_snapshot, plan_limits = _current_plan(db, plan, expiry)
+        signed_write_lease = _maybe_signed_write_lease(
+            scope, plan, decisions, row, expiry, now
+        )
         # Share the existing catalog revision request parameter. This keeps
         # the route backwards-compatible and avoids adding a poll/API call.
         catalog_hash = _hash({
@@ -312,7 +355,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
         # A single lightweight request, with optional changed snapshots only.
         catalog_changed = known_catalog != catalog_hash
         notices_changed = known_notices != notices_hash
-        return {
+        result = {
             "contract": 1,
             "activated": True,
             "tenant_id": scope["tid"],
@@ -332,3 +375,6 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "notices": notices if notices_changed else None,
             "app_updates_configured": configured,
         }
+        if signed_write_lease is not None:
+            result["signed_write_lease"] = signed_write_lease
+        return result

@@ -114,3 +114,52 @@ def sign_business_read_lease(payload: dict) -> str:
     signature = Ed25519PrivateKey.from_private_bytes(
         _hex_key('KALLAH_LEASE_PRIVATE_KEY_HEX')).sign(raw)
     return prefix + _b64(raw) + '.' + _b64(signature)
+
+
+def lease_key_id() -> str:
+    pub_bytes = bytes.fromhex(lease_public_key_hex())
+    return 'ed25519:' + hashlib.sha256(pub_bytes).hexdigest()[:16]
+
+
+def _sign_envelope(prefix: str, payload: dict) -> str:
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False
+    ).encode('utf-8')
+    signature = Ed25519PrivateKey.from_private_bytes(
+        _hex_key('KALLAH_LEASE_PRIVATE_KEY_HEX')).sign(raw)
+    return f'{prefix}.{_b64(raw)}.{_b64(signature)}'
+
+
+def sign_write_lease(payload: dict) -> str:
+    if payload.get('v') != 1 or payload.get('purpose') != 'business_write':
+        raise ValueError('Invalid write lease purpose or version')
+    return _sign_envelope('write1', payload)
+
+
+def sign_device_command(payload: dict) -> str:
+    if not isinstance(payload.get('command_uid'), str) or not isinstance(payload.get('request_uid'), str):
+        raise ValueError('Invalid device command payload')
+    return _sign_envelope('cmd1', payload)
+
+
+def sign_snapshot_manifest(payload: dict) -> str:
+    if not isinstance(payload.get('snapshot_uid'), str) or not isinstance(payload.get('digest_sha256'), str):
+        raise ValueError('Invalid snapshot manifest payload')
+    return _sign_envelope('snap1', payload)
+
+
+def verify_signed_envelope(token: str, expected_prefix: str) -> dict:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    if not isinstance(token, str):
+        raise ValueError('Envelope must be a string')
+    parts = token.split('.')
+    if len(parts) != 3 or parts[0] != expected_prefix:
+        raise ValueError('Invalid envelope format or prefix')
+    raw = base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4))
+    sig = base64.urlsafe_b64decode(parts[2] + '=' * (-len(parts[2]) % 4))
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(lease_public_key_hex()))
+    pub.verify(sig, raw)
+    data = json.loads(raw.decode('utf-8'))
+    if not isinstance(data, dict):
+        raise ValueError('Envelope payload must be a JSON object')
+    return data

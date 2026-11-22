@@ -131,3 +131,33 @@ def request_secret_recovery():
 @blueprint.post('/devices/secret-access/recovery/verify')
 def verify_secret_recovery():
     return _secret_recovery(verify=True)
+
+
+@blueprint.post("/device-data/requests")
+@require_authentication
+def create_device_data_request():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.create_device_data_request(g.auth_session, body))
+
+
+@blueprint.get("/device-data/requests/<request_uid>")
+@require_authentication
+def get_device_data_request(request_uid):
+    return success(service.get_device_data_request(g.auth_session, request_uid))
+
+
+@blueprint.get("/devices/commands")
+@require_authentication
+def claim_device_commands():
+    return success(service.claim_device_commands(g.auth_session, request.args))
+
+
+@blueprint.post("/devices/commands/<command_uid>/result")
+@require_authentication
+def submit_device_command_result(command_uid):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.submit_device_command_result(g.auth_session, command_uid, body))

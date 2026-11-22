@@ -429,3 +429,292 @@ def get_status(session: dict):
         ).hexdigest(),
         **create_offline_lease(actor),
     }
+
+
+# ---------------------------------------------------------------------------
+# Authenticated Hosting -> Device read-only data request inbox.
+# Fails closed with 503 if ops_device_commands additive migration is pending.
+# ---------------------------------------------------------------------------
+
+DEVICE_DATA_QUERIES = {
+    "device.queue_summary": {
+        "version": 1,
+        "purpose": "sync_diagnostics",
+        "permission": "device.diagnostics.queue.read",
+        "allowed_params": frozenset(),
+    },
+    "device.replica_status": {
+        "version": 1,
+        "purpose": "sync_diagnostics",
+        "permission": "device.diagnostics.sync.read",
+        "allowed_params": frozenset(),
+    },
+    "device.audit_summary": {
+        "version": 1,
+        "purpose": "audit_diagnostics",
+        "permission": "device.diagnostics.audit.read",
+        "allowed_params": frozenset({"since_ms"}),
+    },
+}
+DEVICE_COMMAND_MAX_TTL_MS = 5 * 60 * 1000
+DEVICE_COMMAND_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _require_device_commands_table(db):
+    from sqlalchemy import inspect as sa_inspect
+    if not sa_inspect(db).has_table("ops_device_commands"):
+        raise ApiError(
+            503,
+            "DEVICE_COMMANDS_SCHEMA_REQUIRED",
+            "Device command inbox table ops_device_commands is not installed",
+        )
+
+
+def _validate_query_params(query_id: str, params) -> dict:
+    spec = DEVICE_DATA_QUERIES.get(query_id)
+    if spec is None:
+        raise ApiError(400, "UNSUPPORTED_QUERY", "Unregistered device diagnostic query")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict) or not set(params).issubset(spec["allowed_params"]):
+        raise ApiError(400, "INVALID_PARAMETERS", "Unsupported device query parameters")
+    cleaned = {}
+    for k, v in params.items():
+        if k == "since_ms":
+            if type(v) is not int or v < 0:
+                raise ApiError(400, "INVALID_PARAMETERS", "since_ms must be a non-negative integer")
+            cleaned[k] = v
+    return cleaned
+
+
+def create_device_data_request(session: dict, body: dict) -> dict:
+    from app.core.business_access import load_business_policy, policy_snapshot
+    from app.core.device_crypto import sign_device_command
+    target_device_id = body.get("device_id")
+    query_id = body.get("query_id")
+    if type(target_device_id) is not int or target_device_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "device_id must be a positive integer")
+    if not isinstance(query_id, str) or query_id not in DEVICE_DATA_QUERIES:
+        raise ApiError(400, "UNSUPPORTED_QUERY", "Unregistered device diagnostic query")
+    spec = DEVICE_DATA_QUERIES[query_id]
+    params = _validate_query_params(query_id, body.get("parameters"))
+    ttl_seconds = body.get("ttl_seconds", 300)
+    if type(ttl_seconds) is not int or not 10 <= ttl_seconds <= 300:
+        raise ApiError(400, "INVALID_INPUT", "ttl_seconds must be between 10 and 300")
+
+    engine = get_engine()
+    with engine.begin() as db:
+        _require_device_commands_table(db)
+        scope, plan, decisions = load_business_policy(db, session)
+        if session.get("role_code") != "owner":
+            raise ApiError(403, "NOT_ALLOWED", "Owner authorization required for device data requests")
+        _, _, policy_rev = policy_snapshot(scope, plan, decisions)
+        target = db.execute(text("""
+            SELECT device_id, installation_instance_id, status, revoked_at, activation_claimed_at
+            FROM org_devices
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:target_did
+        """), {**scope, "target_did": target_device_id}).mappings().first()
+        if (target is None or target["activation_claimed_at"] is None
+                or target["status"] != "active" or target["revoked_at"] is not None):
+            raise ApiError(404, "DEVICE_UNAVAILABLE", "Target device is not active in this branch")
+        installation_uid = (target["installation_instance_id"] or "").strip()
+        if not installation_uid:
+            raise ApiError(409, "INSTALLATION_REQUIRED", "Target device lacks installation identity")
+
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        expires_ms = now_ms + min(ttl_seconds * 1000, DEVICE_COMMAND_MAX_TTL_MS)
+        request_uid = str(uuid4())
+        command_uid = str(uuid4())
+        claim = {
+            "request_uid": request_uid,
+            "command_uid": command_uid,
+            "installation_uid": installation_uid,
+            "tenant_uid": str(scope["tid"]),
+            "branch_uid": str(scope["bid"]),
+            "device_uid": str(target_device_id),
+            "query_id": query_id,
+            "query_version": spec["version"],
+            "requester": f"user_{scope['uid']}",
+            "purpose": spec["purpose"],
+            "permission": spec["permission"],
+            "parameters": params,
+            "policy_revision": policy_rev,
+            "created_ms": now_ms,
+            "expires_ms": expires_ms,
+        }
+        try:
+            signed_envelope = sign_device_command(claim)
+        except RuntimeError as exc:
+            raise ApiError(503, "COMMAND_SIGNING_UNAVAILABLE", "Command signing key unavailable") from exc
+
+        db.execute(text("""
+            INSERT INTO ops_device_commands
+            (tenant_id,branch_id,device_id,installation_uid,request_uid,command_uid,
+             requester_user_id,query_id,query_version,purpose,permission,policy_revision,
+             parameters_json,signed_envelope,status,created_ms,expires_ms,modified_at_ms)
+            VALUES (:tid,:bid,:did,:inst,:ruid,:cuid,:uid,:qid,:qver,:purpose,:perm,:pol,
+                    :pjson,:env,'PENDING',:now,:exp,:now)
+        """), {
+            "tid": scope["tid"], "bid": scope["bid"], "did": target_device_id,
+            "inst": installation_uid, "ruid": request_uid, "cuid": command_uid,
+            "uid": scope["uid"], "qid": query_id, "qver": spec["version"],
+            "purpose": spec["purpose"], "perm": spec["permission"],
+            "pol": policy_rev,
+            "pjson": json.dumps(params, sort_keys=True, separators=(",", ":")),
+            "env": signed_envelope, "now": now_ms, "exp": expires_ms,
+        })
+    return {
+        "request_uid": request_uid,
+        "command_uid": command_uid,
+        "device_id": target_device_id,
+        "query_id": query_id,
+        "status": "PENDING",
+        "created_ms": now_ms,
+        "expires_ms": expires_ms,
+    }
+
+
+def get_device_data_request(session: dict, request_uid: str) -> dict:
+    from app.core.business_access import load_business_policy
+    if not isinstance(request_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(request_uid):
+        raise ApiError(400, "INVALID_INPUT", "Invalid request_uid")
+    with get_engine().connect() as db:
+        _require_device_commands_table(db)
+        scope, _, _ = load_business_policy(db, session)
+        row = db.execute(text("""
+            SELECT request_uid, command_uid, device_id, query_id, query_version,
+                   status, reason, result_json, created_ms, expires_ms, completed_ms
+            FROM ops_device_commands
+            WHERE tenant_id=:tid AND branch_id=:bid AND request_uid=:ruid
+        """), {**scope, "ruid": request_uid}).mappings().first()
+    if row is None:
+        raise ApiError(404, "REQUEST_NOT_FOUND", "Device data request not found")
+    return {
+        "request_uid": row["request_uid"],
+        "command_uid": row["command_uid"],
+        "device_id": int(row["device_id"]),
+        "query_id": row["query_id"],
+        "query_version": int(row["query_version"]),
+        "status": row["status"],
+        "reason": row["reason"],
+        "result": json.loads(row["result_json"]) if row["result_json"] else None,
+        "created_ms": int(row["created_ms"]),
+        "expires_ms": int(row["expires_ms"]),
+        "completed_ms": int(row["completed_ms"]) if row["completed_ms"] is not None else None,
+    }
+
+
+def claim_device_commands(session: dict, args) -> dict:
+    from app.core.business_access import load_business_policy
+    installation_uid = (args.get("installation_uid") or "").strip()
+    if not installation_uid:
+        raise ApiError(400, "INVALID_INPUT", "installation_uid is required")
+    limit_raw = args.get("limit", "1")
+    if limit_raw not in ("1", 1):
+        raise ApiError(400, "INVALID_INPUT", "limit must be 1")
+    engine = get_engine()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    with engine.begin() as db:
+        _require_device_commands_table(db)
+        scope, _, _ = load_business_policy(db, session)
+        dev = db.execute(text("""
+            SELECT installation_instance_id, status, revoked_at, activation_claimed_at
+            FROM org_devices
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+        """), scope).mappings().first()
+        if (dev is None or dev["activation_claimed_at"] is None
+                or dev["status"] != "active" or dev["revoked_at"] is not None
+                or (dev["installation_instance_id"] or "").strip() != installation_uid):
+            raise ApiError(403, "SCOPE_MISMATCH", "Installation does not match authenticated device")
+        lock = "" if engine.dialect.name == "sqlite" else " FOR UPDATE"
+        row = db.execute(text(f"""
+            SELECT command_uid, signed_envelope
+            FROM ops_device_commands
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+              AND installation_uid=:inst AND status='PENDING' AND expires_ms>:now
+            ORDER BY created_ms ASC LIMIT 1{lock}
+        """), {**scope, "inst": installation_uid, "now": now_ms}).mappings().first()
+        if row is None:
+            return {"commands": []}
+        updated = db.execute(text("""
+            UPDATE ops_device_commands
+            SET status='CLAIMED', claimed_ms=:now, modified_at_ms=:now
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+              AND command_uid=:cuid AND status='PENDING'
+        """), {**scope, "cuid": row["command_uid"], "now": now_ms})
+        if updated.rowcount != 1:
+            return {"commands": []}
+        return {"commands": [{"signed_envelope": row["signed_envelope"]}]}
+
+
+def submit_device_command_result(session: dict, command_uid: str, body: dict) -> dict:
+    from app.core.business_access import load_business_policy
+    if not isinstance(command_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(command_uid):
+        raise ApiError(400, "INVALID_INPUT", "Invalid command_uid")
+    request_uid = body.get("request_uid")
+    installation_uid = body.get("installation_uid")
+    status = body.get("status")
+    if (body.get("command_uid") != command_uid
+            or not isinstance(request_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(request_uid)
+            or not isinstance(installation_uid, str) or not installation_uid.strip()
+            or status not in ("COMPLETED", "REJECTED")):
+        raise ApiError(400, "INVALID_RESULT", "Invalid device command result payload")
+    engine = get_engine()
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    with engine.begin() as db:
+        _require_device_commands_table(db)
+        scope, _, _ = load_business_policy(db, session)
+        if (str(body.get("tenant_uid", "")) != str(scope["tid"])
+                or str(body.get("branch_uid", "")) != str(scope["bid"])
+                or str(body.get("device_uid", "")) != str(scope["did"])):
+            raise ApiError(403, "SCOPE_MISMATCH", "Result scope does not match authenticated session")
+        row = db.execute(text("""
+            SELECT command_uid, request_uid, installation_uid, status, expires_ms
+            FROM ops_device_commands
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+              AND command_uid=:cuid AND request_uid=:ruid AND installation_uid=:inst
+        """), {
+            **scope, "cuid": command_uid, "ruid": request_uid, "inst": installation_uid,
+        }).mappings().first()
+        if row is None:
+            raise ApiError(404, "COMMAND_NOT_FOUND", "Device command not found")
+        if row["status"] in ("COMPLETED", "REJECTED"):
+            return {
+                "command_uid": command_uid,
+                "request_uid": request_uid,
+                "installation_uid": installation_uid,
+                "accepted": True,
+            }
+        if int(row["expires_ms"]) <= now_ms and status == "COMPLETED":
+            status = "REJECTED"
+            reason = "EXPIRED"
+            result_json = None
+        else:
+            reason = body.get("reason") if status == "REJECTED" else None
+            if reason is not None and (not isinstance(reason, str) or len(reason) > 64):
+                reason = "POLICY_DENIED"
+            result_json = json.dumps({
+                "query_id": body.get("query_id"),
+                "query_version": body.get("query_version"),
+                "executed_ms": body.get("executed_ms"),
+                "fields": body.get("fields"),
+                "row_count": body.get("row_count"),
+                "truncated": body.get("truncated"),
+                "rows": body.get("rows"),
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False) if status == "COMPLETED" else None
+        db.execute(text("""
+            UPDATE ops_device_commands
+            SET status=:status, reason=:reason, result_json=:rjson,
+                completed_ms=:now, modified_at_ms=:now
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+              AND command_uid=:cuid AND status IN ('PENDING','CLAIMED')
+        """), {
+            **scope, "cuid": command_uid, "status": status, "reason": reason,
+            "rjson": result_json, "now": now_ms,
+        })
+    return {
+        "command_uid": command_uid,
+        "request_uid": request_uid,
+        "installation_uid": installation_uid,
+        "accepted": True,
+    }
