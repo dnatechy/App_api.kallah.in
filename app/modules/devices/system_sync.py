@@ -356,6 +356,19 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
         modules, features = _catalog(db, decisions)
         business = _tenant_business(db, scope)
         branch_devices, branch_users = _branch_roster(db, scope, now)
+        current_user_rows = [
+            item for item in branch_users if item["user_id"] == scope["uid"]
+        ]
+        session_role = str(session.get("role_code") or "").strip().lower()
+        branch_roles = {
+            str(item["role_code"]).strip().lower() for item in current_user_rows
+        }
+        if (not current_user_rows or
+                session_role not in {"owner", "manager", "senior_employee", "employee"} or
+                session_role not in branch_roles):
+            raise ApiError(403, "CURRENT_USER_UNAVAILABLE",
+                           "Authenticated user is not active in this branch")
+        current_user = {"user_id": scope["uid"], "role_code": session_role}
         plan_snapshot, plan_limits = _current_plan(db, plan, expiry)
         signed_write_lease = _maybe_signed_write_lease(
             scope, plan, decisions, row, expiry, now
@@ -395,6 +408,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "tenant_id": scope["tid"],
             "branch_id": scope["bid"],
             "device_id": scope["did"],
+            "current_user": current_user,
             "license_expires_at": expiry.isoformat(),
             "catalog_revision": catalog_hash,
             "catalog_changed": catalog_changed,

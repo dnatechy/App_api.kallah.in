@@ -261,3 +261,13 @@ Commit `095c465` accidentally removed `REVISION_RE`, `VERSION_RE`, `_revision`, 
 **Deployment / Remaining requirements:**
 - Source pushed to `Publish`; deploy updated API `Publish` to Hosting (MilesWeb Passenger) before re-testing live POS activation/System Sync on device/emulator.
 
+
+
+## 2026-11-22 — Authenticated current-user identity in device status and System Sync
+
+Activation already returns the authenticated user's top-level `user_id` and `role_code`, but the POS client was not retaining that actor identity. The device's Admin-assigned user is a separate operational relationship and must never be treated as the employee currently authenticated on the device.
+
+- Authenticated `GET /devices/status` now returns `current_user: {user_id, role_code}` when those values are present in the validated session; legacy direct service callers without actor claims remain compatible.
+- Existing `GET /devices/system-sync` includes `current_user` on every response, including unchanged catalog revisions. The role is taken from the authenticated session and must match an active assignment in the same branch roster; a missing or mismatched actor fails closed. No client-selected user ID, new endpoint, table, or SQL migration is added.
+- Companion POS stores user ID and role in protected activation storage, injects the authenticated user ID into the existing SQLite manager, and reads the user's branch role from existing `org_users` / `org_user_branches`. The device-assigned role remains separately readable and is not used as the logged-in actor.
+- Updated synthetic API tests cover actor projection, branch isolation, unchanged revisions and status response. No live SQL or Hosting deployment is implied by source push.

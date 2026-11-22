@@ -418,7 +418,13 @@ def get_status(session: dict):
         or actor["branch_status"]!="active" or
         (actor["valid_from"] and actor["valid_from"] > now)):
         raise ApiError(403, "DEVICE_DISABLED", "Device or license inactive")
-    return {
+    user_id = session.get("user_id")
+    role_code = str(session.get("role_code") or "").strip().lower()
+    current_user = None
+    if (type(user_id) is int and user_id > 0 and
+            role_code in {"owner", "manager", "senior_employee", "employee"}):
+        current_user = {"user_id": user_id, "role_code": role_code}
+    result = {
         "activated":True,"device_id":actor["device_id"],
         "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
         "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],
@@ -429,6 +435,9 @@ def get_status(session: dict):
         ).hexdigest(),
         **create_offline_lease(actor),
     }
+    if current_user is not None:
+        result["current_user"] = current_user
+    return result
 
 
 # ---------------------------------------------------------------------------

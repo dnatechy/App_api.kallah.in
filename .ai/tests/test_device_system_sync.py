@@ -10,6 +10,7 @@ from app import create_app
 from app.core.errors import ApiError
 from app.core.feature_policy import Decision, MODULE_GROUPS, module_from_group
 from app.modules.devices import system_sync
+from app.modules.devices import service as device_service
 
 
 class _Rows:
@@ -185,7 +186,7 @@ class SystemSyncTests(unittest.TestCase):
         self.scope = {"tid": 11, "bid": 22, "did": 33, "uid": 44}
         self.session = {
             "tenant_id": 11, "branch_id": 22, "device_id": 33,
-            "user_id": 44, "role_code": "employee", "session_id": "session",
+            "user_id": 44, "role_code": "owner", "session_id": "session",
         }
         self.plan = {
             "plan_id": 3,
@@ -210,6 +211,8 @@ class SystemSyncTests(unittest.TestCase):
         first = system_sync.snapshot(self.session, app_version="1.0.0")
         self.assertTrue(first["activated"])
         self.assertEqual(first["device_id"], 33)
+        self.assertEqual(first["current_user"],
+                         {"user_id": 44, "role_code": "owner"})
         self.assertEqual(len(first["modules"]), 15)
         self.assertTrue(first["catalog_changed"])
         self.assertEqual(first["notices"], [])
@@ -238,6 +241,8 @@ class SystemSyncTests(unittest.TestCase):
         self.assertIsNone(second["notices"])
         self.assertIsNone(second["plan"])
         self.assertIsNone(second["plan_limits"])
+        self.assertEqual(second["current_user"],
+                         {"user_id": 44, "role_code": "owner"})
 
     def test_tenant_name_is_branch_scoped_and_invalidates_catalog_revision(self):
         first = system_sync.snapshot(self.session)
@@ -347,6 +352,13 @@ class SystemSyncTests(unittest.TestCase):
         self.assertTrue(any("branch_id=:bid" in q[0]
                             for q in self.db.queries
                             if "SELECT device_id, device_label" in q[0]))
+
+    def test_authenticated_user_must_be_present_in_the_active_branch_roster(self):
+        self.db.users = [item for item in self.db.users if item["user_id"] != 44]
+        with self.assertRaises(ApiError) as error:
+            system_sync.snapshot(self.session)
+        self.assertEqual(error.exception.status, 403)
+        self.assertEqual(error.exception.code, "CURRENT_USER_UNAVAILABLE")
 
     def test_staff_profile_display_names_when_available(self):
         self.mocks[-1].return_value.has_table.return_value = True
@@ -505,6 +517,49 @@ class SystemSyncTests(unittest.TestCase):
             system_sync.snapshot(self.session)
         self.assertEqual(bad.exception.status, 403)
 
+
+    def test_device_status_returns_authenticated_user_not_device_assignment(self):
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        expiry = now + timedelta(days=45)
+        status_row = {
+            "device_id": 33, "tenant_id": 11, "branch_id": 22,
+            "installation_instance_id": "installation-33",
+            "install_key_digest": b"x" * 32,
+            "activation_claimed_at": now, "revoked_at": None,
+            "device_status": "active", "license_status": "active",
+            "valid_from": now - timedelta(days=1), "valid_until": expiry,
+            "tenant_status": "active", "branch_status": "active",
+            "tenant_name": "Test Tenant", "branch_name": "Main Branch",
+            "branch_code": "BR-1", "business_type": "retail",
+            "plan_code": "gold",
+        }
+
+        class StatusConnection:
+            def execute(self, sql, params=None):
+                return _Rows([status_row])
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class StatusEngine:
+            def connect(self):
+                return StatusConnection()
+
+        session = {
+            "device_id": 33, "tenant_id": 11, "branch_id": 22,
+            "user_id": 44, "role_code": "owner",
+        }
+        with patch.object(device_service.auth, "require_test_mode"), \
+             patch.object(device_service, "get_engine", return_value=StatusEngine()), \
+             patch.object(device_service, "_utc_now", return_value=now), \
+             patch.object(device_service, "create_offline_lease",
+                          return_value={"offline_lease": "v1.test",
+                                        "offline_lease_expires_at": expiry.isoformat()}):
+            result = device_service.get_status(session)
+        self.assertEqual(result["current_user"],
+                         {"user_id": 44, "role_code": "owner"})
+
     def test_route_requires_auth_and_rejects_unknown_query(self):
         client = create_app({"TESTING": True}).test_client()
         unauthed = client.get("/api/v1/devices/system-sync")
@@ -518,6 +573,8 @@ class SystemSyncTests(unittest.TestCase):
                             headers={"Authorization": "Bearer synthetic"})
             self.assertEqual(ok.status_code, 200)
             self.assertEqual(ok.json["data"]["device_id"], 33)
+            self.assertEqual(ok.json["data"]["current_user"],
+                             {"user_id": 44, "role_code": "owner"})
 
 
 if __name__ == "__main__":
