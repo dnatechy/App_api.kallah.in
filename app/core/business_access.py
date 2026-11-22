@@ -1,5 +1,5 @@
 """Current online business policy; no QA overrides or commercial provisioning."""
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from app.core.errors import ApiError
@@ -60,10 +60,22 @@ def _load_policy(db, scope, sid):
           AND status='active' AND access_from<=UTC_TIMESTAMP()
           AND (access_until IS NULL OR access_until>UTC_TIMESTAMP())"""), scope).mappings())
     roles = {a['role_code'] for a in assignments}
-    features = list(db.execute(text("""SELECT f.feature_id,f.feature_code,f.feature_group,f.status,
+    module_join = ""
+    module_projection = ", NULL AS module_code, NULL AS module_status"
+    try:
+        inspector = inspect(db)
+        feature_columns = {column['name'] for column in inspector.get_columns('org_features')}
+        if inspector.has_table('org_modules') and 'module_id' in feature_columns:
+            module_join = "LEFT JOIN org_modules m ON m.module_id=f.module_id"
+            module_projection = ", m.module_code AS module_code, m.status AS module_status"
+    except Exception:
+        # Older isolated schemas retain the deterministic feature_group mapping.
+        pass
+    features = list(db.execute(text(f"""SELECT f.feature_id,f.feature_code,f.feature_group,f.status,
             f.min_plan_level,f.is_system_owner_only,e.is_enabled AS entitlement,
-            b.is_enabled AS branch_override
+            b.is_enabled AS branch_override{module_projection}
         FROM org_features f
+        {module_join}
         LEFT JOIN org_plan_entitlements e ON e.feature_id=f.feature_id AND e.plan_id=:pid
         LEFT JOIN org_branch_feature_overrides b ON b.feature_id=f.feature_id
             AND b.tenant_id=:tid AND b.branch_id=:bid

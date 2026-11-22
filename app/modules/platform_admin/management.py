@@ -39,7 +39,7 @@ def table(name, fields, pk):
             kind = LargeBinary(128)
         elif field in ('installation_instance_id', 'activation_request_id'):
             kind = String(36)
-        elif field.endswith('_id') or field.endswith('_bytes') or field in ('device_limit', 'media_file_limit', 'media_file_count', 'is_allowed', 'is_enabled', 'is_system_owner_only', 'sync_revision'):
+        elif field.endswith('_id') or field.endswith('_bytes') or field in ('display_order', 'device_limit', 'media_file_limit', 'media_file_count', 'is_allowed', 'is_enabled', 'is_system_owner_only', 'sync_revision'):
             kind = BigInteger if field != pk else Integer
         else:
             kind = String(255)
@@ -50,7 +50,8 @@ branches = table('org_tenants', 'branch_id tenant_id tenant_code tenant_name bus
 users = table('org_users', 'user_id tenant_id email password_hash status locked_until created_at updated_at', 'user_id')
 assignments = table('org_user_branches', 'assignment_id user_id tenant_id branch_id role_code status access_from access_until created_at updated_at', 'assignment_id')
 plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_limit_bytes media_storage_limit_bytes media_file_limit status created_at updated_at', 'plan_id')
-features = table('org_features', 'feature_id feature_code feature_name feature_group min_plan_level is_system_owner_only status updated_at', 'feature_id')
+features = table('org_features', 'feature_id module_id feature_code feature_name feature_group min_plan_level is_system_owner_only status updated_at', 'feature_id')
+modules = table('org_modules', 'module_id module_code module_key module_title feature_group group_key icon_key display_order status created_at updated_at', 'module_id')
 entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
 permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
 branch_features = table('org_branch_feature_overrides', 'tenant_id branch_id feature_id is_enabled created_at updated_at', None)
@@ -66,6 +67,7 @@ RESOURCES = {
  'assignments': (assignments, 'assignment_id', {'role_code', 'status', 'access_from', 'access_until'}),
  'plans': (plans, 'plan_id', {'plan_name', 'device_limit', 'db_storage_limit_bytes', 'media_storage_limit_bytes', 'media_file_limit', 'status', 'enabled_features'}),
  'features': (features, 'feature_id', set()),
+ 'modules': (modules, 'module_id', {'module_title', 'group_key', 'icon_key', 'display_order', 'status'}),
  'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
  'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
  'branch-features': (branch_features, ('branch_id', 'feature_id'), {'is_enabled'}),
@@ -81,6 +83,7 @@ STATUSES = {
  'users': {'invited', 'active', 'suspended', 'disabled', 'deleted'},
  'assignments': {'active', 'disabled', 'deleted'}, 'plans': {'active', 'disabled', 'deleted'},
  'licenses': {'draft', 'active', 'suspended', 'expired', 'revoked', 'deleted'},
+ 'modules': {'active', 'disabled'},
  'devices': {'active', 'disabled', 'revoked', 'deleted'},
 }
 
@@ -152,7 +155,7 @@ def condition(name, target):
             if value not in ('owner', 'manager', 'senior_employee', 'employee'):
                 c.fail('INVALID_INPUT', 400, 'Unknown branch role')
         elif key == 'module_code':
-            if value not in feature_policy.MODULES:
+            if not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', value):
                 c.fail('INVALID_INPUT', 400, 'Unknown business module')
         else:
             value = number(value, zero=key in ('branch_id', 'user_id') and name == 'permissions')
@@ -280,7 +283,7 @@ def listing(db, name, params):
     if params.get('q'):
         query = str(params['q'])[:100].replace('!', '!!').replace('%', '!%').replace('_', '!_')
         searchable = [col for col in columns if col.name.endswith(('_name', '_code'))
-                      or col.name in ('email', 'device_label', 'role_code', 'feature_group', 'module_code', 'timezone_name', 'platform')]
+                      or col.name in ('email', 'device_label', 'role_code', 'feature_group', 'module_code', 'module_title', 'group_key', 'icon_key', 'timezone_name', 'platform')]
         matches = [col.like('%' + query + '%', escape='!') for col in searchable]
         # Exact numeric matches retain BIGINT precision and never interpolate SQL.
         raw_query = str(params['q'])[:100].strip()
@@ -289,7 +292,7 @@ def listing(db, name, params):
         if matches:
             clauses.append(or_(*matches))
     order = pk if isinstance(pk, str) else pk[0]
-    allowed_sort = {order, 'created_at', status_field, 'tenant_name', 'branch_name', 'email', 'plan_name', 'device_label', 'feature_name'}
+    allowed_sort = {order, 'created_at', status_field, 'tenant_name', 'branch_name', 'email', 'plan_name', 'device_label', 'feature_name', 'module_title', 'display_order'}
     sort = str(params.get('sort', order))
     if sort not in allowed_sort or sort not in tbl.c:
         c.fail('INVALID_INPUT', 400, 'Unsupported sort field')
@@ -433,6 +436,11 @@ def normalize(name, changes, create=False):
             if 'plan_id' in changes:
                 c.fail('INVALID_FIELDS', 400, 'Choose a plan code or an existing plan ID, not both')
             result[key] = value
+        elif key == 'display_order':
+            if (isinstance(value, bool) or not re.fullmatch(r'[0-9]{1,4}', str(value))
+                    or int(value) > 9999):
+                c.fail('INVALID_INPUT', 400, 'Display order must be a whole number from 0 to 9999')
+            result[key] = int(value)
         elif key == 'device_limit':
             if (isinstance(value, bool) or not re.fullmatch(r'[0-9]{1,19}', str(value))
                     or not 1 <= int(value) <= 100):
@@ -461,7 +469,7 @@ def normalize(name, changes, create=False):
         else:
             maximum = {'tenant_name':120, 'branch_name':120, 'device_label':80, 'email':191,
                        'owner_email':191, 'timezone_name':64, 'plan_name':40,
-                       'plan_code':20}.get(key, 40)
+                       'plan_code':20, 'module_title':120, 'group_key':48, 'icon_key':64}.get(key, 40)
             if not isinstance(value, str) or not value.strip() or len(value.strip()) > maximum or any(ord(ch) < 32 for ch in value):
                 c.fail('INVALID_INPUT', 400, 'Invalid ' + key)
             value = value.strip()
@@ -476,6 +484,10 @@ def normalize(name, changes, create=False):
                 c.fail('INVALID_INPUT', 400, 'Unsupported role')
             if key == 'platform' and value not in ('android', 'windows'):
                 c.fail('INVALID_INPUT', 400, 'Unsupported POS platform')
+            if key == 'icon_key' and not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', value):
+                c.fail('INVALID_INPUT', 400, 'Unsupported icon key')
+            if key == 'group_key' and value not in ('YOUR SHOP', 'DAILY OPERATIONS', 'PEOPLE & PARTNERS', 'BUSINESS MANAGEMENT'):
+                c.fail('INVALID_INPUT', 400, 'Unsupported module menu group')
             if key == 'timezone_name':
                 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
                 try:
@@ -794,9 +806,17 @@ def validate(db, name, values, old=None):
                 device_limit_error(plan, lic, count + int(old.get('status') == 'active'))
         if old.get('revoked_at') and merged.get('status') != 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked device needs a separately reviewed recovery procedure')
+    if name == 'modules':
+        if not old:
+            c.fail('MODULE_CREATE_UNSUPPORTED', 400, 'Module identities are provisioned by the reviewed catalogue migration')
+        required(merged, 'module_title', 'group_key', 'icon_key', 'display_order', 'status')
+        if merged['status'] not in ('active', 'disabled'):
+            c.fail('INVALID_INPUT', 400, 'Unsupported module status')
     if name == 'branch-modules':
         required(merged, 'tenant_id', 'branch_id', 'module_code', 'is_enabled')
-        if merged['module_code'] not in feature_policy.MODULES:
+        exists = db.execute(select(modules.c.module_id).where(
+            modules.c.module_code == merged['module_code'])).first()
+        if exists is None and merged['module_code'] not in feature_policy.MODULES:
             c.fail('INVALID_MODULE', 400, 'Unknown business module')
         if not old:
             duplicate = db.execute(select(branch_modules.c.module_code).where(
@@ -938,7 +958,7 @@ def prepare(db, body):
         from .role_feature_batch import prepare as prepare_batch
         return prepare_batch(db, body)
     resource(name)
-    if operation not in ('create', 'update', 'rotate-key', 'replace-device', 'transfer') or name in ('features', 'usage'):
+    if operation not in ('create', 'update', 'rotate-key', 'replace-device', 'transfer') or name in ('features', 'usage') or (name == 'modules' and operation != 'update'):
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
     if operation == 'transfer' and name != 'assignments':
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
@@ -1338,7 +1358,28 @@ def effective_permissions(db, params):
         permissions.c.branch_id.in_([0, bid]),
         permissions.c.user_id.in_([0, user_id]))).mappings())
     result = []
-    catalog = list(db.execute(select(features).order_by(features.c.feature_id)).mappings())
+    catalog_columns = (features.c.feature_id, features.c.feature_code,
+        features.c.feature_name, features.c.feature_group, features.c.status,
+        features.c.min_plan_level, features.c.is_system_owner_only)
+    catalog = [dict(row) for row in db.execute(
+        select(*catalog_columns).order_by(features.c.feature_id)).mappings()]
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        inspector = sa_inspect(db)
+        feature_columns = {column['name'] for column in inspector.get_columns('org_features')}
+        if inspector.has_table('org_modules') and 'module_id' in feature_columns:
+            linked = db.execute(text("""SELECT f.feature_id,m.module_code,
+                m.status AS module_status FROM org_features f
+                LEFT JOIN org_modules m ON m.module_id=f.module_id""")).mappings()
+            by_feature = {row['feature_id']: row for row in linked}
+            for feature in catalog:
+                module = by_feature.get(feature['feature_id'])
+                if module:
+                    feature['module_code'] = module['module_code']
+                    feature['module_status'] = module['module_status']
+    except Exception:
+        # Legacy isolated schemas retain the deterministic feature_group mapping.
+        pass
     decisions = feature_policy.evaluate_catalog(catalog, plan, explicit, branch_switches,
         roles, overrides, module_overrides=module_switches,
         tenant_id=branch['tenant_id'], branch_id=bid,

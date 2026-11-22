@@ -16,7 +16,6 @@ from app.core.business_access import load_business_policy, policy_snapshot
 from app.core.database import get_engine
 from app.core.device_crypto import lease_key_id, sign_write_lease
 from app.core.errors import ApiError
-from app.core.feature_policy import MODULES, module_from_group
 
 
 # Existing Flutter asset IDs differ slightly from canonical permission groups.
@@ -69,59 +68,113 @@ def _hash(value):
 
 
 def _catalog(db, decisions):
-    """Module catalog = ALL distinct org_features.feature_group values.
-
-    No feature status, plan, role, permission, or group WHERE filter is used
-    for discovering module rows. Access policy only supplies enabled=0/1 and
-    reason_code; it never decides whether a group exists in the catalog.
-    """
-    rows = db.execute(text("""
-        SELECT feature_code,feature_name,feature_group
-        FROM org_features ORDER BY feature_group,feature_code
+    """Return the Hosting-owned module master and its feature rows."""
+    module_rows = db.execute(text("""
+        SELECT module_id,module_code,module_key,module_title,feature_group,
+               group_key,icon_key,display_order,status
+        FROM org_modules
+        ORDER BY display_order,module_key
     """)).mappings().all()
+    if not module_rows or len(module_rows) > 1000:
+        raise ApiError(503, "SYSTEM_CATALOG_INVALID", "Module catalogue is unavailable")
 
     modules = {}
+    module_codes = set()
+    for row in module_rows:
+        key, code = row["module_key"], row["module_code"]
+        title, group = row["module_title"], row["feature_group"]
+        group_key, icon = row["group_key"], row["icon_key"]
+        order, status = row["display_order"], row["status"]
+        if (type(row["module_id"]) is not int or row["module_id"] <= 0
+                or not isinstance(key, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key)
+                or not isinstance(code, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code)
+                or key in modules or code in module_codes
+                or not isinstance(title, str) or not title.strip() or len(title) > 120
+                or not isinstance(group, str) or not group.strip() or len(group) > 120
+                or group_key not in ("YOUR SHOP", "DAILY OPERATIONS",
+                                     "PEOPLE & PARTNERS", "BUSINESS MANAGEMENT")
+                or not isinstance(icon, str)
+                or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", icon)
+                or type(order) is not int or order < 0 or order > 9999
+                or status not in ("active", "disabled")):
+            raise ApiError(503, "SYSTEM_CATALOG_INVALID", "Invalid org_modules metadata")
+        module_codes.add(code)
+        modules[key] = {
+            "module_key": key,
+            "title": title.strip(),
+            "group_key": group_key,
+            "icon_key": icon,
+            "display_order": order,
+            "enabled": False,
+            "_module_code": code,
+            "_feature_group": group,
+            "_status": status,
+        }
+
+    feature_rows = db.execute(text("""
+        SELECT f.feature_code,f.feature_name,f.feature_group,
+               m.module_code,m.module_key,m.feature_group AS module_feature_group,
+               m.status AS module_status
+        FROM org_features f
+        LEFT JOIN org_modules m
+          ON m.module_id=f.module_id
+          OR (f.module_id IS NULL AND
+              m.feature_group=COALESCE(NULLIF(TRIM(f.feature_group),''),'Uncategorized'))
+        ORDER BY f.feature_group,f.feature_code
+    """)).mappings().all()
     features = []
     feature_codes = set()
-    for row in rows:
-        code = row["feature_code"]
-        group = row["feature_group"]
-        title = group.strip() if isinstance(group, str) and group.strip() else "Uncategorized"
-        canonical = module_from_group(group)
-        key = FLUTTER_MODULE_KEYS.get(canonical, canonical)
+    for row in feature_rows:
+        code, module_key = row["feature_code"], row["module_key"]
+        group = (row["feature_group"] or "").strip() or "Uncategorized"
+        module = modules.get(module_key) if isinstance(module_key, str) else None
         if (not isinstance(code, str) or not code.strip() or len(code) > 255
-                or code in feature_codes):
-            raise ApiError(503, "SYSTEM_CATALOG_INVALID", "Invalid org_features identity")
-        if not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
-            raise ApiError(503, "SYSTEM_CATALOG_INVALID", "Invalid feature group identity")
+                or code in feature_codes or module is None
+                or row["module_code"] != module["_module_code"]
+                or group != module["_feature_group"]):
+            raise ApiError(503, "SYSTEM_CATALOG_INVALID",
+                           "Feature is not linked to one authoritative module")
         feature_codes.add(code)
-        item = modules.get(key)
-        if item is None:
-            item = {"module_key": key, "title": title, "enabled": False}
-            modules[key] = item
-        elif item["title"] != title:
-            # Never silently coalesce two genuinely different group names.
-            raise ApiError(503, "SYSTEM_CATALOG_COLLISION", "Feature groups have colliding keys")
-
-        # The existing policy already enforces plan entitlements, branch
-        # overrides, user/role grants and system-owner restrictions.
         decision = decisions.get(code)
-        allowed = bool(decision.allowed) if decision is not None else False
+        allowed = bool(decision and getattr(decision, "allowed", False))
+        reason_code = getattr(decision, "reason_code", "POLICY_DECISION_MISSING")
+        if module["_status"] != "active":
+            allowed = False
+            reason_code = "MODULE_DISABLED"
         if allowed:
-            item["enabled"] = True
+            module["enabled"] = True
         features.append({
-            "module_key": key,
+            "module_key": module_key,
             "feature_key": code,
-            "feature_name": row["feature_name"],
-            "feature_group": title,
+            "feature_name": (row["feature_name"] or "").strip() or code,
+            "feature_group": group,
             "enabled": allowed,
-            "reason_code": decision.reason_code if decision is not None
-                           else "POLICY_DECISION_MISSING",
+            "reason_code": reason_code,
         })
-    return (
-        [modules[key] for key in sorted(modules)],
-        sorted(features, key=lambda item: item["feature_key"]),
-    )
+
+    public_modules = [
+        {key: value for key, value in item.items() if not key.startswith("_")}
+        for item in sorted(modules.values(),
+                           key=lambda item: (item["display_order"], item["module_key"]))
+    ]
+    return public_modules, sorted(features, key=lambda item: item["feature_key"])
+
+
+def _tenant_business(db, scope):
+    """Resolve only the authenticated branch's tenant display name."""
+    row = db.execute(text("""
+        SELECT tenant_name
+        FROM org_tenants
+        WHERE tenant_id=:tid AND branch_id=:bid
+          AND tenant_status='active' AND branch_status='active'
+    """), scope).mappings().first()
+    name = row["tenant_name"] if row is not None else None
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+        raise ApiError(503, "SYSTEM_BUSINESS_UNAVAILABLE",
+                       "Current tenant business name is unavailable")
+    return {"tenant_uid": str(scope["tid"]), "tenant_name": name.strip()}
 
 
 def _current_plan(db, policy, expiry):
@@ -321,6 +374,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
         days_remaining = (expiry - now).days + int((expiry - now).seconds > 0)
 
         modules, features = _catalog(db, decisions)
+        business = _tenant_business(db, scope)
         branch_devices, branch_users = _branch_roster(db, scope, now)
         plan_snapshot, plan_limits = _current_plan(db, plan, expiry)
         signed_write_lease = _maybe_signed_write_lease(
@@ -329,7 +383,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
         # Share the existing catalog revision request parameter. This keeps
         # the route backwards-compatible and avoids adding a poll/API call.
         catalog_hash = _hash({
-            "modules": modules, "features": features,
+            "modules": modules, "features": features, "business": business,
             "branch_devices": branch_devices, "branch_users": branch_users,
             "plan": plan_snapshot, "plan_limits": plan_limits,
         })
@@ -366,6 +420,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "catalog_changed": catalog_changed,
             "modules": modules if catalog_changed else None,
             "features": features if catalog_changed else None,
+            "business": business if catalog_changed else None,
             "branch_devices": branch_devices if catalog_changed else None,
             "branch_users": branch_users if catalog_changed else None,
             "plan": plan_snapshot if catalog_changed else None,

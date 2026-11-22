@@ -59,7 +59,10 @@ def module_from_group(group):
 
 
 def module_for_feature(feature):
-    """Permission-policy module mapping; one shared group identity rule."""
+    """Prefer the Hosting module identity; retain legacy mapping for old fixtures."""
+    module_code = feature.get('module_code')
+    if isinstance(module_code, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', module_code):
+        return module_code
     group = feature.get('feature_group')
     if isinstance(group, str) and group.strip():
         return module_from_group(group)
@@ -109,6 +112,8 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
         return Decision(False, 'INACTIVE_SCOPE', 'Inactive scope or no current branch role')
     if feature.get('status') != 'active':
         return Decision(False, 'FEATURE_INACTIVE', 'Feature is inactive')
+    if feature.get('module_status') not in (None, 'active'):
+        return Decision(False, 'MODULE_DISABLED', 'Module is disabled in the platform catalogue')
     if enabled(feature.get('is_system_owner_only')):
         return Decision(False, 'SYSTEM_CONTROL', 'System control requires its separate recovery flow')
     if not plan or plan.get('status') != 'active':
@@ -153,10 +158,13 @@ def evaluate_catalog(features, plan, entitlements, branch_overrides, roles, rule
         branch_overrides.get(f['feature_id']), roles, rules,
         module_override=module_overrides.get(module_for_feature(f)), **scope) for f in features}
     # An action or alternate deep link cannot bypass its disabled module view.
+    by_code = {feature['feature_code']: feature for feature in features}
     for code, decision in list(decisions.items()):
-        module = code.split('.', 1)[0]
-        parent = module + '.view'
-        if decision.allowed and module in MODULES and code != parent:
+        prefix = code.split('.', 1)[0]
+        parent = prefix + '.view'
+        feature = by_code[code]
+        if (decision.allowed and '.' in code and code != parent
+                and module_for_feature(feature) == prefix):
             gate = decisions.get(parent)
             if gate is None or not gate.allowed:
                 decisions[code] = Decision(False, 'PARENT_FEATURE_DENIED',
