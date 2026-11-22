@@ -239,3 +239,25 @@ The numbers above illustrate a configured Gold device quota, not a hardcoded loo
 - Source push only — no live Hosting SQL executed and no production deployment performed.
 - Enabling `device_commands` on live Hosting requires operator review and manual creation of the additive `ops_device_commands` table (DDL proposed in delivery report); until then, `device_commands` reports `false` and command endpoints fail closed with 503.
 - Only the `customer` domain is enabled in v2; all other business domains remain disabled until validated adapters are implemented.
+
+### 2026-11-22 — Fix System Sync HTTP 500 regression (`_revision`/`_version`/`_utc`) & role-code normalization
+
+**Problem:**
+Commit `095c465` accidentally removed `REVISION_RE`, `VERSION_RE`, `_revision`, `_version`, and `_utc` from `app/modules/devices/system_sync.py` when deleting `FLUTTER_MODULE_KEYS`. Every call to `GET /api/v1/devices/system-sync` crashed with HTTP 500 (`NameError: name '_revision' is not defined`), causing POS `SystemSyncEngine.syncNow()` to abort before writing `org_devices`, `org_users`, `org_user_branches`, `app_modules`, `app_features`, `business`, or `plan` into SQLite (leaving only `app_settings`/`org_branches` from activation status).
+
+**What changed:**
+- `app/modules/devices/system_sync.py`: Restored `REVISION_RE`, `VERSION_RE`, `_revision`, `_version`, and `_utc`; trimmed `_feature_group` in `_catalog()` so whitespace in `org_modules.feature_group` cannot cause spurious 503 mismatches.
+- `app/core/feature_policy.py`: Normalized `roles` and `rule['role_code']` to stripped lowercase in `evaluate()` so mixed-case role values (`SENIOR_EMPLOYEE` vs `senior_employee`) never silently fail to match grants.
+- `.ai/tests/test_feature_policy.py`: Added mixed-case `SENIOR_EMPLOYEE` role grant assertion.
+
+**Cross-project dependency (POS `v1.0.1`):**
+- Companion POS changes persist `business.tenant_name` from System Sync, apply Hosting-owned `org_modules` metadata (`group_key`, `icon_key`, `display_order`, `title`) into `app_modules`, refresh `_businessName` on catalog change, and isolate `signed_write_lease` validation errors so they never abort System Sync catalog/roster persistence.
+
+**Checks run:**
+- `test_device_system_sync.py`: 20/20 PASS (previously 19 errors + 1 failure).
+- `test_feature_policy.py`: 8/8 PASS.
+- `test_admin_feature_plan_role_permissions.py`: 3/3 PASS.
+
+**Deployment / Remaining requirements:**
+- Source pushed to `Publish`; deploy updated API `Publish` to Hosting (MilesWeb Passenger) before re-testing live POS activation/System Sync on device/emulator.
+

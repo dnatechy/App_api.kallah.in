@@ -18,6 +18,30 @@ from app.core.device_crypto import lease_key_id, sign_write_lease
 from app.core.errors import ApiError
 
 
+REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$")
+
+
+def _revision(value, field):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not REVISION_RE.fullmatch(value):
+        raise ApiError(400, "INVALID_SYSTEM_SYNC_QUERY", f"Invalid {field}")
+    return value
+
+
+def _version(value):
+    if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
+        raise ApiError(400, "INVALID_APP_VERSION", "Expected app_version=major.minor.patch")
+    return tuple(int(part) for part in value.split("."))
+
+
+def _utc(value):
+    if not isinstance(value, datetime):
+        raise ApiError(503, "SYSTEM_SYNC_UNAVAILABLE", "License expiry is unavailable")
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 def _hash(value):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -65,7 +89,7 @@ def _catalog(db, decisions):
             "display_order": order,
             "enabled": False,
             "_module_code": code,
-            "_feature_group": group,
+            "_feature_group": group.strip(),
             "_status": status,
         }
 

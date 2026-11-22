@@ -110,6 +110,9 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
     """
     if not scope_active or not roles:
         return Decision(False, 'INACTIVE_SCOPE', 'Inactive scope or no current branch role')
+    roles = {r.strip().lower() for r in roles if isinstance(r, str) and r.strip()}
+    if not roles:
+        return Decision(False, 'INACTIVE_SCOPE', 'Inactive scope or no current branch role')
     if feature.get('status') != 'active':
         return Decision(False, 'FEATURE_INACTIVE', 'Feature is inactive')
     if feature.get('module_status') not in (None, 'active'):
@@ -136,7 +139,9 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
             return Decision(False, 'ROLE_ACTION_RESTRICTED', 'Current role is limited to explicitly granted Purchase reads')
     matches = [r for r in rules
                if r['tenant_id'] == tenant_id and r['branch_id'] in (0, branch_id)
-               and r['user_id'] in (0, user_id) and r['role_code'] in roles
+               and r['user_id'] in (0, user_id)
+               and isinstance(r.get('role_code'), str)
+               and r['role_code'].strip().lower() in roles
                and r['feature_id'] == feature['feature_id']]
     if not matches:
         if owner:

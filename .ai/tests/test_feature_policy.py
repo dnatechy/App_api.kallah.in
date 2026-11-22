@@ -31,6 +31,9 @@ class FeaturePolicyTests(unittest.TestCase):
             rule = {**self.rule(), 'role_code': role}
             self.assertFalse(self.decision(roles={role}, rules=[rule], branch_override=0).allowed)
             self.assertTrue(self.decision(roles={role}, rules=[rule]).allowed)
+        # Case normalization prevents silent ROLE_GRANT_REQUIRED denials on mixed-case roles.
+        upper_rule = {**self.rule(), 'role_code': 'senior_employee'}
+        self.assertTrue(self.decision(roles={'SENIOR_EMPLOYEE'}, rules=[upper_rule]).allowed)
 
     def test_owner_default_is_restricted_by_exact_role_and_user_rules(self):
         self.assertTrue(self.decision().allowed)
