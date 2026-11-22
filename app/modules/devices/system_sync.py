@@ -18,50 +18,6 @@ from app.core.device_crypto import lease_key_id, sign_write_lease
 from app.core.errors import ApiError
 
 
-# Existing Flutter asset IDs differ slightly from canonical permission groups.
-FLUTTER_MODULE_KEYS = {
-    "dashboard": "dashboard",
-    "sales": "sales",
-    "purchase": "purchase",
-    "supplier": "suppliers",
-    "customer": "customers",
-    "inventory": "inventory",
-    "cash": "cash",
-    "assets": "assets",
-    "admin": "administration",
-    "expense": "expenses",
-    "returns": "returns",
-    "employee": "employees",
-    "orders": "orders",
-    "branches": "branches",
-    "reports": "reports",
-}
-assert set(FLUTTER_MODULE_KEYS) == MODULES
-
-REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
-VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$")
-
-
-def _revision(value, field):
-    if value is None or value == "":
-        return None
-    if not isinstance(value, str) or not REVISION_RE.fullmatch(value):
-        raise ApiError(400, "INVALID_SYSTEM_SYNC_QUERY", f"Invalid {field}")
-    return value
-
-
-def _version(value):
-    if not isinstance(value, str) or not VERSION_RE.fullmatch(value):
-        raise ApiError(400, "INVALID_APP_VERSION", "Expected app_version=major.minor.patch")
-    return tuple(int(part) for part in value.split("."))
-
-
-def _utc(value):
-    if not isinstance(value, datetime):
-        raise ApiError(503, "SYSTEM_SYNC_UNAVAILABLE", "License expiry is unavailable")
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
 def _hash(value):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -174,7 +130,7 @@ def _tenant_business(db, scope):
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
         raise ApiError(503, "SYSTEM_BUSINESS_UNAVAILABLE",
                        "Current tenant business name is unavailable")
-    return {"tenant_uid": str(scope["tid"]), "tenant_name": name.strip()}
+    return {"tenant_name": name.strip()}
 
 
 def _current_plan(db, policy, expiry):

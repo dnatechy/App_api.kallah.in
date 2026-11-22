@@ -35,14 +35,40 @@ class _Connection:
             "revoked_at": None,
         }
         self.update_rows = []
-        self.feature_rows = [
-            {
-                "feature_code": f"{module}.view",
-                "feature_name": f"{group} View",
-                "feature_group": group,
-            }
-            for group, module in MODULE_GROUPS.items()
+        definitions = [
+            ("Dashboard", "dashboard", "Dashboard", "YOUR SHOP", "space_dashboard", 1),
+            ("Sales & Billing", "sales", "Sales & Billing", "YOUR SHOP", "point_of_sale", 3),
+            ("Purchase", "purchase", "Purchase", "DAILY OPERATIONS", "shopping_bag", 5),
+            ("Supplier", "suppliers", "Suppliers", "PEOPLE & PARTNERS", "local_shipping", 10),
+            ("Customer", "customers", "Customers", "PEOPLE & PARTNERS", "groups", 9),
+            ("Inventory & Stock", "inventory", "Inventory & Stock", "YOUR SHOP", "inventory", 2),
+            ("Cash Handling", "cash", "Cash Handling", "DAILY OPERATIONS", "account_balance_wallet", 7),
+            ("Asset & Maintenance", "assets", "Assets & Maintenance", "BUSINESS MANAGEMENT", "handyman", 13),
+            ("Admin", "administration", "Administration", "BUSINESS MANAGEMENT", "admin_panel_settings", 14),
+            ("Expense", "expenses", "Expenses", "DAILY OPERATIONS", "receipt_long", 8),
+            ("Returns & Refunds", "returns", "Returns & Refunds", "DAILY OPERATIONS", "assignment_return", 6),
+            ("Employee Management", "employees", "Employees", "PEOPLE & PARTNERS", "badge", 11),
+            ("Orders Management", "orders", "Orders & Tables", "YOUR SHOP", "restaurant", 4),
+            ("Branch Management", "branches", "Branches", "BUSINESS MANAGEMENT", "storefront", 12),
+            ("Reports & Analytics", "reports", "Reports & Analytics", "BUSINESS MANAGEMENT", "bar_chart", 15),
         ]
+        self.module_rows = [
+            {"module_id": i, "module_code": module_from_group(group),
+             "module_key": key, "module_title": title, "feature_group": group,
+             "group_key": group_key, "icon_key": icon, "display_order": order,
+             "status": "active"}
+            for i, (group, key, title, group_key, icon, order) in enumerate(definitions, 1)
+        ]
+        self.feature_rows = [
+            {"feature_code": f"{module['module_code']}.view",
+             "feature_name": f"{module['module_title']} View",
+             "feature_group": module["feature_group"],
+             "module_code": module["module_code"], "module_key": module["module_key"],
+             "module_feature_group": module["feature_group"],
+             "module_status": module["status"]}
+            for module in self.module_rows
+        ]
+        self.tenant_name = "Test Tenant"
         self.plan_row = {
             "plan_id": 3, "plan_code": "gold", "plan_name": "Gold",
             "device_limit": 4, "status": "active",
@@ -69,13 +95,42 @@ class _Connection:
         ]
         self.queries = []
 
+    def add_module(self, group, *, title=None, icon="widgets",
+                   group_key="BUSINESS MANAGEMENT", order=999):
+        code = module_from_group(group)
+        module = {
+            "module_id": max(row["module_id"] for row in self.module_rows) + 1,
+            "module_code": code, "module_key": code,
+            "module_title": title or group, "feature_group": group,
+            "group_key": group_key, "icon_key": icon,
+            "display_order": order, "status": "active",
+        }
+        self.module_rows.append(module)
+        return module
+
+    def add_feature(self, group, code, name):
+        module = next(row for row in self.module_rows
+                      if row["feature_group"] == group)
+        self.feature_rows.append({
+            "feature_code": code, "feature_name": name, "feature_group": group,
+            "module_code": module["module_code"], "module_key": module["module_key"],
+            "module_feature_group": module["feature_group"],
+            "module_status": module["status"],
+        })
+
     def execute(self, sql, params=None):
         self.queries.append((str(sql), params))
-        if "FROM org_features ORDER BY feature_group,feature_code" in str(sql):
+        if "FROM org_modules" in str(sql):
+            return _Rows(sorted(self.module_rows,
+                                key=lambda row: (row["display_order"], row["module_key"])))
+        if "FROM org_features f" in str(sql):
             return _Rows(sorted(
                 self.feature_rows,
                 key=lambda row: (row["feature_group"], row["feature_code"]),
             ))
+        if "FROM org_tenants" in str(sql):
+            return _Rows([{"tenant_name": self.tenant_name}]
+                         if params["tid"] == 11 and params["bid"] == 22 else [])
         if "SELECT device_id, device_label, platform, status" in str(sql):
             return _Rows([
                 {"device_id": item["device_id"],
@@ -163,6 +218,7 @@ class SystemSyncTests(unittest.TestCase):
         self.assertEqual(first["plan"]["status"], "ACTIVE")
         self.assertEqual(first["plan"]["valid_until"], first["license_expires_at"])
         self.assertEqual(first["plan_limits"], {"devices": 4})
+        self.assertEqual(first["business"], {"tenant_name": "Test Tenant"})
         self.assertNotIn("employees", first["plan_limits"])
         self.assertNotIn("products", first["plan_limits"])
         by_key = {row["module_key"]: row["enabled"] for row in first["modules"]}
@@ -178,24 +234,37 @@ class SystemSyncTests(unittest.TestCase):
         self.assertFalse(second["notices_changed"])
         self.assertIsNone(second["modules"])
         self.assertIsNone(second["features"])
+        self.assertIsNone(second["business"])
         self.assertIsNone(second["notices"])
         self.assertIsNone(second["plan"])
         self.assertIsNone(second["plan_limits"])
 
+    def test_tenant_name_is_branch_scoped_and_invalidates_catalog_revision(self):
+        first = system_sync.snapshot(self.session)
+        revision = first["catalog_revision"]
+        self.db.tenant_name = "Renamed Test Tenant"
+        changed = system_sync.snapshot(self.session, catalog_revision=revision)
+        self.assertTrue(changed["catalog_changed"])
+        self.assertEqual(changed["business"], {"tenant_name": "Renamed Test Tenant"})
+        self.assertNotEqual(changed["catalog_revision"], revision)
+        query, params = next((sql, params) for sql, params in self.db.queries
+                             if "FROM org_tenants" in sql)
+        self.assertIn("tenant_id=:tid", query)
+        self.assertIn("branch_id=:bid", query)
+        self.assertEqual((params["tid"], params["bid"]), (11, 22))
+
     def test_every_group_from_org_features_is_included_even_without_grants(self):
         first = system_sync.snapshot(self.session)
         self.assertEqual(len(first["modules"]), 15)
-        self.db.feature_rows.append({
-            "feature_code": "credit",
-            "feature_name": "Credit & Dues",
-            "feature_group": "Credit",
-        })
+        self.db.add_module("Credit", title="Credit & Dues",
+                           icon="account_balance_wallet", order=999)
+        self.db.add_feature("Credit", "credit", "Credit & Dues")
         changed = system_sync.snapshot(
             self.session, catalog_revision=first["catalog_revision"])
         self.assertTrue(changed["catalog_changed"])
         self.assertEqual(len(changed["modules"]), 16)
         credit = next(x for x in changed["modules"] if x["module_key"] == "credit")
-        self.assertEqual(credit["title"], "Credit")
+        self.assertEqual(credit["title"], "Credit & Dues")
         self.assertFalse(credit["enabled"])
         row = next(x for x in changed["features"] if x["feature_key"] == "credit")
         self.assertEqual(row["module_key"], "credit")
@@ -215,11 +284,8 @@ class SystemSyncTests(unittest.TestCase):
                              if x["feature_key"] == "credit")["enabled"])
 
     def test_renamed_and_unknown_groups_are_not_silently_filtered(self):
-        self.db.feature_rows.append({
-            "feature_code": "gift_card.issue",
-            "feature_name": "Issue Gift Card",
-            "feature_group": "Gift Cards & Vouchers",
-        })
+        self.db.add_module("Gift Cards & Vouchers")
+        self.db.add_feature("Gift Cards & Vouchers", "gift_card.issue", "Issue Gift Card")
         first = system_sync.snapshot(self.session)
         group_code = module_from_group("Gift Cards & Vouchers")
         self.assertTrue(any(x["module_key"] == group_code
@@ -230,14 +296,22 @@ class SystemSyncTests(unittest.TestCase):
                             and x["module_key"] == group_code
                             for x in first["features"]))
         revision = first["catalog_revision"]
-        self.db.feature_rows[-1]["feature_group"] = "Membership Rewards"
+        self.db.add_module("Membership Rewards")
+        replacement = self.db.module_rows[-1]
+        self.db.feature_rows[-1].update(
+            feature_group="Membership Rewards",
+            module_code=replacement["module_code"],
+            module_key=replacement["module_key"],
+            module_feature_group=replacement["feature_group"],
+        )
         changed = system_sync.snapshot(
             self.session, catalog_revision=revision)
         self.assertTrue(changed["catalog_changed"])
         self.assertTrue(any(x["title"] == "Membership Rewards"
                             for x in changed["modules"]))
-        self.assertFalse(any(x["title"] == "Gift Cards & Vouchers"
-                             for x in changed["modules"]))
+        retired = next(x for x in changed["modules"]
+                       if x["title"] == "Gift Cards & Vouchers")
+        self.assertFalse(retired["enabled"])
 
     def test_all_feature_rows_sync_even_when_permission_denied(self):
         self.db.feature_rows.extend([
@@ -245,6 +319,8 @@ class SystemSyncTests(unittest.TestCase):
                 "feature_code": f"sales.synthetic_{i}",
                 "feature_name": f"Synthetic Sales Option {i}",
                 "feature_group": "Sales & Billing",
+                "module_code": "sales", "module_key": "sales",
+                "module_feature_group": "Sales & Billing", "module_status": "active",
             }
             for i in range(400)
         ])

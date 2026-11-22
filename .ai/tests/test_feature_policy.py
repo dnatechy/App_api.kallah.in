@@ -74,6 +74,11 @@ class FeaturePolicyTests(unittest.TestCase):
 
     def test_entire_module_off_and_restore_without_changing_grants(self):
         self.assertEqual(len(MODULES), 15)
+        self.assertEqual(module_for_feature({'module_code': 'credit',
+            'feature_group': 'Credit'}), 'credit')
+        self.assertEqual(self.decision(feature=dict(feature_id=1, status='active',
+            min_plan_level=1, is_system_owner_only=0, module_status='disabled')).reason_code,
+            'MODULE_DISABLED')
         self.assertEqual(module_for_feature({'feature_code': 'license.manage',
             'feature_group': 'Admin'}), 'admin')
         self.assertEqual(module_for_feature({'feature_code': 'permissions.edit',

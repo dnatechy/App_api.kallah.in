@@ -47,6 +47,34 @@ class ManagementRegressionTests(unittest.TestCase):
             db.execute(insert(m.devices).values(device_id=did,tenant_id=1,branch_id=1,license_id=1,
                 install_key_digest=bytes([did])*32,platform='android',status=status,updated_at=m.utc()))
 
+    def test_module_catalog_metadata_requires_signed_approval(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.modules).values(
+                module_id=901, module_code='sales', module_key='sales',
+                module_title='Sales & Billing', feature_group='Sales & Billing',
+                group_key='YOUR SHOP', icon_key='point_of_sale',
+                display_order=3, status='active', created_at=m.utc(), updated_at=m.utc()))
+        before = self.data(self.call('/modules/901', method='GET'))
+        staged = self.data(self.stage('modules', {
+            'module_title': 'Billing & Sales', 'icon_key': 'point_of_sale',
+            'group_key': 'YOUR SHOP', 'display_order': 2,
+        }, '901'))
+        self.assertEqual(staged['status'], 'pending')
+        self.assertEqual(self.data(self.call('/modules/901', method='GET'))['module_title'],
+                         before['module_title'])
+        completed = self.data(self.f.approve(staged))
+        self.assertEqual(completed['status'], 'completed')
+        updated = self.data(self.call('/modules/901', method='GET'))
+        self.assertEqual((updated['module_title'], updated['display_order']),
+                         ('Billing & Sales', 2))
+        self.error(self.stage('modules', {'module_code': 'changed_identity'}, '901'),
+                   400, 'INVALID_FIELDS')
+        self.error(self.call('/approvals', {
+            'resource': 'modules', 'operation': 'create',
+            'changes': {'module_code': 'new_module'}, 'reason': 'No new module identity',
+            'idempotency_key': c.uid(),
+        }), 400, 'OPERATION_UNSUPPORTED')
+
     def test_01_six_creation_contracts_and_strict_server_allowlist(self):
         with self.f.engine.begin() as db:
             db.execute(update(m.plans).where(m.plans.c.plan_id==1).values(device_limit=4))
