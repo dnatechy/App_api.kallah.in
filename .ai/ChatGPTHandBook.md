@@ -305,3 +305,29 @@ Activation already returns the authenticated user's top-level `user_id` and `rol
 **Deployment / Remaining requirements:**
 - Zero new SQL migrations required (reuses existing `ops_branch_settings`, `ops_work_items`, `ops_replica_log`, `syn_replica_identity`, `syn_replica_checkpoints`, `ops_revision_audit`, `org_devices`, `org_licenses`, `org_tenant_role_permissions`, `org_audit_logs`).
 - Operator must pull `Publish` on Hosting and restart Passenger before Phase 2 live two-emulator testing.
+
+### 2026-11-23 — Configurable Single/Multiple Owner Device Policy & Canonical Write Permission Enforcement
+
+**Problem / Goal:**
+- Allow authorized KALLAH Platform Admins to configure per-tenant, per-branch POS Owner Device Policy (`single` default vs `multiple` optional with explicitly approved active Owner devices) using the backward-compatible `ops_branch_settings` (`security.owner_device_id`) JSON structure.
+- Remove broad `admin.view` fallback from Owner write endpoints and enforce canonical write permissions on `PUT /api/v1/devices/branch-settings`.
+
+**What changed (existing files only; zero new files, folders, tables, or migrations):**
+- `app/modules/devices/system_sync.py`:
+  - Added `_active_owner_eligible_device_ids()` and `resolve_owner_device_policy()` supporting legacy `{"device_id": 2023}` (`single` mode) and extended `{"device_id": 2023, "mode": "multiple", "additional_owner_device_ids": [2019]}` while dynamically validating every authorized device against active claimed `org_devices` and active Owner assignment (never authorizing Senior Employee or non-Owner devices).
+  - Exposed `owner_device_policy` alongside `owner_device_id` and `is_owner_device` in `GET /api/v1/devices/system-sync` and included it in `catalog_revision` so policy updates propagate automatically.
+- `app/modules/devices/service.py`:
+  - Updated `get_status()` and `_require_designated_owner_device()` to enforce `owner_policy["authorized_owner_device_ids"]`.
+  - Removed broad `admin.view` fallback from all write endpoints (`owner_enroll_device`, `owner_assign_device`, `owner_revoke_device`, `owner_rotate_license`, `owner_update_permissions`, `owner_create_work_item`), failed closed when canonical 3-part `admin.*` keys exist without grant, enforced canonical write permissions + DB role assignment on `put_branch_settings()`, and protected all authorized Owner devices from local self-revocation/reassignment.
+- `app/modules/platform_admin/management.py` & `app/modules/platform_admin/routes.py`:
+  - Added `GET /api/v1/admin/branches/<branch_id>/owner-device-policy` (`@authenticated()`), `POST /api/v1/admin/branches/<branch_id>/owner-device-policy/challenge` (`@authenticated(mobile=True)`), and `POST /api/v1/admin/branches/<branch_id>/owner-device-policy` (`@authenticated(mobile=True)` with `s.proof()`), plus `resource='owner-device-policy'` support in `prepare()`/`execute()` for Browser Admin staged `/approvals`.
+  - Enforced `expected_revision` concurrency lock (`409 STALE_REVISION`), active license `device_limit`, active claimed Owner-only device validation (`403 NON_OWNER_DEVICE_DENIED` / `409 INVALID_OWNER_DEVICE`), revision bump, and dual audit (`org_admin_audit` + `org_audit_logs`).
+- `.ai/tests/test_operational_sync.py`: Added `test_single_and_multiple_owner_device_policy` verifying Single mode denial, non-Owner staff rejection, stale revision rejection, Multiple mode activation + System Sync propagation + secondary Owner authorization, and revert to Single mode revocation.
+
+**Checks run:**
+- `python -m py_compile` on all 4 modified Python files: exit 0.
+- `test_device_system_sync.py`: **22/22 PASS**.
+- `test_operational_sync.py` (`SyncV2AndDeviceCommandTests` + `OwnerAdministrationAndSyncV2Tests`): **4/4 PASS**.
+
+**Deployment requirements:**
+- Zero new SQL migrations required. Pull `Publish` on Hosting and restart Passenger before live testing.

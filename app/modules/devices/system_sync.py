@@ -212,43 +212,13 @@ def _has_table_safe(db, table_name: str) -> bool:
         return False
 
 
-def resolve_owner_device_id(db, scope) -> int | None:
-    """Resolve the single designated primary Owner device for a branch.
-
-    Priority:
-    1. Explicit `ops_branch_settings` (`owner_scope='BRANCH'`,
-       `setting_code='security.owner_device_id'`) when that device is still
-       active, claimed, and not revoked in this branch.
-    2. Earliest active claimed `org_devices.device_id` that has an active
-       (non-revoked) session belonging to an active branch `owner`.
-    Never assumes every Owner-role login is automatically the primary Owner device.
-    """
-    if _has_table_safe(db, "ops_branch_settings"):
-        try:
-            row = db.execute(text("""
-                SELECT value_json FROM ops_branch_settings
-                WHERE tenant_id=:tid AND branch_id=:bid
-                  AND owner_scope='BRANCH' AND setting_code='security.owner_device_id'
-                  AND deleted_at_ms IS NULL
-                LIMIT 1
-            """), scope).mappings().first()
-            if row and row.get("value_json"):
-                parsed = json.loads(row["value_json"])
-                cand = parsed.get("device_id") if isinstance(parsed, dict) else None
-                if isinstance(cand, int) and cand > 0:
-                    active = db.execute(text("""
-                        SELECT device_id FROM org_devices
-                        WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:cand
-                          AND status='active' AND revoked_at IS NULL
-                          AND activation_claimed_at IS NOT NULL
-                    """), {**scope, "cand": cand}).mappings().first()
-                    if active is not None:
-                        return int(active["device_id"])
-        except Exception:
-            pass
+def _active_owner_eligible_device_ids(db, scope) -> set[int]:
+    """Return active, claimed, non-revoked branch devices bound to an active Owner."""
+    eligible: set[int] = set()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     if _has_table_safe(db, "org_auth_sessions"):
         try:
-            owner_dev = db.execute(text("""
+            rows = db.execute(text("""
                 SELECT DISTINCT d.device_id
                 FROM org_devices d
                 JOIN org_auth_sessions s
@@ -258,17 +228,136 @@ def resolve_owner_device_id(db, scope) -> int | None:
                   ON ub.user_id=s.user_id AND ub.tenant_id=s.tenant_id
                  AND ub.branch_id=s.branch_id AND ub.status='active'
                  AND ub.role_code='owner'
+                 AND ub.access_from<=:now AND (ub.access_until IS NULL OR ub.access_until>:now)
+                JOIN org_users u
+                  ON u.user_id=s.user_id AND u.tenant_id=s.tenant_id AND u.status='active'
                 WHERE d.tenant_id=:tid AND d.branch_id=:bid
                   AND d.status='active' AND d.revoked_at IS NULL
                   AND d.activation_claimed_at IS NOT NULL
-                ORDER BY d.device_id ASC
-                LIMIT 1
-            """), scope).mappings().first()
-            if owner_dev is not None:
-                return int(owner_dev["device_id"])
+            """), {**scope, "now": now}).scalars().all()
+            eligible.update(int(r) for r in rows)
         except Exception:
             pass
-    return None
+    # Also check explicit security.device_assignments mapped to an active owner.
+    try:
+        assignments = read_device_assignments(db, scope)
+        if assignments:
+            owner_uids = set(int(u) for u in db.execute(text("""
+                SELECT ub.user_id FROM org_user_branches ub
+                JOIN org_users u ON u.user_id=ub.user_id AND u.tenant_id=ub.tenant_id
+                WHERE ub.tenant_id=:tid AND ub.branch_id=:bid
+                  AND ub.status='active' AND ub.role_code='owner' AND u.status='active'
+                  AND ub.access_from<=:now AND (ub.access_until IS NULL OR ub.access_until>:now)
+            """), {**scope, "now": now}).scalars().all())
+            owner_assigned_dids = [did for did, uid in assignments.items() if uid in owner_uids]
+            if owner_assigned_dids:
+                ph = ",".join(f":d{i}" for i in range(len(owner_assigned_dids)))
+                dparams = {f"d{i}": did for i, did in enumerate(owner_assigned_dids)}
+                active_rows = db.execute(text(f"""
+                    SELECT device_id FROM org_devices
+                    WHERE tenant_id=:tid AND branch_id=:bid AND device_id IN ({ph})
+                      AND status='active' AND revoked_at IS NULL
+                      AND activation_claimed_at IS NOT NULL
+                """), {**scope, **dparams}).scalars().all()
+                eligible.update(int(r) for r in active_rows)
+    except Exception:
+        pass
+    return eligible
+
+
+def resolve_owner_device_policy(db, scope) -> dict:
+    """Resolve effective POS Owner Device Policy for a branch.
+
+    Backward-compatible with legacy `{"device_id": 2023}` (single mode) and
+    extended `{"device_id": 2023, "mode": "multiple", "additional_owner_device_ids": [2019]}`.
+    Every authorized device is validated against active claimed org_devices in the
+    exact tenant+branch AND verified active Owner assignment (never Senior Employee).
+    """
+    mode = "single"
+    primary_id: int | None = None
+    raw_additional: list[int] = []
+    config_version = 0
+    updated_at_ms: int | None = None
+    updated_by: str | None = None
+
+    owner_eligible = _active_owner_eligible_device_ids(db, scope)
+
+    if _has_table_safe(db, "ops_branch_settings"):
+        try:
+            row = db.execute(text("""
+                SELECT value_json, config_version, modified_at_ms
+                FROM ops_branch_settings
+                WHERE tenant_id=:tid AND branch_id=:bid
+                  AND owner_scope='BRANCH' AND setting_code='security.owner_device_id'
+                  AND deleted_at_ms IS NULL
+                LIMIT 1
+            """), scope).mappings().first()
+            if row and row.get("value_json"):
+                config_version = int(row.get("config_version") or 0)
+                updated_at_ms = int(row["modified_at_ms"]) if row.get("modified_at_ms") is not None else None
+                parsed = json.loads(row["value_json"])
+                if isinstance(parsed, dict):
+                    cand = parsed.get("device_id")
+                    if type(cand) is int and cand > 0:
+                        active = db.execute(text("""
+                            SELECT device_id FROM org_devices
+                            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:cand
+                              AND status='active' AND revoked_at IS NULL
+                              AND activation_claimed_at IS NOT NULL
+                        """), {**scope, "cand": cand}).mappings().first()
+                        if active is not None:
+                            # If owner_eligible is known, ensure primary isn't a non-owner device;
+                            # allow if no sessions exist yet or device is in owner_eligible.
+                            did_int = int(active["device_id"])
+                            if not owner_eligible or did_int in owner_eligible:
+                                primary_id = did_int
+                    raw_mode = str(parsed.get("mode") or "single").strip().lower()
+                    if raw_mode == "multiple":
+                        mode = "multiple"
+                    raw_list = parsed.get("additional_owner_device_ids")
+                    if isinstance(raw_list, list):
+                        for item in raw_list:
+                            if type(item) is int and item > 0:
+                                raw_additional.append(item)
+                    if isinstance(parsed.get("updated_by"), str) and parsed["updated_by"].strip():
+                        updated_by = parsed["updated_by"].strip()
+                    if isinstance(parsed.get("updated_at_ms"), int):
+                        updated_at_ms = parsed["updated_at_ms"]
+        except Exception:
+            pass
+
+    if primary_id is None and owner_eligible:
+        primary_id = min(owner_eligible)
+
+    valid_additional: list[int] = []
+    if mode == "multiple" and primary_id is not None:
+        seen = {primary_id}
+        for did in sorted(set(raw_additional)):
+            if did in seen:
+                continue
+            if did in owner_eligible:
+                valid_additional.append(did)
+                seen.add(did)
+
+    authorized_ids = (
+        [primary_id, *valid_additional]
+        if primary_id is not None
+        else []
+    )
+    return {
+        "mode": mode,
+        "primary_owner_device_id": primary_id,
+        "additional_owner_device_ids": valid_additional,
+        "authorized_owner_device_ids": authorized_ids,
+        "config_version": config_version,
+        "updated_at_ms": updated_at_ms,
+        "updated_by": updated_by,
+    }
+
+
+def resolve_owner_device_id(db, scope) -> int | None:
+    """Resolve the single designated primary Owner device for a branch."""
+    return resolve_owner_device_policy(db, scope)["primary_owner_device_id"]
 
 
 def read_device_assignments(db, scope) -> dict[int, int]:
@@ -518,11 +607,11 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
                            "Authenticated user is not active in this branch")
         current_user = {"user_id": scope["uid"], "role_code": session_role}
         plan_snapshot, plan_limits = _current_plan(db, plan, expiry)
-        owner_device_id = resolve_owner_device_id(db, scope)
+        owner_policy = resolve_owner_device_policy(db, scope)
+        owner_device_id = owner_policy["primary_owner_device_id"]
         is_owner_device = bool(
             session_role == "owner"
-            and owner_device_id is not None
-            and owner_device_id == scope["did"]
+            and scope["did"] in owner_policy["authorized_owner_device_ids"]
         )
         branch_settings = read_branch_settings(db, scope)
         signed_write_lease = _maybe_signed_write_lease(
@@ -535,6 +624,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "branch_devices": branch_devices, "branch_users": branch_users,
             "plan": plan_snapshot, "plan_limits": plan_limits,
             "owner_device_id": owner_device_id,
+            "owner_device_policy": owner_policy,
             "branch_settings": branch_settings,
         })
         platform = row["platform"]
@@ -567,6 +657,7 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             "device_id": scope["did"],
             "current_user": current_user,
             "owner_device_id": owner_device_id,
+            "owner_device_policy": owner_policy,
             "is_owner_device": is_owner_device,
             "license_expires_at": expiry.isoformat(),
             "catalog_revision": catalog_hash,

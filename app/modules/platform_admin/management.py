@@ -957,6 +957,8 @@ def prepare(db, body):
     if name == 'role-feature-batch':
         from .role_feature_batch import prepare as prepare_batch
         return prepare_batch(db, body)
+    if name == 'owner-device-policy':
+        return prepare_owner_device_policy(db, body)
     resource(name)
     if operation not in ('create', 'update', 'rotate-key', 'replace-device', 'transfer') or name in ('features', 'usage') or (name == 'modules' and operation != 'update'):
         c.fail('OPERATION_UNSUPPORTED', 400, 'Use a supported soft-change operation')
@@ -1099,6 +1101,8 @@ def execute(db, change):
     if name == 'role-feature-batch':
         from .role_feature_batch import execute as execute_batch
         return execute_batch(db, change)
+    if name == 'owner-device-policy':
+        return execute_owner_device_policy(db, change)
     tbl, pk, _ = resource(name)
     values = db_values(change['changes'])
     stamp = utc()
@@ -1398,3 +1402,315 @@ def effective_permissions(db, params):
                        'reason_code':decision.reason_code})
     return {'items': result, 'roles': roles, 'branch_id': str(bid),
             'user_id': str(user_id), 'calculated_at': wire(stamp)}
+
+
+# ---------------------------------------------------------------------------
+# POS Owner Device Policy (Single / Multiple Owner Devices per Tenant & Branch)
+# Stored backward-compatibly in ops_branch_settings (security.owner_device_id).
+# ---------------------------------------------------------------------------
+
+def _owner_policy_revision(db, branch_id: int, policy: dict) -> str:
+    key = 'owner-device-policy:' + str(branch_id)
+    version = db.execute(
+        select(a.versions.c.revision).where(a.versions.c.resource_key == key)
+    ).scalar_one_or_none() or 0
+    return c.digest(c.canonical({
+        'version': version,
+        'branch_id': branch_id,
+        'mode': policy['mode'],
+        'primary_owner_device_id': policy['primary_owner_device_id'],
+        'additional_owner_device_ids': policy['additional_owner_device_ids'],
+        'config_version': policy['config_version'],
+    }))
+
+
+def get_owner_device_policy(db, branch_id_raw) -> dict:
+    from app.modules.devices.system_sync import (
+        resolve_owner_device_policy,
+        read_device_assignments,
+        _active_owner_eligible_device_ids,
+    )
+    bid = number(branch_id_raw)
+    branch = locked(db, branches, branches.c.branch_id == bid)
+    if branch['branch_status'] == 'deleted' or branch['tenant_status'] == 'deleted':
+        c.fail('NOT_FOUND', 404, 'Branch not found')
+    tid = int(branch['tenant_id'])
+    scope = {'tid': tid, 'bid': bid}
+    policy = resolve_owner_device_policy(db, scope)
+    owner_eligible = _active_owner_eligible_device_ids(db, scope)
+    assign_map = read_device_assignments(db, scope)
+
+    stamp = utc()
+    role_rows = db.execute(select(
+        assignments.c.user_id, assignments.c.role_code
+    ).where(
+        assignments.c.tenant_id == tid,
+        assignments.c.branch_id == bid,
+        assignments.c.status == 'active',
+        assignments.c.access_from <= stamp,
+        or_(assignments.c.access_until.is_(None), assignments.c.access_until > stamp),
+    )).mappings().all()
+    user_roles: dict[int, str] = {}
+    for rr in role_rows:
+        uid = int(rr['user_id'])
+        rc = str(rr['role_code']).strip().lower()
+        if uid not in user_roles or rc == 'owner':
+            user_roles[uid] = rc
+
+    lic = db.execute(select(licenses.c.license_id, licenses.c.plan_id).where(
+        licenses.c.tenant_id == tid,
+        licenses.c.branch_id == bid,
+        licenses.c.status == 'active',
+    ).order_by(licenses.c.license_id.desc()).limit(1)).mappings().first()
+    device_limit = None
+    if lic is not None:
+        plan_row = db.execute(select(plans.c.device_limit).where(
+            plans.c.plan_id == lic['plan_id'],
+            plans.c.status == 'active',
+        )).first()
+        if plan_row is not None:
+            device_limit = int(plan_row[0])
+
+    dev_rows = db.execute(select(
+        devices.c.device_id, devices.c.device_label, devices.c.platform,
+        devices.c.status, devices.c.revoked_at, devices.c.activation_claimed_at,
+    ).where(
+        devices.c.tenant_id == tid,
+        devices.c.branch_id == bid,
+        devices.c.status != 'deleted',
+    ).order_by(devices.c.device_id.asc())).mappings().all()
+
+    device_items = []
+    for d in dev_rows:
+        did = int(d['device_id'])
+        assigned_uid = assign_map.get(did)
+        assigned_role = user_roles.get(assigned_uid) if assigned_uid is not None else None
+        claimed = d['activation_claimed_at'] is not None
+        active = d['status'] == 'active' and d['revoked_at'] is None
+        is_eligible = did in owner_eligible
+        if not active:
+            ineligible_reason = f"Device status is {d['status']}"
+        elif not claimed:
+            ineligible_reason = 'Device has not completed POS activation claim'
+        elif not is_eligible:
+            ineligible_reason = (
+                f"Assigned role is {assigned_role or 'unassigned'} (Owner assignment required)"
+            )
+        else:
+            ineligible_reason = None
+        device_items.append({
+            'device_id': did,
+            'device_label': (d['device_label'] or '').strip() or f'Device #{did}',
+            'platform': d['platform'],
+            'status': d['status'],
+            'claimed': claimed,
+            'assigned_user_id': assigned_uid,
+            'assigned_role': assigned_role,
+            'is_owner_eligible': is_eligible,
+            'ineligible_reason': ineligible_reason,
+            'is_primary_owner': did == policy['primary_owner_device_id'],
+            'is_authorized_owner': did in policy['authorized_owner_device_ids'],
+        })
+
+    last_audit_row = db.execute(
+        select(a.audit.c.event, a.audit.c.outcome, a.audit.c.installation_id, a.audit.c.created_at)
+        .where(a.audit.c.event == 'branch.owner_device_policy.update',
+               a.audit.c.target_id == str(bid))
+        .order_by(a.audit.c.created_at.desc(), a.audit.c.audit_id.desc())
+        .limit(1)
+    ).mappings().first()
+    last_audit = None
+    if last_audit_row is not None:
+        last_audit = {
+            'event': last_audit_row['event'],
+            'outcome': last_audit_row['outcome'],
+            'actor': last_audit_row['installation_id'] or 'platform_admin',
+            'created_at': datetime.fromtimestamp(
+                int(last_audit_row['created_at']), tz=timezone.utc
+            ).isoformat(),
+        }
+
+    return {
+        'tenant_id': str(tid),
+        'tenant_name': branch['tenant_name'],
+        'branch_id': str(bid),
+        'branch_name': branch['branch_name'],
+        'branch_code': branch['branch_code'],
+        'device_limit': device_limit,
+        'mode': policy['mode'],
+        'primary_owner_device_id': policy['primary_owner_device_id'],
+        'additional_owner_device_ids': policy['additional_owner_device_ids'],
+        'authorized_owner_device_ids': policy['authorized_owner_device_ids'],
+        'config_version': policy['config_version'],
+        'updated_at_ms': policy['updated_at_ms'],
+        'updated_by': policy['updated_by'],
+        'revision': _owner_policy_revision(db, bid, policy),
+        'last_audit': last_audit,
+        'devices': device_items,
+    }
+
+
+def _validate_owner_device_policy_changes(db, branch_id_raw, changes, expected_revision):
+    from app.modules.devices.system_sync import (
+        resolve_owner_device_policy,
+        _active_owner_eligible_device_ids,
+    )
+    bid = number(branch_id_raw)
+    branch = locked(db, branches, branches.c.branch_id == bid)
+    if branch['branch_status'] != 'active' or branch['tenant_status'] != 'active':
+        c.fail('BRANCH_INACTIVE', 409, 'Active tenant and branch are required')
+    tid = int(branch['tenant_id'])
+    scope = {'tid': tid, 'bid': bid}
+    current = resolve_owner_device_policy(db, scope)
+    current_rev = _owner_policy_revision(db, bid, current)
+    if expected_revision and expected_revision != current_rev:
+        c.fail('STALE_REVISION', 409, 'Owner device policy changed; refresh before saving')
+
+    if not isinstance(changes, dict):
+        c.fail('INVALID_INPUT', 400, 'Policy changes object is required')
+    mode = str(changes.get('mode') or '').strip().lower()
+    if mode not in ('single', 'multiple'):
+        c.fail('INVALID_MODE', 400, 'mode must be single or multiple')
+
+    owner_eligible = _active_owner_eligible_device_ids(db, scope)
+
+    raw_primary = changes.get('primary_owner_device_id')
+    if raw_primary is None:
+        primary_id = current['primary_owner_device_id']
+    else:
+        primary_id = number(raw_primary)
+    if primary_id is None:
+        c.fail('PRIMARY_OWNER_REQUIRED', 400, 'Select an active claimed Owner device as Primary Owner')
+
+    # Validate primary device belongs to exact tenant+branch, active, claimed, not revoked, Owner-bound.
+    primary_row = db.execute(select(
+        devices.c.device_id, devices.c.status, devices.c.revoked_at, devices.c.activation_claimed_at
+    ).where(
+        devices.c.tenant_id == tid,
+        devices.c.branch_id == bid,
+        devices.c.device_id == primary_id,
+    ).with_for_update()).mappings().first()
+    if (primary_row is None or primary_row['status'] != 'active'
+            or primary_row['revoked_at'] is not None
+            or primary_row['activation_claimed_at'] is None):
+        c.fail('INVALID_OWNER_DEVICE', 409,
+               f'Primary device #{primary_id} is not an active claimed device in this branch')
+    if primary_id not in owner_eligible:
+        c.fail('NON_OWNER_DEVICE_DENIED', 403,
+               f'Device #{primary_id} does not have an active verified Owner assignment')
+
+    raw_additional = changes.get('additional_owner_device_ids')
+    if raw_additional is None:
+        raw_additional = []
+    if not isinstance(raw_additional, list):
+        c.fail('INVALID_INPUT', 400, 'additional_owner_device_ids must be a list')
+
+    additional_ids: list[int] = []
+    if mode == 'single':
+        if len(raw_additional) > 0:
+            c.fail('INVALID_SINGLE_MODE', 400,
+                   'Single Owner Device mode cannot include additional_owner_device_ids')
+    else:
+        seen = {primary_id}
+        for item in raw_additional:
+            did = number(item)
+            if did in seen:
+                continue
+            dev_row = db.execute(select(
+                devices.c.device_id, devices.c.status, devices.c.revoked_at, devices.c.activation_claimed_at
+            ).where(
+                devices.c.tenant_id == tid,
+                devices.c.branch_id == bid,
+                devices.c.device_id == did,
+            ).with_for_update()).mappings().first()
+            if (dev_row is None or dev_row['status'] != 'active'
+                    or dev_row['revoked_at'] is not None
+                    or dev_row['activation_claimed_at'] is None):
+                c.fail('INVALID_OWNER_DEVICE', 409,
+                       f'Device #{did} is not an active claimed device in this branch')
+            if did not in owner_eligible:
+                c.fail('NON_OWNER_DEVICE_DENIED', 403,
+                       f'Device #{did} is not an active Owner device (non-Owner staff devices cannot be authorized)')
+            additional_ids.append(did)
+            seen.add(did)
+        additional_ids.sort()
+
+    # Validate total authorized owner devices against active branch license device_limit.
+    lic = db.execute(select(licenses.c.license_id, licenses.c.plan_id).where(
+        licenses.c.tenant_id == tid,
+        licenses.c.branch_id == bid,
+        licenses.c.status == 'active',
+    ).order_by(licenses.c.license_id.desc()).limit(1).with_for_update()).mappings().first()
+    if lic is not None:
+        plan_row = db.execute(select(plans.c.device_limit, plans.c.plan_name).where(
+            plans.c.plan_id == lic['plan_id'],
+            plans.c.status == 'active',
+        )).mappings().first()
+        if plan_row is not None and (1 + len(additional_ids)) > int(plan_row['device_limit']):
+            c.fail('DEVICE_LIMIT_EXCEEDED', 409,
+                   f"Authorized Owner devices exceed {plan_row['plan_name']} plan limit ({plan_row['device_limit']})")
+
+    return {
+        'tenant_id': tid,
+        'branch_id': bid,
+        'before': {
+            'mode': current['mode'],
+            'primary_owner_device_id': current['primary_owner_device_id'],
+            'additional_owner_device_ids': current['additional_owner_device_ids'],
+            'revision': current_rev,
+        },
+        'normalized': {
+            'mode': mode,
+            'primary_owner_device_id': primary_id,
+            'additional_owner_device_ids': additional_ids,
+        },
+    }
+
+
+def prepare_owner_device_policy(db, body: dict) -> dict:
+    if body.get('operation') != 'update':
+        c.fail('OPERATION_UNSUPPORTED', 400, 'Owner device policy only supports update')
+    reason = body.get('reason', '')
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 300:
+        c.fail('REASON_REQUIRED', 400, 'A change reason of at most 300 characters is required')
+    target = str(body.get('target_id') or '')
+    expected = body.get('expected_revision')
+    if not expected or not isinstance(expected, str):
+        c.fail('STALE_REVISION', 409, 'expected_revision is required; refresh before saving')
+    checked = _validate_owner_device_policy_changes(db, target, body.get('changes'), expected)
+    return {
+        'resource': 'owner-device-policy',
+        'operation': 'update',
+        'target_id': str(checked['branch_id']),
+        'expected_revision': expected,
+        'reason': reason.strip(),
+        'before': checked['before'],
+        'changes': checked['normalized'],
+    }
+
+
+def execute_owner_device_policy(db, change: dict, *, actor_label: str = 'platform_admin') -> dict:
+    from app.modules.devices.service import _upsert_ops_branch_setting, _write_org_audit
+    target = str(change['target_id'])
+    expected = change.get('expected_revision')
+    checked = _validate_owner_device_policy_changes(db, target, change['changes'], expected)
+    tid, bid = checked['tenant_id'], checked['branch_id']
+    norm = checked['normalized']
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    value_dict = {
+        'device_id': norm['primary_owner_device_id'],
+        'mode': norm['mode'],
+        'additional_owner_device_ids': norm['additional_owner_device_ids'],
+        'updated_by': actor_label,
+        'updated_at_ms': now_ms,
+        'reason': str(change.get('reason') or 'Platform Admin policy update')[:240],
+    }
+    scope = {'tid': tid, 'bid': bid, 'uid': None, 'did': norm['primary_owner_device_id']}
+    _upsert_ops_branch_setting(db, scope, 'security.owner_device_id', value_dict, now_ms)
+    bump(db, 'owner-device-policy', str(bid))
+    _write_org_audit(db, scope, 'OWNER_POLICY_UPDATED', 'success', norm['mode'].upper())
+    return {
+        'resource': 'owner-device-policy',
+        'target_id': str(bid),
+        'record': get_owner_device_policy(db, bid),
+    }

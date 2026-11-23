@@ -446,3 +446,63 @@ def rotate(db, actor, target):
 @authenticated()
 def effective_permissions(db, actor):
     return m.effective_permissions(db, request.args)
+
+
+@blueprint.get('/branches/<int:branch_id>/owner-device-policy')
+@authenticated()
+def get_branch_owner_device_policy(db, actor, branch_id):
+    return m.get_owner_device_policy(db, branch_id)
+
+
+@blueprint.post('/branches/<int:branch_id>/owner-device-policy/challenge')
+@authenticated(mobile=True)
+def branch_owner_device_policy_challenge(db, actor, branch_id):
+    payload = body()
+    prepared = m.prepare_owner_device_policy(db, {
+        'resource': 'owner-device-policy',
+        'operation': 'update',
+        'target_id': str(branch_id),
+        'expected_revision': payload.get('expected_revision'),
+        'changes': payload.get('changes'),
+        'reason': payload.get('reason'),
+    })
+    binding = {
+        'branch_id': str(branch_id),
+        'expected_revision': prepared['expected_revision'],
+        'changes': prepared['changes'],
+        'reason': prepared['reason'],
+    }
+    return s.challenge(
+        db, actor['installation_id'], actor['session_id'],
+        'owner-device-policy.update', str(branch_id),
+        binding, f'/branches/{branch_id}/owner-device-policy',
+    )
+
+
+@blueprint.post('/branches/<int:branch_id>/owner-device-policy')
+@authenticated(mobile=True)
+def update_branch_owner_device_policy(db, actor, branch_id):
+    payload = body()
+    prepared = m.prepare_owner_device_policy(db, {
+        'resource': 'owner-device-policy',
+        'operation': 'update',
+        'target_id': str(branch_id),
+        'expected_revision': payload.get('expected_revision'),
+        'changes': payload.get('changes'),
+        'reason': payload.get('reason'),
+    })
+    binding = {
+        'branch_id': str(branch_id),
+        'expected_revision': prepared['expected_revision'],
+        'changes': prepared['changes'],
+        'reason': prepared['reason'],
+    }
+    s.proof(
+        db, payload, actor['installation_id'], actor['session_id'],
+        'owner-device-policy.update', str(branch_id), binding,
+    )
+    result = m.execute_owner_device_policy(
+        db, prepared, actor_label=f"platform_admin:{actor['installation_id']}",
+    )
+    s.audit(db, 'branch.owner_device_policy.update', str(branch_id), 'completed', actor)
+    return result['record']

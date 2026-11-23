@@ -407,14 +407,15 @@ def get_status(session: dict):
             "did":session["device_id"],"tid":session["tenant_id"],
             "bid":session["branch_id"]
         }).mappings().first()
-        owner_device_id = None
+        owner_policy = None
         if row is not None:
-            from app.modules.devices.system_sync import resolve_owner_device_id
-            owner_device_id = resolve_owner_device_id(db, {
+            from app.modules.devices.system_sync import resolve_owner_device_policy
+            owner_policy = resolve_owner_device_policy(db, {
                 "tid": row["tenant_id"],
                 "bid": row["branch_id"],
                 "did": row["device_id"],
             })
+        owner_device_id = owner_policy["primary_owner_device_id"] if owner_policy else None
     if row is None or row["activation_claimed_at"] is None:
         raise ApiError(403, "ACTIVATION_REQUIRED", "Device not activated")
     actor = dict(row)
@@ -432,6 +433,7 @@ def get_status(session: dict):
     if (type(user_id) is int and user_id > 0 and
             role_code in {"owner", "manager", "senior_employee", "employee"}):
         current_user = {"user_id": user_id, "role_code": role_code}
+    authorized_ids = owner_policy["authorized_owner_device_ids"] if owner_policy else []
     result = {
         "activated":True,"device_id":actor["device_id"],
         "tenant_id":actor["tenant_id"],"branch_id":actor["branch_id"],
@@ -439,10 +441,10 @@ def get_status(session: dict):
         "branch_code":actor["branch_code"],"business_type":actor["business_type"],
         "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
         "owner_device_id": owner_device_id,
+        "owner_device_policy": owner_policy,
         "is_owner_device": bool(
             role_code == "owner"
-            and owner_device_id is not None
-            and owner_device_id == actor["device_id"]
+            and actor["device_id"] in authorized_ids
         ),
         "installation_key_revision":hashlib.sha256(
             b"kallah-install-key-revision-v1:" + bytes(actor["install_key_digest"])
@@ -861,14 +863,14 @@ def _record_ops_work_item(
 
 def _require_designated_owner_device(db, session: dict, feature_candidates: tuple[str, ...]):
     from app.core.business_access import load_business_policy
-    from app.modules.devices.system_sync import resolve_owner_device_id
+    from app.modules.devices.system_sync import resolve_owner_device_policy
 
     scope, plan, decisions = load_business_policy(db, session)
     role_code = str(session.get("role_code") or "").strip().lower()
     if role_code != "owner":
         _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "OWNER_ROLE_REQUIRED")
         raise ApiError(403, "OWNER_DEVICE_REQUIRED",
-                       "Only the designated Owner device can perform this operation")
+                       "Only an authorized Owner device can perform this operation")
     # Confirm active owner assignment in DB (never trust token role alone).
     now = _utc_now()
     owner_assign = db.execute(text("""
@@ -882,7 +884,9 @@ def _require_designated_owner_device(db, session: dict, feature_candidates: tupl
         _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "OWNER_ASSIGNMENT_INACTIVE")
         raise ApiError(403, "OWNER_DEVICE_REQUIRED", "Active Owner branch assignment required")
 
-    owner_device_id = resolve_owner_device_id(db, scope)
+    owner_policy = resolve_owner_device_policy(db, scope)
+    owner_device_id = owner_policy["primary_owner_device_id"]
+    authorized_ids = owner_policy["authorized_owner_device_ids"]
     if owner_device_id is None:
         # First verified active owner device claims explicit designation safely.
         now_ms = _now_ms()
@@ -890,29 +894,45 @@ def _require_designated_owner_device(db, session: dict, feature_candidates: tupl
         if sa_inspect(db).has_table("ops_branch_settings"):
             _upsert_ops_branch_setting(db, scope, "security.owner_device_id", {
                 "device_id": scope["did"],
+                "mode": "single",
+                "additional_owner_device_ids": [],
                 "designated_by_user_id": scope["uid"],
                 "designated_at_ms": now_ms,
             }, now_ms)
         owner_device_id = scope["did"]
-    if owner_device_id != scope["did"]:
-        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "SECONDARY_OWNER_DEVICE")
+        authorized_ids = [scope["did"]]
+        owner_policy["primary_owner_device_id"] = owner_device_id
+        owner_policy["authorized_owner_device_ids"] = authorized_ids
+    if scope["did"] not in authorized_ids:
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "UNAUTHORIZED_OWNER_DEVICE")
         raise ApiError(
             403, "OWNER_DEVICE_REQUIRED",
-            "Only the designated primary Owner device can manage branch devices and permissions",
+            "Only an authorized Owner device can manage branch devices and permissions",
         )
 
-    # Check canonical feature permission if registered in org_features.
+    # Check canonical feature permission (never fall back to read-only admin.view for writes).
     matched_any = False
     for code in feature_candidates:
         dec = decisions.get(code)
         if dec is not None:
             matched_any = True
             if dec.allowed:
-                return scope, plan, decisions, owner_device_id
+                return scope, plan, decisions, owner_policy
     if matched_any:
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "FEATURE_DENIED")
         raise ApiError(403, "FEATURE_DENIED",
                        "Required administration permission is not enabled for this branch")
-    return scope, plan, decisions, owner_device_id
+    # If canonical 3-part admin.* features exist in this catalog, a missing
+    # canonical write feature must fail closed rather than silently succeeding.
+    has_canonical_admin = any(
+        isinstance(k, str) and k.startswith("admin.") and k.count(".") == 2
+        for k in decisions.keys()
+    )
+    if has_canonical_admin:
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "FEATURE_UNGRANTED")
+        raise ApiError(403, "FEATURE_DENIED",
+                       "Required canonical administration permission is not granted")
+    return scope, plan, decisions, owner_policy
 
 
 def _load_device_assignments_map(db, scope) -> dict[str, int]:
@@ -1011,7 +1031,7 @@ def owner_enroll_device(session: dict, body: dict) -> dict:
     with engine.begin() as db:
         scope, plan, _, _ = _require_designated_owner_device(
             db, session,
-            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+            ("admin.license_devices.device_reassignment_request", "admin.manage"),
         )
         lic = db.execute(text(f"""
             SELECT l.license_id, l.plan_id, l.status, l.valid_from, l.valid_until,
@@ -1166,13 +1186,13 @@ def owner_assign_device(session: dict, target_device_id: int, body: dict) -> dic
     now = _utc_now()
     now_ms = _now_ms()
     with engine.begin() as db:
-        scope, _, _, owner_device_id = _require_designated_owner_device(
+        scope, _, _, owner_policy = _require_designated_owner_device(
             db, session,
-            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+            ("admin.license_devices.device_reassignment_request", "admin.manage"),
         )
-        if target_device_id == owner_device_id:
+        if target_device_id in owner_policy["authorized_owner_device_ids"]:
             raise ApiError(409, "OWNER_DEVICE_PROTECTED",
-                           "Cannot reassign the designated primary Owner device locally")
+                           "Cannot reassign an authorized Owner device locally; remove Owner authorization in Admin first")
         target = db.execute(text("""
             SELECT device_id, device_label, status, revoked_at
             FROM org_devices
@@ -1242,13 +1262,13 @@ def owner_revoke_device(session: dict, target_device_id: int, body: dict) -> dic
     now = _utc_now()
     now_ms = _now_ms()
     with engine.begin() as db:
-        scope, _, _, owner_device_id = _require_designated_owner_device(
+        scope, _, _, owner_policy = _require_designated_owner_device(
             db, session,
-            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+            ("admin.license_devices.device_reassignment_request", "admin.manage"),
         )
-        if target_device_id == owner_device_id:
+        if target_device_id in owner_policy["authorized_owner_device_ids"]:
             raise ApiError(409, "OWNER_DEVICE_PROTECTED",
-                           "Cannot revoke the designated primary Owner device locally")
+                           "Cannot revoke an authorized Owner device locally; remove Owner authorization in Admin first")
         target = db.execute(text("""
             SELECT device_id, device_label, status, revoked_at
             FROM org_devices
@@ -1306,7 +1326,7 @@ def owner_rotate_license(session: dict, body: dict) -> dict:
     with engine.begin() as db:
         scope, _, _, _ = _require_designated_owner_device(
             db, session,
-            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+            ("admin.license_devices.device_reassignment_request", "admin.manage"),
         )
         lic = db.execute(text(f"""
             SELECT license_id, status, valid_until
@@ -1462,7 +1482,7 @@ def owner_update_permissions(session: dict, body: dict) -> dict:
     with engine.begin() as db:
         scope, plan, _, _ = _require_designated_owner_device(
             db, session,
-            ("admin.access_security.function_permission_policy", "admin.manage", "admin.view"),
+            ("admin.access_security.function_permission_policy", "admin.manage"),
         )
         if target_user_id > 0:
             member = db.execute(text("""
@@ -1577,12 +1597,50 @@ def put_branch_settings(session: dict, body: dict) -> dict:
         raise ApiError(400, "INVALID_INPUT", "value must be a JSON object")
 
     engine = get_engine()
+    now = _utc_now()
     now_ms = _now_ms()
+    setting_feature_map = {
+        "admin.business.tax_defaults": ("admin.business_settings.tax_defaults", "admin.manage"),
+        "admin.business.financial_period": ("admin.business_settings.financial_period", "admin.manage"),
+        "admin.business.invoice_numbering": ("admin.business_settings.invoice_numbering", "admin.manage"),
+        "admin.business.receipt_template": ("admin.business_settings.receipt_template", "admin.manage"),
+        "admin.business.locale_defaults": ("admin.business_settings.settings_validation", "admin.manage"),
+        "admin.security.session_policy": ("admin.access_security.session_timeout_policy", "admin.manage"),
+    }
     with engine.begin() as db:
         scope, _, decisions = load_business_policy(db, session)
         role_code = str(session.get("role_code") or "").strip().lower()
         if role_code not in ("owner", "manager"):
+            _write_org_audit(db, scope, "UPDATE_BRANCH_SETTINGS", "denied", "ROLE_DENIED")
             raise ApiError(403, "ROLE_DENIED", "Owner or Manager role required to update branch settings")
+        assign = db.execute(text("""
+            SELECT role_code FROM org_user_branches
+            WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid
+              AND status='active' AND role_code IN ('owner','manager')
+              AND access_from<=:now AND (access_until IS NULL OR access_until>:now)
+            LIMIT 1
+        """), {**scope, "now": now}).first()
+        if assign is None:
+            _write_org_audit(db, scope, "UPDATE_BRANCH_SETTINGS", "denied", "ASSIGNMENT_INACTIVE")
+            raise ApiError(403, "ROLE_DENIED", "Active Owner or Manager branch assignment required")
+        candidates = setting_feature_map.get(setting_code, ("admin.manage",))
+        matched_any = False
+        allowed_write = False
+        for code in candidates:
+            dec = decisions.get(code)
+            if dec is not None:
+                matched_any = True
+                if dec.allowed:
+                    allowed_write = True
+                    break
+        has_canonical_admin = any(
+            isinstance(k, str) and k.startswith("admin.") and k.count(".") == 2
+            for k in decisions.keys()
+        )
+        if (matched_any and not allowed_write) or (not matched_any and has_canonical_admin):
+            _write_org_audit(db, scope, "UPDATE_BRANCH_SETTINGS", "denied", "FEATURE_DENIED")
+            raise ApiError(403, "FEATURE_DENIED",
+                           f"Write permission required for {setting_code}")
         record_uid, cfg_ver = _upsert_ops_branch_setting(db, scope, setting_code, value, now_ms)
         # Also mirror into Business Sync v2 change log when v2 schema is installed
         # so counterpart devices using v2 pull receive the exact same revision.
@@ -1618,7 +1676,7 @@ def owner_create_work_item(session: dict, body: dict) -> dict:
     with get_engine().begin() as db:
         scope, _, _, _ = _require_designated_owner_device(
             db, session,
-            ("admin.system_maintenance.safe_cache_cleanup", "admin.manage", "admin.view"),
+            ("admin.system_maintenance.safe_cache_cleanup", "admin.manage"),
         )
         work_uid = _record_ops_work_item(
             db, scope, source_kind=source_kind, source_uid=source_uid,

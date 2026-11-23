@@ -1,4 +1,4 @@
-﻿"""Normal Customer synchronization, real policy/rows/events; synthetic DB only."""
+"""Normal Customer synchronization, real policy/rows/events; synthetic DB only."""
 import base64
 import json
 import os
@@ -39,6 +39,8 @@ class OperationalSyncTests(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
         dev_engine.start(); self.addCleanup(dev_engine.stop)
+        ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
+        ss_engine.start(); self.addCleanup(ss_engine.stop)
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
@@ -335,6 +337,8 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
         dev_engine.start(); self.addCleanup(dev_engine.stop)
+        ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
+        ss_engine.start(); self.addCleanup(ss_engine.stop)
 
     def test_v2_capabilities_commands_changes_checkpoints_and_signed_snapshot(self):
         import hashlib
@@ -676,6 +680,8 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
         dev_engine.start(); self.addCleanup(dev_engine.stop)
+        ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
+        ss_engine.start(); self.addCleanup(ss_engine.stop)
         orig_auth = __import__('app.modules.auth.service', fromlist=['authenticate_access_token']).authenticate_access_token
 
         def _fake_auth(token):
@@ -688,6 +694,11 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
                 return {
                     'session_id': 'sess-sec-owner', 'tenant_id': 7, 'branch_id': 11,
                     'user_id': 31, 'device_id': 22, 'role_code': 'owner',
+                }
+            if token == 'owner-2':
+                return {
+                    'session_id': 'owner-sess-2', 'tenant_id': 7, 'branch_id': 11,
+                    'user_id': 31, 'device_id': 23, 'role_code': 'owner',
                 }
             return orig_auth(token)
 
@@ -898,3 +909,155 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         snap_kinds = {i['aggregate_kind'] for i in sd['items']}
         self.assertIn('branch_settings', snap_kinds)
         self.assertIn('work_items', snap_kinds)
+
+    def test_single_and_multiple_owner_device_policy(self):
+        from datetime import timedelta
+        from app.modules.platform_admin import management as pm
+        from app.modules.platform_admin import tables as pt
+        from app.core.errors import ApiError
+
+        # Provision a second active claimed Owner device #23 (simulating Windows Owner device #2019).
+        # Revoke fixture secondary-owner session on device 22 so device 22 is strictly Senior Employee.
+        owner2_inst = str(uuid4())
+        with self.engine.begin() as db:
+            pt.metadata.create_all(db)
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS org_modules (
+                    module_id INTEGER PRIMARY KEY, module_code TEXT NOT NULL,
+                    module_key TEXT NOT NULL, module_title TEXT NOT NULL,
+                    feature_group TEXT, group_key TEXT, icon_key TEXT,
+                    display_order INTEGER DEFAULT 1, status TEXT DEFAULT 'active'
+                )
+            """))
+            fcols = {r[1] for r in db.execute(text("PRAGMA table_info(org_features)")).all()}
+            if 'module_id' not in fcols:
+                db.execute(text("ALTER TABLE org_features ADD COLUMN module_id INTEGER"))
+            db.execute(text("""
+                INSERT OR IGNORE INTO org_modules
+                (module_id, module_code, module_key, module_title, feature_group, group_key, icon_key, display_order, status)
+                VALUES (1, 'admin', 'administration', 'Administration', 'Admin', 'BUSINESS MANAGEMENT', 'admin_panel_settings', 14, 'active')
+            """))
+            db.execute(text("UPDATE org_features SET module_id=1, feature_group='Admin'"))
+            db.execute(text("UPDATE org_plans SET status='active'"))
+            tcols = {r[1] for r in db.execute(text("PRAGMA table_info(org_tenants)")).all()}
+            for col_name, col_def in (
+                ('tenant_code', "TEXT DEFAULT 'T007'"),
+                ('business_type', "TEXT DEFAULT 'retail'"),
+                ('branch_code', "TEXT DEFAULT 'BR11'"),
+                ('branch_name', "TEXT DEFAULT 'Main Branch'"),
+                ('timezone_name', "TEXT DEFAULT 'Asia/Kolkata'"),
+                ('created_at', "TEXT DEFAULT '2020-01-01'"),
+                ('updated_at', "TEXT DEFAULT '2020-01-01'"),
+                ('sync_revision', "INTEGER DEFAULT 0"),
+            ):
+                if col_name not in tcols:
+                    db.execute(text(f"ALTER TABLE org_tenants ADD COLUMN {col_name} {col_def}"))
+            lic_id = db.execute(text("SELECT license_id FROM org_licenses WHERE branch_id=11 LIMIT 1")).scalar_one()
+            db.execute(text("UPDATE org_auth_sessions SET revoked_at='2020-01-02' WHERE session_id='sess-sec-owner'"))
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01 00:00:00' WHERE branch_id=11"))
+            db.execute(text("""
+                INSERT INTO org_devices
+                (device_id, tenant_id, branch_id, license_id, platform, device_label,
+                 status, activation_claimed_at, installation_instance_id)
+                VALUES (23, 7, 11, :lid, 'windows', 'Owner Windows PC',
+                        'active', '2020-01-01', :inst)
+            """), {"lid": lic_id, "inst": owner2_inst})
+            db.execute(text("""
+                INSERT INTO org_auth_sessions
+                (session_id, tenant_id, branch_id, user_id, device_id,
+                 revoked_at, refresh_expires_at, session_expires_at)
+                VALUES ('owner-sess-2', 7, 11, 31, 23, NULL, '2099-01-01', '2099-01-01')
+            """))
+
+        owner2_headers = {'Authorization': 'Bearer owner-2'}
+
+        orig_utc = __import__('app.modules.devices.system_sync', fromlist=['_utc'])._utc
+        def _sqlite_utc(v):
+            if isinstance(v, str):
+                return datetime.fromisoformat(v.replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+            return orig_utc(v)
+        utc_patch = patch('app.modules.devices.system_sync._utc', side_effect=_sqlite_utc)
+        utc_patch.start(); self.addCleanup(utc_patch.stop)
+
+        # 1. Default Single mode: #21 is Primary Owner; #23 is DENIED Owner actions!
+        sync2_single = self.client.get('/api/v1/devices/system-sync?app_version=1.0.0', headers=owner2_headers)
+        self.assertEqual(sync2_single.status_code, 200, sync2_single.json)
+        self.assertFalse(sync2_single.json['data']['is_owner_device'])
+        self.assertEqual(sync2_single.json['data']['owner_device_policy']['mode'], 'single')
+        self.assertEqual(sync2_single.json['data']['owner_device_policy']['authorized_owner_device_ids'], [21])
+        rev_single = sync2_single.json['data']['catalog_revision']
+
+        denied_single = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Secondary owner should fail in single mode',
+        }, headers=owner2_headers)
+        self.assertEqual(denied_single.status_code, 403, denied_single.json)
+        self.assertEqual(denied_single.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+        # 2. Platform Admin rejects adding non-Owner staff device #22 to additional_owner_device_ids!
+        with self.engine.begin() as db:
+            pol = pm.get_owner_device_policy(db, 11)
+            self.assertEqual(pol['mode'], 'single')
+            self.assertEqual(pol['primary_owner_device_id'], 21)
+            rev = pol['revision']
+            with self.assertRaises(ApiError) as cm:
+                pm.prepare_owner_device_policy(db, {
+                    'resource': 'owner-device-policy', 'operation': 'update',
+                    'target_id': '11', 'expected_revision': rev,
+                    'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [22]},
+                    'reason': 'Try authorizing non-owner staff device',
+                })
+            self.assertEqual(cm.exception.code, 'NON_OWNER_DEVICE_DENIED')
+
+            # Reject stale revision
+            with self.assertRaises(ApiError) as cm_stale:
+                pm.prepare_owner_device_policy(db, {
+                    'resource': 'owner-device-policy', 'operation': 'update',
+                    'target_id': '11', 'expected_revision': 'stale-rev',
+                    'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [23]},
+                    'reason': 'Stale revision check',
+                })
+            self.assertEqual(cm_stale.exception.code, 'STALE_REVISION')
+
+            # 3. Platform Admin switches branch to Multiple mode approving #23 alongside #21!
+            prepared = pm.prepare_owner_device_policy(db, {
+                'resource': 'owner-device-policy', 'operation': 'update',
+                'target_id': '11', 'expected_revision': rev,
+                'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [23]},
+                'reason': 'Approve Windows Owner PC #23',
+            })
+            applied = pm.execute_owner_device_policy(db, prepared, actor_label='platform_admin:test')
+            self.assertEqual(applied['record']['mode'], 'multiple')
+            self.assertEqual(applied['record']['authorized_owner_device_ids'], [21, 23])
+
+        # 4. System Sync revision advances and #23 is now authorized!
+        sync2_multi = self.client.get('/api/v1/devices/system-sync?app_version=1.0.0', headers=owner2_headers)
+        self.assertEqual(sync2_multi.status_code, 200, sync2_multi.json)
+        self.assertTrue(sync2_multi.json['data']['is_owner_device'])
+        self.assertEqual(sync2_multi.json['data']['owner_device_policy']['mode'], 'multiple')
+        self.assertEqual(sync2_multi.json['data']['owner_device_policy']['authorized_owner_device_ids'], [21, 23])
+        self.assertNotEqual(sync2_multi.json['data']['catalog_revision'], rev_single)
+
+        allowed_multi = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Approved additional owner device works',
+        }, headers=owner2_headers)
+        self.assertEqual(allowed_multi.status_code, 200, allowed_multi.json)
+
+        # 5. Platform Admin switches back to Single mode -> #23 immediately loses Owner authority!
+        with self.engine.begin() as db:
+            pol2 = pm.get_owner_device_policy(db, 11)
+            prep_back = pm.prepare_owner_device_policy(db, {
+                'resource': 'owner-device-policy', 'operation': 'update',
+                'target_id': '11', 'expected_revision': pol2['revision'],
+                'changes': {'mode': 'single', 'primary_owner_device_id': 21, 'additional_owner_device_ids': []},
+                'reason': 'Revert to single owner mode',
+            })
+            pm.execute_owner_device_policy(db, prep_back, actor_label='platform_admin:test')
+
+        denied_again = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Should be denied after removal',
+        }, headers=owner2_headers)
+        self.assertEqual(denied_again.status_code, 403, denied_again.json)
+        self.assertEqual(denied_again.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
