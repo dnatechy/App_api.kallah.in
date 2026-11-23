@@ -331,3 +331,25 @@ Activation already returns the authenticated user's top-level `user_id` and `rol
 
 **Deployment requirements:**
 - Zero new SQL migrations required. Pull `Publish` on Hosting and restart Passenger before live testing.
+
+### 2026-11-23 — Inventory & Stock Bi-Directional Business Sync v2 Adapters (Publish)
+
+**Problem / Goal:**
+- Enable bi-directional Device A -> Hosting API -> Hosting MariaDB -> Device B synchronization for all 8 Inventory & Stock aggregate domains alongside `inventory.stock_policy` branch settings and `work_items` adjustment reviews, strictly enforcing canonical 3-part `inventory.<submodule>.<function>` permissions and existing MariaDB schema constraints.
+
+**What changed (existing files only; zero new files, folders, tables, or migrations):**
+- `app/modules/devices/system_sync.py`: Added `"inventory.stock_policy"` to `REPLICABLE_BRANCH_SETTING_KEYS`.
+- `app/modules/sync/service.py`:
+  - Added all 8 `V2_INVENTORY_DOMAINS` (`inv_unit`, `inv_category`, `inv_product`, `inv_branch_item`, `inv_stock_movement`, `inv_unit_conversion`, `inv_stock_reservation`, `inv_stock_cost`) to `V2_ENABLED_DOMAINS` and `V2_PAGE_DOMAINS` (`inventory`, `sales`, `orders`, `purchase`, `returns`, `dashboard`).
+  - Updated `_v2_enabled_domains_for_policy(decisions, db)` to advertise each Inventory domain only when Inventory access is allowed AND the corresponding Hosting tables exist.
+  - Added `_v2_authorize_inventory_command()` enforcing strict fail-closed canonical 3-part `inventory.*` authorization with legacy catalog fallback when 3-part keys are absent.
+  - Added transactional MariaDB adapters `_v2_apply_inv_unit`, `_v2_apply_inv_category` (cycle-safe parent walk), `_v2_apply_inv_product` (`UNCATEGORIZED` default category handling + barcode uniqueness conflict), `_v2_apply_inv_branch_item` (exact paise/milli decimal conversion + `inv_stock_balances` initialization), `_v2_apply_inv_stock_movement` (one-time `OPENING` check, `expected_balance_milli` stale-count conflict check, atomic `ops_documents` + `ops_document_items` + `inv_stock_movements` + `inv_stock_balances` update), `_v2_apply_inv_unit_conversion`, `_v2_apply_inv_stock_reservation`, and `_v2_apply_inv_stock_cost`.
+  - Wired all 8 Inventory domains into `v2_commands` dispatch and topological-order Ed25519-signed `v2_snapshot` emission (preserving `ops_documents.client_created_ms` timestamps).
+- `.ai/tests/test_operational_sync.py`: Added `InventorySyncV2Tests` verifying capabilities, all 8 domains Device A -> MariaDB -> Device B changes/checkpoints/signed snapshot, cycle rejection, duplicate barcode conflict, duplicate `OPENING` conflict, stale `expected_balance_milli` conflict, unauthorized staff rejection, and immediate 403 block on disabled device.
+
+**Checks run:**
+- `python -m py_compile app/modules/sync/service.py app/modules/devices/system_sync.py`: exit 0.
+- `unittest` (`test_device_system_sync`, `test_feature_policy`, `SyncV2AndDeviceCommandTests`, `OwnerAdministrationAndSyncV2Tests`, `InventorySyncV2Tests`): **35/35 PASS**.
+
+**Deployment requirements:**
+- Zero new SQL migrations required (reuses existing Hosting tables). Pull `Publish` on Hosting and restart Passenger before live multi-device UAT.

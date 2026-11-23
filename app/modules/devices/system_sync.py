@@ -202,6 +202,7 @@ REPLICABLE_BRANCH_SETTING_KEYS = frozenset({
     "admin.business.receipt_template",
     "admin.business.locale_defaults",
     "admin.security.session_policy",
+    "inventory.stock_policy",
 })
 
 

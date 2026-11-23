@@ -1061,3 +1061,466 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         }, headers=owner2_headers)
         self.assertEqual(denied_again.status_code, 403, denied_again.json)
         self.assertEqual(denied_again.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+
+class InventorySyncV2Tests(unittest.TestCase):
+    """End-to-end bi-directional Inventory Sync v2 tests (Device A -> API -> MariaDB -> Device B)."""
+
+    def setUp(self):
+        from sqlalchemy import inspect
+        self.base = fixture.CustomerWorkflowTests()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.client = self.base.client
+        self.engine = self.base.engine
+        self.inst_a = str(uuid4())
+        self.inst_b = str(uuid4())
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
+            cols = {c['name'] for c in inspect(db).get_columns('org_tenants')}
+            if 'replica_epoch' not in cols:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_epoch TEXT"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_floor_seq INTEGER DEFAULT 0"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_head_seq INTEGER DEFAULT 0"))
+            dcols = {c['name'] for c in inspect(db).get_columns('org_devices')}
+            for col, ddl in [
+                ('installation_instance_id', 'TEXT'),
+                ('platform', "TEXT DEFAULT 'android'"),
+                ('device_label', "TEXT DEFAULT 'POS Device'"),
+            ]:
+                if col not in dcols:
+                    db.execute(text(f"ALTER TABLE org_devices ADD COLUMN {col} {ddl}"))
+            lic_row = db.execute(text(
+                "SELECT license_id, plan_id FROM org_licenses WHERE branch_id=11 LIMIT 1"
+            )).mappings().one()
+            lid, pid = int(lic_row['license_id']), int(lic_row['plan_id'])
+            db.execute(text(
+                "UPDATE org_devices SET installation_instance_id=:inst, device_label='Device A' WHERE device_id=21"
+            ), {'inst': self.inst_a})
+            # Device B (staff/manager in same branch)
+            db.execute(text(
+                "INSERT OR IGNORE INTO org_users(user_id,tenant_id,email,status,locked_until) "
+                "VALUES(32,7,'staff32@test.local','active',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_user_branches(tenant_id,branch_id,user_id,role_code,status,access_from,access_until) "
+                "VALUES(7,11,32,'employee','active','2020-01-01',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform,device_label,status,activation_claimed_at,installation_instance_id) "
+                "VALUES(22,7,11,:lid,'android','Device B','active','2020-01-01',:inst)"
+            ), {'lid': lid, 'inst': self.inst_b})
+            db.execute(text(
+                "INSERT INTO org_auth_sessions(session_id,tenant_id,branch_id,user_id,device_id,revoked_at,refresh_expires_at,session_expires_at) "
+                "VALUES('sess-inv-b',7,11,32,22,NULL,'2099-01-01','2099-01-01')"
+            ))
+            # Seed canonical 3-part Inventory features for Owner (plus read grant for Employee)
+            inv_features = [
+                (8001, 'inventory.overview.open'),
+                (8002, 'inventory.products.list_products'),
+                (8003, 'inventory.products.create_product'),
+                (8004, 'inventory.products.selling_price'),
+                (8005, 'inventory.products.cost_price'),
+                (8006, 'inventory.products.product_lifecycle'),
+                (8007, 'inventory.categories_units.list_categories'),
+                (8008, 'inventory.categories_units.list_units'),
+                (8009, 'inventory.categories_units.unit_conversion'),
+                (8010, 'inventory.stock_balance.open'),
+                (8011, 'inventory.stock_balance.reserved_available_quantity'),
+                (8012, 'inventory.count_adjust.post_adjustment'),
+                (8013, 'inventory.count_adjust.concurrency_and_permission_review'),
+                (8014, 'inventory.stock_ledger.recent_movements'),
+                (8015, 'inventory.stock_ledger.record_purchase_receipt'),
+                (8016, 'inventory.stock_ledger.idempotent_posting'),
+                (8017, 'inventory.reorder_alerts.low_stock_summary'),
+            ]
+            for fid, fcode in inv_features:
+                db.execute(text(
+                    "INSERT OR IGNORE INTO org_features(feature_id,feature_code,feature_group,status,min_plan_level,is_system_owner_only) "
+                    "VALUES(:fid,:code,'Inventory','active',1,0)"
+                ), {'fid': fid, 'code': fcode})
+                db.execute(text(
+                    "INSERT OR IGNORE INTO org_plan_entitlements(plan_id,feature_id,is_enabled) VALUES(:pid,:fid,1)"
+                ), {'pid': pid, 'fid': fid})
+            # Grant Device B employee read-only inventory.overview.open (no write grants!)
+            db.execute(text(
+                "INSERT INTO org_tenant_role_permissions VALUES(7,11,32,'employee',8001,1)"
+            ))
+            # Create Hosting v2 + Inventory tables matching live MariaDB schema
+            for tbl in (
+                'inv_stock_cost_entries', 'inv_stock_reservations', 'mst_unit_conversions',
+                'inv_stock_balances', 'inv_stock_movements', 'ops_document_items',
+                'ops_documents', 'mst_branch_products', 'mst_products',
+                'mst_categories', 'mst_units',
+            ):
+                db.execute(text(f"DROP TABLE IF EXISTS {tbl}"))
+            for ddl in [
+                """CREATE TABLE IF NOT EXISTS syn_replica_identity (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, entity_kind TEXT NOT NULL,
+                    entity_uid TEXT NOT NULL, host_key TEXT,
+                    server_revision INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS syn_replica_checkpoints (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    stream_key TEXT NOT NULL, filter_version INTEGER NOT NULL,
+                    epoch TEXT NOT NULL, applied_seq INTEGER NOT NULL,
+                    snapshot_uid TEXT, confirmed_ms INTEGER,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_replica_log (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    local_seq INTEGER NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, actor_uid TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL, base_revision INTEGER NOT NULL,
+                    result_revision INTEGER, result_code TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, change_seq INTEGER,
+                    event_body TEXT, processed_ms INTEGER NOT NULL,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_revision_audit (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, rev_no INTEGER NOT NULL,
+                    actor_uid TEXT NOT NULL, device_ref TEXT NOT NULL,
+                    operation_uid TEXT NOT NULL, event_ms INTEGER NOT NULL,
+                    before_patch TEXT, after_patch TEXT,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_work_items (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, source_kind TEXT NOT NULL,
+                    source_uid TEXT NOT NULL, action_code TEXT NOT NULL,
+                    state TEXT NOT NULL, requested_by TEXT NOT NULL,
+                    assignee_uid TEXT, peer_branch_ref TEXT, previous_uid TEXT,
+                    reason TEXT, due_at_ms INTEGER, decided_by TEXT,
+                    decided_at_ms INTEGER, amount_paise INTEGER,
+                    request_key TEXT NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS mst_units (
+                    unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    unit_code TEXT NOT NULL UNIQUE, unit_name TEXT NOT NULL,
+                    unit_symbol TEXT NOT NULL, quantity_decimals INTEGER NOT NULL DEFAULT 3,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_categories (
+                    category_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category_code TEXT NOT NULL UNIQUE, category_name TEXT NOT NULL,
+                    parent_category_id INTEGER, sort_order INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_products (
+                    product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_code TEXT NOT NULL UNIQUE, barcode TEXT UNIQUE,
+                    product_name TEXT NOT NULL, description TEXT,
+                    category_id INTEGER NOT NULL, unit_id INTEGER NOT NULL,
+                    product_type TEXT NOT NULL DEFAULT 'goods',
+                    track_stock INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_branch_products (
+                    branch_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, selling_price TEXT NOT NULL DEFAULT '0.00',
+                    cost_price_paise INTEGER NOT NULL DEFAULT 0,
+                    reorder_level_milli INTEGER NOT NULL DEFAULT 0,
+                    is_available INTEGER NOT NULL DEFAULT 1,
+                    is_visible_online INTEGER NOT NULL DEFAULT 0,
+                    record_version INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (branch_id, product_id))""",
+                """CREATE TABLE IF NOT EXISTS ops_documents (
+                    document_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    doc_type TEXT NOT NULL, doc_number TEXT NOT NULL,
+                    request_key TEXT NOT NULL, doc_status TEXT NOT NULL DEFAULT 'posted',
+                    created_by_user_id INTEGER NOT NULL, document_note TEXT,
+                    posted_at TEXT, client_created_ms INTEGER)""",
+                """CREATE TABLE IF NOT EXISTS ops_document_items (
+                    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL, line_number INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, product_name_snapshot TEXT NOT NULL,
+                    unit_symbol_snapshot TEXT NOT NULL, quantity TEXT NOT NULL)""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_movements (
+                    movement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL, document_line_id INTEGER NOT NULL,
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, movement_type TEXT NOT NULL,
+                    quantity_change TEXT NOT NULL, client_note TEXT)""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_balances (
+                    branch_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, on_hand_qty TEXT NOT NULL DEFAULT '0.000',
+                    balance_version INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (branch_id, product_id))""",
+                """CREATE TABLE IF NOT EXISTS mst_unit_conversions (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    from_unit_uid TEXT NOT NULL, to_unit_uid TEXT NOT NULL,
+                    numerator INTEGER NOT NULL, denominator INTEGER NOT NULL,
+                    effective_ms INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_reservations (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    source_line_uid TEXT NOT NULL, bucket TEXT NOT NULL,
+                    qty_milli INTEGER NOT NULL, state TEXT NOT NULL,
+                    expires_ms INTEGER, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_cost_entries (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, movement_uid TEXT NOT NULL,
+                    layer_ref TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    qty_delta_milli INTEGER NOT NULL, value_delta_paise INTEGER NOT NULL,
+                    event_ms INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+            ]:
+                db.execute(text(ddl))
+
+        env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
+        env.start(); self.addCleanup(env.stop)
+        dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
+        dev_engine.start(); self.addCleanup(dev_engine.stop)
+        ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
+        ss_engine.start(); self.addCleanup(ss_engine.stop)
+        orig_auth = __import__('app.modules.auth.service', fromlist=['authenticate_access_token']).authenticate_access_token
+
+        def _fake_auth(token):
+            if token == 'inv-device-b':
+                return {
+                    'session_id': 'sess-inv-b', 'tenant_id': 7, 'branch_id': 11,
+                    'user_id': 32, 'device_id': 22, 'role_code': 'employee',
+                }
+            return orig_auth(token)
+
+        auth_patch = patch('app.modules.auth.service.authenticate_access_token', side_effect=_fake_auth)
+        auth_patch.start(); self.addCleanup(auth_patch.stop)
+        self.headers_a = self.base.headers
+        self.headers_b = {'Authorization': 'Bearer inv-device-b'}
+
+    def _push(self, scope, headers, seq, kind, uid, fn_key, body_dict, base_rev=0, actor='31', op_uid=None):
+        import hashlib
+        cmd_body = json.dumps(body_dict, sort_keys=True, separators=(',', ':'))
+        return self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op_uid or str(uuid4()),
+                'installation_sequence': seq,
+                'aggregate_kind': kind,
+                'aggregate_uid': uid,
+                'base_revision': base_rev,
+                'actor_uid': actor,
+                'function_key': fn_key,
+                'policy_revision': 'rev-inv-1',
+                'command_body': cmd_body,
+                'request_hash': hashlib.sha256(cmd_body.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=headers)
+
+    def test_bidirectional_inventory_sync_all_8_domains_conflicts_and_auth(self):
+        from app.core.device_crypto import verify_signed_envelope
+
+        # 1. Capabilities advertises all 8 inv_* domains + work_items
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        for dom in (
+            'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
+            'inv_stock_movement', 'inv_unit_conversion',
+            'inv_stock_reservation', 'inv_stock_cost', 'work_items',
+        ):
+            self.assertIn(dom, cd['domains'], f'Missing domain {dom}')
+        epoch = cd['epoch']
+        scope_a = {
+            'installation_uid': self.inst_a, 'tenant_uid': '7',
+            'branch_uid': '11', 'device_uid': '21', 'epoch': epoch,
+        }
+        scope_b = {
+            'installation_uid': self.inst_b, 'tenant_uid': '7',
+            'branch_uid': '11', 'device_uid': '22', 'epoch': epoch,
+        }
+
+        # 2. Device A pushes Unit (PCS & BOX), Category (Parent + Child + Cycle Rejected), Product, Branch Item
+        u_pcs, u_box = 'unit-pcs-1', 'unit-box-1'
+        c_bev, c_tea = 'cat-bev-1', 'cat-tea-1'
+        p_tea, bi_tea = 'item-tea-1', 'bi-tea-1'
+        r = self._push(scope_a, self.headers_a, 1, 'inv_unit', u_pcs,
+                       'inventory.categories_units.list_units',
+                       {'action': 'upsert', 'fields': {'unit_code': 'PCS', 'unit_name': 'Pieces', 'unit_symbol': 'pcs', 'decimal_precision': 0}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        r = self._push(scope_a, self.headers_a, 2, 'inv_unit', u_box,
+                       'inventory.categories_units.list_units',
+                       {'action': 'upsert', 'fields': {'unit_code': 'BOX', 'unit_name': 'Box', 'unit_symbol': 'box', 'decimal_precision': 0}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 3, 'inv_category', c_bev,
+                       'inventory.categories_units.list_categories',
+                       {'action': 'upsert', 'fields': {'category_code': 'BEV', 'name': 'Beverages', 'sort_order': 1}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        r = self._push(scope_a, self.headers_a, 4, 'inv_category', c_tea,
+                       'inventory.categories_units.list_categories',
+                       {'action': 'upsert', 'fields': {'category_code': 'TEA', 'name': 'Tea', 'parent_category_uid': c_bev, 'parent_category_code': 'BEV', 'sort_order': 2}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Cycle attempt: making c_bev child of c_tea MUST be REJECTED!
+        r_cyc = self._push(scope_a, self.headers_a, 5, 'inv_category', c_bev,
+                           'inventory.categories_units.list_categories',
+                           {'action': 'upsert', 'fields': {'category_code': 'BEV', 'name': 'Beverages', 'parent_category_uid': c_tea, 'sort_order': 1}},
+                           base_rev=1)
+        self.assertEqual(r_cyc.json['data']['receipts'][0]['status'], 'REJECTED', r_cyc.json)
+
+        # Product + Branch Item
+        r = self._push(scope_a, self.headers_a, 6, 'inv_product', p_tea,
+                       'inventory.products.create_product',
+                       {'action': 'upsert', 'fields': {
+                           'item_code': 'MASALA-TEA', 'item_name': 'Masala Tea',
+                           'item_type': 'PRODUCT', 'unit_uid': u_pcs, 'unit_code': 'PCS',
+                           'category_uid': c_tea, 'category_code': 'TEA', 'barcode': '8901234567890',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Duplicate barcode on another product MUST return CONFLICT
+        r_bc = self._push(scope_a, self.headers_a, 7, 'inv_product', 'item-dup-bc',
+                          'inventory.products.create_product',
+                          {'action': 'upsert', 'fields': {
+                              'item_code': 'DUP-TEA', 'item_name': 'Dup Tea',
+                              'item_type': 'PRODUCT', 'unit_uid': u_pcs, 'unit_code': 'PCS',
+                              'barcode': '8901234567890',
+                          }})
+        self.assertEqual(r_bc.json['data']['receipts'][0]['status'], 'CONFLICT', r_bc.json)
+
+        r = self._push(scope_a, self.headers_a, 8, 'inv_branch_item', bi_tea,
+                       'inventory.products.selling_price',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                           'selling_price_paise': 2550, 'cost_price_paise': 1200,
+                           'reorder_level_milli': 5000, 'is_available': 1,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        # 3. Stock Movements: OPENING (one-time), duplicate OPENING -> CONFLICT, ADJUSTMENT with expected_balance_milli
+        mv_open = 'mv-open-1'
+        r = self._push(scope_a, self.headers_a, 9, 'inv_stock_movement', mv_open,
+                       'inventory.count_adjust.post_adjustment',
+                       {'action': 'post', 'fields': {
+                           'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                           'reason': 'OPENING', 'qty_delta_milli': 10000,
+                           'movement_at_ms': 1700000001000, 'notes': 'Initial stock',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Second OPENING on same product -> CONFLICT
+        r_dup_open = self._push(scope_a, self.headers_a, 10, 'inv_stock_movement', 'mv-open-2',
+                                'inventory.count_adjust.post_adjustment',
+                                {'action': 'post', 'fields': {
+                                    'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                                    'reason': 'OPENING', 'qty_delta_milli': 5000,
+                                    'movement_at_ms': 1700000002000,
+                                }})
+        self.assertEqual(r_dup_open.json['data']['receipts'][0]['status'], 'CONFLICT', r_dup_open.json)
+        # Stale expected_balance_milli (expects 5000 when actual is 10000) -> CONFLICT
+        r_stale = self._push(scope_a, self.headers_a, 11, 'inv_stock_movement', 'mv-adj-stale',
+                             'inventory.count_adjust.post_adjustment',
+                             {'action': 'post', 'fields': {
+                                 'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                                 'reason': 'ADJUSTMENT', 'qty_delta_milli': -2000,
+                                 'expected_balance_milli': 5000,
+                                 'movement_at_ms': 1700000003000, 'notes': 'Stale count',
+                             }})
+        self.assertEqual(r_stale.json['data']['receipts'][0]['status'], 'CONFLICT', r_stale.json)
+        # Valid expected_balance_milli (10000 -> 8000) -> APPLIED
+        r_adj = self._push(scope_a, self.headers_a, 12, 'inv_stock_movement', 'mv-adj-ok',
+                           'inventory.count_adjust.post_adjustment',
+                           {'action': 'post', 'fields': {
+                               'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                               'reason': 'ADJUSTMENT', 'qty_delta_milli': -2000,
+                               'expected_balance_milli': 10000,
+                               'movement_at_ms': 1700000004000, 'notes': 'Damaged 2 pcs',
+                           }})
+        self.assertEqual(r_adj.json['data']['receipts'][0]['status'], 'APPLIED', r_adj.json)
+
+        # 4. Unit Conversion, Stock Reservation, Stock Cost Entry
+        r = self._push(scope_a, self.headers_a, 13, 'inv_unit_conversion', 'conv-box-pcs',
+                       'inventory.categories_units.unit_conversion',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'from_unit_uid': u_box, 'to_unit_uid': u_pcs,
+                           'numerator': 12, 'denominator': 1, 'effective_ms': 1700000005000,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 14, 'inv_stock_reservation', 'res-hold-1',
+                       'inventory.stock_balance.reserved_available_quantity',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'source_line_uid': 'order-line-1',
+                           'bucket': 'ORDER_HOLD', 'qty_milli': 3000, 'state': 'ACTIVE',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 15, 'inv_stock_cost', 'cost-open-1',
+                       'inventory.products.cost_price',
+                       {'action': 'post', 'fields': {
+                           'movement_uid': mv_open, 'layer_ref': 'OPEN:1',
+                           'item_uid': p_tea, 'qty_delta_milli': 10000,
+                           'value_delta_paise': 12000, 'event_ms': 1700000001000,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        # Verify Hosting inv_stock_balances updated to 8.000
+        with self.engine.begin() as db:
+            bal = db.execute(text(
+                "SELECT on_hand_qty FROM inv_stock_balances WHERE branch_id=11"
+            )).scalar_one()
+            self.assertEqual(str(bal), '8.000')
+
+        # 5. Unauthorized staff write on Device B MUST be REJECTED!
+        r_denied = self._push(scope_b, self.headers_b, 1, 'inv_product', 'item-unauth',
+                              'inventory.products.create_product',
+                              {'action': 'upsert', 'fields': {
+                                  'item_code': 'UNAUTH', 'item_name': 'Unauth',
+                                  'unit_uid': u_pcs, 'unit_code': 'PCS',
+                              }}, actor='32')
+        self.assertEqual(r_denied.status_code, 200, r_denied.json)
+        self.assertEqual(r_denied.json['data']['receipts'][0]['status'], 'REJECTED', r_denied.json)
+
+        # 6. Device B pulls ordered page:inventory stream and sees all 8 Inventory domains
+        qs_b = f"installation_uid={self.inst_b}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=page:inventory&filter_version=1&after=0&limit=50"
+        ch_b = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
+        self.assertEqual(ch_b.status_code, 200, ch_b.json)
+        ch_list = ch_b.json['data']['changes']
+        kinds_seen = [c['aggregate_kind'] for c in ch_list]
+        for expected_kind in (
+            'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
+            'inv_stock_movement', 'inv_unit_conversion',
+            'inv_stock_reservation', 'inv_stock_cost',
+        ):
+            self.assertIn(expected_kind, kinds_seen)
+        last_seq = ch_list[-1]['sequence']
+
+        # Device B acknowledges checkpoint
+        ack_b = self.client.post('/api/v1/sync/v2/checkpoints', json={
+            **scope_b, 'stream': 'page:inventory', 'filter_version': 1, 'applied_seq': last_seq,
+        }, headers=self.headers_b)
+        self.assertEqual(ack_b.status_code, 200, ack_b.json)
+
+        # 7. Device B downloads signed v2 snapshot in topological order and verifies Ed25519 signature
+        snap_b = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst_b}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=page:inventory&filter_version=1',
+            headers=self.headers_b,
+        )
+        self.assertEqual(snap_b.status_code, 200, snap_b.json)
+        sd = snap_b.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        snap_kinds = [i['aggregate_kind'] for i in sd['items']]
+        self.assertLess(snap_kinds.index('inv_unit'), snap_kinds.index('inv_product'))
+        self.assertLess(snap_kinds.index('inv_category'), snap_kinds.index('inv_product'))
+        self.assertLess(snap_kinds.index('inv_product'), snap_kinds.index('inv_branch_item'))
+        self.assertLess(snap_kinds.index('inv_branch_item'), snap_kinds.index('inv_stock_movement'))
+        mv_snap = next(i for i in sd['items'] if i['aggregate_uid'] == mv_open)
+        self.assertEqual(mv_snap['aggregate']['movement_at_ms'], 1700000001000)
+
+        # 8. Locking/revoking Device B immediately blocks sync with 403!
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_devices SET status='disabled' WHERE device_id=22"))
+        locked_resp = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
+        self.assertEqual(locked_resp.status_code, 403, locked_resp.json)
+
