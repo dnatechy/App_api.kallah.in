@@ -407,11 +407,12 @@ V2_MAX_CHANGES = 50
 V2_MAX_SNAPSHOT_ITEMS = 5000
 
 # Only validated, domain-owned adapters are enabled.
-V2_ENABLED_DOMAINS = frozenset({"customer"})
+V2_ENABLED_DOMAINS = frozenset({"customer", "branch_settings", "work_items"})
 V2_PAGE_DOMAINS = {
     "customers": frozenset({"customer"}),
     "people": frozenset({"customer"}),
-    "sales": frozenset({"customer"}),
+    "sales": frozenset({"customer", "branch_settings"}),
+    "administration": frozenset({"branch_settings", "work_items"}),
 }
 V2_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 V2_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -484,12 +485,28 @@ def _v2_ensure_epoch(db, scope, branch):
     return (row["replica_epoch"] or epoch).strip()
 
 
-def _v2_enabled_domains_for_policy(decisions) -> list[str]:
+def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
     allowed = []
     if (decisions.get("customer.view") and decisions["customer.view"].allowed) or (
         decisions.get("customer.manage") and decisions["customer.manage"].allowed
     ):
         allowed.append("customer")
+    has_branch_settings = False
+    has_work_items = False
+    if db is not None:
+        from sqlalchemy import inspect as sa_inspect
+        insp = sa_inspect(db)
+        has_branch_settings = insp.has_table("ops_branch_settings")
+        has_work_items = insp.has_table("ops_work_items")
+    # Every active branch device needs branch settings (tax, invoice, receipt,
+    # session policy) for offline billing & POS operation.
+    if has_branch_settings:
+        allowed.append("branch_settings")
+    if has_work_items and any(
+        d.allowed and (k == "admin.view" or k.startswith("admin."))
+        for k, d in decisions.items()
+    ):
+        allowed.append("work_items")
     return sorted(d for d in allowed if d in V2_ENABLED_DOMAINS)
 
 
@@ -564,7 +581,7 @@ def v2_capabilities(session: dict) -> dict:
             db, session, lock_branch=True, engine=engine
         )
         epoch = _v2_ensure_epoch(db, scope, branch)
-        domains = _v2_enabled_domains_for_policy(decisions)
+        domains = _v2_enabled_domains_for_policy(decisions, db)
         return {
             "contract_version": V2_CONTRACT_VERSION,
             "schema_min": V2_SCHEMA_MIN,
@@ -692,6 +709,287 @@ def _v2_apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms
     return "APPLIED", new_rev, aggregate, before_img
 
 
+def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
+    from uuid import uuid4
+    from app.modules.devices.system_sync import REPLICABLE_BRANCH_SETTING_KEYS
+    if body_obj.get("action") != "upsert":
+        return "REJECTED", None, None, None
+    setting_code = str(body_obj.get("setting_code") or "").strip()
+    value = body_obj.get("value")
+    if setting_code not in REPLICABLE_BRANCH_SETTING_KEYS or not isinstance(value, dict):
+        return "REJECTED", None, None, None
+    identity = db.execute(text("""
+        SELECT record_uid, host_key, server_revision
+        FROM syn_replica_identity
+        WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
+    known_rev = int(identity["server_revision"]) if identity is not None else 0
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
+
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    existing = db.execute(text("""
+        SELECT record_uid, config_version, value_json
+        FROM ops_branch_settings
+        WHERE tenant_id=:tid AND branch_id=:bid
+          AND owner_scope='BRANCH' AND setting_code=:code
+        LIMIT 1
+    """), {**scope, "code": setting_code}).mappings().first()
+    before_img = dict(existing) if existing is not None else None
+    if existing is None:
+        host_uid = aggregate_uid[:128]
+        cfg_ver = 1
+        db.execute(text("""
+            INSERT INTO ops_branch_settings
+            (tenant_id, branch_id, record_uid, setting_code, owner_scope,
+             config_version, value_json, record_version, modified_at_ms, deleted_at_ms)
+            VALUES (:tid, :bid, :ruid, :code, 'BRANCH', 1, :vjson, 1, :now, NULL)
+        """), {**scope, "ruid": host_uid, "code": setting_code, "vjson": encoded, "now": now_ms})
+    else:
+        host_uid = str(existing["record_uid"])
+        cfg_ver = int(existing["config_version"]) + 1
+        db.execute(text("""
+            UPDATE ops_branch_settings
+            SET value_json=:vjson, config_version=:cver,
+                record_version=record_version+1, modified_at_ms=:now, deleted_at_ms=NULL
+            WHERE branch_id=:bid AND record_uid=:ruid
+        """), {"vjson": encoded, "cver": cfg_ver, "now": now_ms,
+               "bid": scope["bid"], "ruid": host_uid})
+
+    new_rev = known_rev + 1
+    if identity is None:
+        db.execute(text("""
+            INSERT INTO syn_replica_identity
+            (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
+             server_revision, record_version, modified_at_ms)
+            VALUES (:tid, :bid, :ruid, 'branch_settings', :uid, :hkey, :srev, 1, :now)
+        """), {**scope, "ruid": str(uuid4()), "uid": aggregate_uid,
+               "hkey": host_uid, "srev": new_rev, "now": now_ms})
+    else:
+        db.execute(text("""
+            UPDATE syn_replica_identity
+            SET host_key=:hkey, server_revision=:srev,
+                record_version=record_version+1, modified_at_ms=:now
+            WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+        """), {"bid": scope["bid"], "hkey": host_uid, "srev": new_rev,
+               "now": now_ms, "uid": aggregate_uid})
+    aggregate = {
+        "setting_code": setting_code,
+        "owner_scope": "BRANCH",
+        "config_version": cfg_ver,
+        "value": value,
+        "deleted": False,
+    }
+    return "APPLIED", new_rev, aggregate, before_img
+
+
+def _v2_apply_work_items(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
+    from uuid import uuid4
+    action = body_obj.get("action")
+    if action not in ("upsert", "cancel"):
+        return "REJECTED", None, None, None
+    identity = db.execute(text("""
+        SELECT record_uid, host_key, server_revision
+        FROM syn_replica_identity
+        WHERE branch_id=:bid AND entity_kind='work_items' AND entity_uid=:uid
+    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
+    known_rev = int(identity["server_revision"]) if identity is not None else 0
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
+
+    existing = db.execute(text("""
+        SELECT record_uid, source_kind, source_uid, action_code, state,
+               requested_by, assignee_uid, reason, request_key, record_version
+        FROM ops_work_items
+        WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+        LIMIT 1
+    """), {**scope, "ruid": aggregate_uid}).mappings().first()
+    before_img = dict(existing) if existing is not None else None
+
+    if action == "cancel":
+        if existing is None:
+            return "REJECTED", None, None, None
+        db.execute(text("""
+            UPDATE ops_work_items
+            SET state='CANCELLED', record_version=record_version+1, modified_at_ms=:now
+            WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+        """), {**scope, "ruid": aggregate_uid, "now": now_ms})
+    else:
+        fields = body_obj.get("fields")
+        if not isinstance(fields, dict):
+            return "REJECTED", None, None, None
+        source_kind = str(fields.get("source_kind") or "").strip()[:64]
+        source_uid = str(fields.get("source_uid") or "").strip()[:128]
+        action_code = str(fields.get("action_code") or "").strip()[:64]
+        state = str(fields.get("state") or "PENDING_REVIEW").strip()[:64]
+        requested_by = str(fields.get("requested_by") or f"user:{scope['uid']}").strip()[:128]
+        assignee_uid = fields.get("assignee_uid")
+        if assignee_uid is not None:
+            assignee_uid = str(assignee_uid).strip()[:128] or None
+        decided_by = fields.get("decided_by")
+        if decided_by is not None:
+            decided_by = str(decided_by).strip()[:128] or None
+        if decided_by is not None and decided_by == requested_by:
+            return "REJECTED", None, None, None
+        reason = fields.get("reason")
+        if reason is not None:
+            reason = str(reason).strip()[:250] or None
+        request_key = str(fields.get("request_key") or f"wi:{aggregate_uid}")[:128]
+        if not source_kind or not source_uid or not action_code:
+            return "REJECTED", None, None, None
+        if existing is None:
+            db.execute(text("""
+                INSERT INTO ops_work_items
+                (tenant_id, branch_id, record_uid, source_kind, source_uid, action_code,
+                 state, requested_by, assignee_uid, decided_by, reason, request_key,
+                 record_version, modified_at_ms)
+                VALUES (:tid, :bid, :ruid, :skind, :suid, :acode, :state, :reqby,
+                        :assign, :decby, :reason, :rkey, 1, :now)
+            """), {
+                **scope, "ruid": aggregate_uid, "skind": source_kind,
+                "suid": source_uid, "acode": action_code, "state": state,
+                "reqby": requested_by, "assign": assignee_uid, "decby": decided_by,
+                "reason": reason, "rkey": request_key, "now": now_ms,
+            })
+        else:
+            db.execute(text("""
+                UPDATE ops_work_items
+                SET state=:state, assignee_uid=:assign, decided_by=:decby,
+                    reason=:reason, record_version=record_version+1, modified_at_ms=:now
+                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+            """), {
+                **scope, "ruid": aggregate_uid, "state": state,
+                "assign": assignee_uid, "decby": decided_by,
+                "reason": reason, "now": now_ms,
+            })
+
+    updated = db.execute(text("""
+        SELECT record_uid, source_kind, source_uid, action_code, state,
+               requested_by, assignee_uid, decided_by, reason, request_key, record_version
+        FROM ops_work_items
+        WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+    """), {**scope, "ruid": aggregate_uid}).mappings().one()
+    new_rev = known_rev + 1
+    if identity is None:
+        db.execute(text("""
+            INSERT INTO syn_replica_identity
+            (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
+             server_revision, record_version, modified_at_ms)
+            VALUES (:tid, :bid, :ruid, 'work_items', :uid, :hkey, :srev, 1, :now)
+        """), {**scope, "ruid": str(uuid4()), "uid": aggregate_uid,
+               "hkey": aggregate_uid, "srev": new_rev, "now": now_ms})
+    else:
+        db.execute(text("""
+            UPDATE syn_replica_identity
+            SET server_revision=:srev, record_version=record_version+1, modified_at_ms=:now
+            WHERE branch_id=:bid AND entity_kind='work_items' AND entity_uid=:uid
+        """), {"bid": scope["bid"], "srev": new_rev, "now": now_ms, "uid": aggregate_uid})
+    aggregate = {
+        "record_uid": updated["record_uid"],
+        "source_kind": updated["source_kind"],
+        "source_uid": updated["source_uid"],
+        "action_code": updated["action_code"],
+        "state": updated["state"],
+        "requested_by": updated["requested_by"],
+        "assignee_uid": updated["assignee_uid"],
+        "decided_by": updated["decided_by"],
+        "reason": updated["reason"],
+        "request_key": updated["request_key"],
+        "deleted": False,
+    }
+    return "APPLIED", new_rev, aggregate, before_img
+
+
+def record_direct_branch_setting_change(
+    db, scope, setting_code: str, value: dict, cfg_ver: int, now_ms: int, *, engine=None
+):
+    """Mirror direct PUT /devices/branch-settings into Business Sync v2 log when installed."""
+    from uuid import uuid4
+    from sqlalchemy import inspect as sa_inspect
+    if not _v2_has_schema(db):
+        return
+    branch_sql = (
+        "SELECT replica_epoch, replica_floor_seq, replica_head_seq "
+        "FROM org_tenants WHERE tenant_id=:tid AND branch_id=:bid"
+    )
+    if engine is not None:
+        branch_sql += _lock_clause(engine)
+    branch = db.execute(text(branch_sql), scope).mappings().first()
+    if branch is None:
+        return
+    _v2_ensure_epoch(db, scope, dict(branch))
+    agg_uid = f"bset:{scope['bid']}:{setting_code}"[:128]
+    identity = db.execute(text("""
+        SELECT server_revision FROM syn_replica_identity
+        WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+    """), {"bid": scope["bid"], "uid": agg_uid}).mappings().first()
+    prev_rev = int(identity["server_revision"]) if identity is not None else 0
+    new_rev = prev_rev + 1
+    if identity is None:
+        db.execute(text("""
+            INSERT INTO syn_replica_identity
+            (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
+             server_revision, record_version, modified_at_ms)
+            VALUES (:tid, :bid, :ruid, 'branch_settings', :uid, :hkey, :srev, 1, :now)
+        """), {**scope, "ruid": str(uuid4()), "uid": agg_uid,
+               "hkey": agg_uid, "srev": new_rev, "now": now_ms})
+    else:
+        db.execute(text("""
+            UPDATE syn_replica_identity
+            SET server_revision=:srev, record_version=record_version+1, modified_at_ms=:now
+            WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+        """), {"bid": scope["bid"], "srev": new_rev, "now": now_ms, "uid": agg_uid})
+
+    head = int(branch.get("replica_head_seq") or 0)
+    change_seq = head + 1
+    db.execute(text("""
+        UPDATE org_tenants SET replica_head_seq=:next
+        WHERE tenant_id=:tid AND branch_id=:bid
+    """), {**scope, "next": change_seq})
+    aggregate = {
+        "setting_code": setting_code,
+        "owner_scope": "BRANCH",
+        "config_version": cfg_ver,
+        "value": value,
+        "deleted": False,
+    }
+    event_body = json.dumps(aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    op_uid = f"direct-bset-{uuid4().hex}"
+    req_hash = hashlib.sha256(event_body.encode("utf-8")).hexdigest()
+    inst = f"direct:{scope['did']}"
+    max_seq = db.execute(text("""
+        SELECT COALESCE(MAX(local_seq), 0) FROM ops_replica_log
+        WHERE branch_id=:bid AND installation_uid=:inst
+    """), {"bid": scope["bid"], "inst": inst}).scalar_one()
+    db.execute(text("""
+        INSERT INTO ops_replica_log
+        (tenant_id, branch_id, record_uid, installation_uid, local_seq,
+         aggregate_kind, aggregate_uid, actor_uid, policy_revision,
+         base_revision, result_revision, result_code, request_hash,
+         change_seq, event_body, processed_ms, record_version, modified_at_ms)
+        VALUES (:tid, :bid, :op, :inst, :lseq, 'branch_settings', :auid, :actor, 'direct',
+                :base, :res_rev, 'APPLIED', :rhash, :cseq, :ebody, :now, 1, :now)
+    """), {
+        **scope, "op": op_uid, "inst": inst, "lseq": int(max_seq) + 1,
+        "auid": agg_uid, "actor": str(scope["uid"]), "base": prev_rev,
+        "res_rev": new_rev, "rhash": req_hash, "cseq": change_seq,
+        "ebody": event_body, "now": now_ms,
+    })
+    if sa_inspect(db).has_table("ops_revision_audit"):
+        db.execute(text("""
+            INSERT INTO ops_revision_audit
+            (tenant_id, branch_id, record_uid, aggregate_kind, aggregate_uid, rev_no,
+             actor_uid, device_ref, operation_uid, event_ms, before_patch, after_patch,
+             record_version, modified_at_ms)
+            VALUES (:tid, :bid, :ruid, 'branch_settings', :auid, :rev,
+                    :actor, :dev, :op, :now, NULL, :after, 1, :now)
+        """), {
+            **scope, "ruid": str(uuid4()), "auid": agg_uid, "rev": new_rev,
+            "actor": str(scope["uid"]), "dev": str(scope["did"]),
+            "op": op_uid, "now": now_ms, "after": event_body,
+        })
+
+
 def v2_commands(session: dict, body: dict) -> dict:
     from uuid import uuid4
     from sqlalchemy import inspect as sa_inspect
@@ -788,7 +1086,9 @@ def v2_commands(session: dict, body: dict) -> dict:
 
             now_ms = _v2_now_ms()
             decision = decisions.get(cmd["function_key"])
-            enabled_domains = _v2_enabled_domains_for_policy(decisions)
+            if decision is None and cmd["aggregate_kind"] in ("branch_settings", "work_items"):
+                decision = decisions.get("admin.manage") or decisions.get("admin.view")
+            enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
             if (cmd["aggregate_kind"] not in enabled_domains
                     or decision is None or not decision.allowed):
                 status, new_rev, aggregate, before_img = "REJECTED", None, None, None
@@ -796,6 +1096,20 @@ def v2_commands(session: dict, body: dict) -> dict:
                 status, new_rev, aggregate, before_img = _v2_apply_customer(
                     db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
                 )
+            elif cmd["aggregate_kind"] == "branch_settings":
+                if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
+                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                else:
+                    status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
+                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                    )
+            elif cmd["aggregate_kind"] == "work_items":
+                if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
+                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                else:
+                    status, new_rev, aggregate, before_img = _v2_apply_work_items(
+                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                    )
             else:
                 status, new_rev, aggregate, before_img = "REJECTED", None, None, None
 
@@ -872,7 +1186,7 @@ def v2_changes(session: dict, args) -> dict:
         head_seq = int(branch.get("replica_head_seq") or 0)
         if after < floor_seq or after > head_seq:
             raise ApiError(410, "REPLICA_SNAPSHOT_REQUIRED", "Cursor outside retained change window")
-        enabled = _v2_enabled_domains_for_policy(decisions)
+        enabled = _v2_enabled_domains_for_policy(decisions, db)
         domains = sorted(_v2_stream_domains(stream, enabled))
         if not domains:
             return {
@@ -932,7 +1246,7 @@ def v2_checkpoints(session: dict, body: dict) -> dict:
         )
         epoch = _v2_ensure_epoch(db, scope, branch)
         _v2_verify_scope(body, scope, installation_uid, epoch)
-        _v2_stream_domains(stream, _v2_enabled_domains_for_policy(decisions))
+        _v2_stream_domains(stream, _v2_enabled_domains_for_policy(decisions, db))
         head_seq = int(branch.get("replica_head_seq") or 0)
         if applied_seq > head_seq:
             raise ApiError(400, "INVALID_CHECKPOINT", "applied_seq exceeds branch head sequence")
@@ -991,7 +1305,7 @@ def v2_snapshot(session: dict, args) -> dict:
         )
         epoch = _v2_ensure_epoch(db, scope, branch)
         _v2_verify_scope(dict(args), scope, installation_uid, epoch)
-        enabled = _v2_enabled_domains_for_policy(decisions)
+        enabled = _v2_enabled_domains_for_policy(decisions, db)
         domains = sorted(_v2_stream_domains(stream, enabled))
         head_seq = int(branch.get("replica_head_seq") or 0)
         items = []
@@ -1028,6 +1342,76 @@ def v2_snapshot(session: dict, args) -> dict:
                         "gstin": r["gstin"],
                         "status": r["status"],
                         "deleted": r["status"] == "deleted",
+                    },
+                })
+        if "branch_settings" in domains:
+            from app.modules.devices.system_sync import REPLICABLE_BRANCH_SETTING_KEYS
+            brows = db.execute(text("""
+                SELECT s.record_uid, s.setting_code, s.owner_scope,
+                       s.config_version, s.value_json, s.deleted_at_ms,
+                       COALESCE(i.server_revision, s.config_version) AS server_revision
+                FROM ops_branch_settings s
+                LEFT JOIN syn_replica_identity i
+                  ON i.branch_id=s.branch_id AND i.entity_kind='branch_settings'
+                 AND i.host_key=s.record_uid
+                WHERE s.tenant_id=:tid AND s.branch_id=:bid
+                  AND s.owner_scope='BRANCH' AND s.deleted_at_ms IS NULL
+                ORDER BY s.setting_code ASC
+                LIMIT :lim
+            """), {**scope, "lim": 200}).mappings().all()
+            for r in brows:
+                if r["setting_code"] not in REPLICABLE_BRANCH_SETTING_KEYS:
+                    continue
+                try:
+                    val = json.loads(r["value_json"])
+                except Exception:
+                    continue
+                if not isinstance(val, dict):
+                    continue
+                items.append({
+                    "aggregate_kind": "branch_settings",
+                    "aggregate_uid": str(r["record_uid"]),
+                    "revision": int(r["server_revision"]),
+                    "aggregate": {
+                        "setting_code": r["setting_code"],
+                        "owner_scope": r["owner_scope"],
+                        "config_version": int(r["config_version"]),
+                        "value": val,
+                        "deleted": False,
+                    },
+                })
+        if "work_items" in domains:
+            wrows = db.execute(text("""
+                SELECT w.record_uid, w.source_kind, w.source_uid, w.action_code,
+                       w.state, w.requested_by, w.assignee_uid, w.decided_by,
+                       w.reason, w.request_key, w.record_version, w.deleted_at_ms,
+                       COALESCE(i.server_revision, w.record_version) AS server_revision
+                FROM ops_work_items w
+                LEFT JOIN syn_replica_identity i
+                  ON i.branch_id=w.branch_id AND i.entity_kind='work_items'
+                 AND i.entity_uid=w.record_uid
+                WHERE w.tenant_id=:tid AND w.branch_id=:bid
+                  AND w.deleted_at_ms IS NULL
+                ORDER BY w.modified_at_ms DESC
+                LIMIT :lim
+            """), {**scope, "lim": 200}).mappings().all()
+            for r in wrows:
+                items.append({
+                    "aggregate_kind": "work_items",
+                    "aggregate_uid": str(r["record_uid"]),
+                    "revision": int(r["server_revision"]),
+                    "aggregate": {
+                        "record_uid": r["record_uid"],
+                        "source_kind": r["source_kind"],
+                        "source_uid": r["source_uid"],
+                        "action_code": r["action_code"],
+                        "state": r["state"],
+                        "requested_by": r["requested_by"],
+                        "assignee_uid": r["assignee_uid"],
+                        "decided_by": r["decided_by"],
+                        "reason": r["reason"],
+                        "request_key": r["request_key"],
+                        "deleted": False,
                     },
                 })
     canonical_items = json.dumps(

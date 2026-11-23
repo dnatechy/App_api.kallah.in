@@ -501,3 +501,400 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         self.assertEqual(fetched.status_code, 200, fetched.json)
         self.assertEqual(fetched.json['data']['status'], 'COMPLETED')
         self.assertEqual(fetched.json['data']['result']['rows'], [{'pending_count': 0}])
+
+
+class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
+    def setUp(self):
+        from sqlalchemy import inspect
+        self.base = fixture.CustomerWorkflowTests()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.client = self.base.client
+        self.engine = self.base.engine
+        self.inst = str(uuid4())
+        self.staff_inst = str(uuid4())
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
+            cols = {c['name'] for c in inspect(db).get_columns('org_tenants')}
+            if 'replica_epoch' not in cols:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_epoch TEXT"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_floor_seq INTEGER DEFAULT 0"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_head_seq INTEGER DEFAULT 0"))
+            dcols = {c['name'] for c in inspect(db).get_columns('org_devices')}
+            for col, ddl in [
+                ('installation_instance_id', 'TEXT'),
+                ('install_key_digest', 'BLOB'),
+                ('platform', "TEXT DEFAULT 'android'"),
+                ('device_label', "TEXT DEFAULT 'POS Device'"),
+                ('activated_at', 'TEXT'),
+                ('updated_at', 'TEXT'),
+            ]:
+                if col not in dcols:
+                    db.execute(text(f"ALTER TABLE org_devices ADD COLUMN {col} {ddl}"))
+            pcols = {c['name'] for c in inspect(db).get_columns('org_plans')}
+            if 'device_limit' not in pcols:
+                db.execute(text("ALTER TABLE org_plans ADD COLUMN device_limit INTEGER DEFAULT 3"))
+            if 'plan_name' not in pcols:
+                db.execute(text("ALTER TABLE org_plans ADD COLUMN plan_name TEXT DEFAULT 'Gold'"))
+            lcols = {c['name'] for c in inspect(db).get_columns('org_licenses')}
+            if 'activation_key_digest' not in lcols:
+                db.execute(text("ALTER TABLE org_licenses ADD COLUMN activation_key_digest BLOB"))
+            if 'updated_at' not in lcols:
+                db.execute(text("ALTER TABLE org_licenses ADD COLUMN updated_at TEXT"))
+            ubcols = {c['name'] for c in inspect(db).get_columns('org_user_branches')}
+            if 'assignment_id' not in ubcols:
+                db.execute(text("ALTER TABLE org_user_branches ADD COLUMN assignment_id INTEGER DEFAULT 1"))
+            if 'updated_at' not in ubcols:
+                db.execute(text("ALTER TABLE org_user_branches ADD COLUMN updated_at TEXT"))
+            rpcols = {c['name'] for c in inspect(db).get_columns('org_tenant_role_permissions')}
+            if 'updated_at' not in rpcols:
+                db.execute(text("ALTER TABLE org_tenant_role_permissions ADD COLUMN updated_at TEXT"))
+            fcols = {c['name'] for c in inspect(db).get_columns('org_features')}
+            if 'feature_name' not in fcols:
+                db.execute(text("ALTER TABLE org_features ADD COLUMN feature_name TEXT"))
+
+            lic_row = db.execute(text(
+                "SELECT license_id, plan_id FROM org_licenses WHERE branch_id=11 LIMIT 1"
+            )).mappings().one()
+            lid, pid = int(lic_row['license_id']), int(lic_row['plan_id'])
+            db.execute(text(
+                "UPDATE org_plans SET device_limit=3, plan_name='Gold' WHERE plan_id=:pid"
+            ), {'pid': pid})
+            db.execute(text(
+                "UPDATE org_devices SET installation_instance_id=:inst, platform='android', "
+                "device_label='Owner Tablet' WHERE device_id=21"
+            ), {'inst': self.inst})
+            # Add active staff member (user_id=32, senior_employee) + staff device (device_id=22)
+            db.execute(text(
+                "INSERT OR IGNORE INTO org_users(user_id,tenant_id,email,status,locked_until) "
+                "VALUES(32,7,'staff32@test.local','active',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_user_branches(assignment_id,tenant_id,branch_id,user_id,role_code,status,access_from,access_until) "
+                "VALUES(2,7,11,32,'senior_employee','active','2020-01-01',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform,device_label,status,activation_claimed_at,installation_instance_id) "
+                "VALUES(22,7,11,:lid,'android','Senior Staff Tablet','active','2020-01-01',:inst)"
+            ), {'lid': lid, 'inst': self.staff_inst})
+            # Active session for senior_employee on device 22 + secondary owner session on device 22
+            db.execute(text(
+                "INSERT INTO org_auth_sessions(session_id,tenant_id,branch_id,user_id,device_id,revoked_at,refresh_expires_at,session_expires_at) "
+                "VALUES('sess-staff',7,11,32,22,NULL,'2099-01-01','2099-01-01'),"
+                "('sess-sec-owner',7,11,31,22,NULL,'2099-01-01','2099-01-01')"
+            ))
+            # Add admin.view + admin.manage + reports.diamond_only (sales.view already exists in fixture!)
+            db.execute(text(
+                "INSERT OR IGNORE INTO org_features(feature_id,feature_code,feature_name,feature_group,status,min_plan_level,is_system_owner_only) "
+                "VALUES(901,'admin.view','Admin View','Admin','active',1,0),"
+                "(902,'admin.manage','Admin Manage','Admin','active',1,0),"
+                "(904,'reports.diamond_only','Diamond Report','Reports & Analytics','active',4,0)"
+            ))
+            db.execute(text(
+                "INSERT OR IGNORE INTO org_plan_entitlements(plan_id,feature_id,is_enabled) "
+                "VALUES(:pid,901,1),(:pid,902,1),(:pid,904,0)"
+            ), {'pid': pid})
+            # Replication + administration Hosting tables
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS syn_replica_identity (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, entity_kind TEXT NOT NULL,
+                    entity_uid TEXT NOT NULL, host_key TEXT,
+                    server_revision INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS syn_replica_checkpoints (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    stream_key TEXT NOT NULL, filter_version INTEGER NOT NULL,
+                    epoch TEXT NOT NULL, applied_seq INTEGER NOT NULL,
+                    snapshot_uid TEXT, confirmed_ms INTEGER,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS ops_replica_log (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    local_seq INTEGER NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, actor_uid TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL, base_revision INTEGER NOT NULL,
+                    result_revision INTEGER, result_code TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, change_seq INTEGER,
+                    event_body TEXT, processed_ms INTEGER NOT NULL,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS ops_branch_settings (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, setting_code TEXT NOT NULL,
+                    owner_scope TEXT NOT NULL, config_version INTEGER NOT NULL,
+                    value_json TEXT NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS ops_work_items (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, source_kind TEXT NOT NULL,
+                    source_uid TEXT NOT NULL, action_code TEXT NOT NULL,
+                    state TEXT NOT NULL, requested_by TEXT NOT NULL,
+                    assignee_uid TEXT, peer_branch_ref TEXT, previous_uid TEXT,
+                    reason TEXT, due_at_ms INTEGER, decided_by TEXT,
+                    decided_at_ms INTEGER, amount_paise INTEGER,
+                    request_key TEXT NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid)
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS org_audit_logs (
+                    audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id INTEGER, branch_id INTEGER,
+                    actor_user_id INTEGER, device_id INTEGER,
+                    event_code TEXT NOT NULL, outcome TEXT NOT NULL,
+                    reason_code TEXT
+                )
+            """))
+            # Explicit owner device designation for device 21
+            db.execute(text("""
+                INSERT INTO ops_branch_settings
+                (tenant_id, branch_id, record_uid, setting_code, owner_scope,
+                 config_version, value_json, record_version, modified_at_ms)
+                VALUES (7, 11, 'bset:11:owner', 'security.owner_device_id', 'BRANCH',
+                        1, :vjson, 1, 1700000000000)
+            """), {'vjson': json.dumps({'device_id': 21})})
+
+        env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
+        env.start(); self.addCleanup(env.stop)
+        dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
+        dev_engine.start(); self.addCleanup(dev_engine.stop)
+        orig_auth = __import__('app.modules.auth.service', fromlist=['authenticate_access_token']).authenticate_access_token
+
+        def _fake_auth(token):
+            if token == 'staff-fixture':
+                return {
+                    'session_id': 'sess-staff', 'tenant_id': 7, 'branch_id': 11,
+                    'user_id': 32, 'device_id': 22, 'role_code': 'senior_employee',
+                }
+            if token == 'secondary-owner':
+                return {
+                    'session_id': 'sess-sec-owner', 'tenant_id': 7, 'branch_id': 11,
+                    'user_id': 31, 'device_id': 22, 'role_code': 'owner',
+                }
+            return orig_auth(token)
+
+        auth_patch = patch('app.modules.auth.service.authenticate_access_token', side_effect=_fake_auth)
+        auth_patch.start(); self.addCleanup(auth_patch.stop)
+        self.staff_headers = {'Authorization': 'Bearer staff-fixture'}
+        self.secondary_owner_headers = {'Authorization': 'Bearer secondary-owner'}
+
+    def test_owner_device_management_permissions_and_v2_branch_settings_sync(self):
+        import hashlib
+        from app.core.device_crypto import verify_signed_envelope
+
+        # 1. Senior Employee (device 22) AND Secondary Owner login (device 22) MUST be denied Owner Device endpoints.
+        for hdrs in (self.staff_headers, self.secondary_owner_headers):
+            denied = self.client.post('/api/v1/devices/owner/enroll', json={
+                'device_label': 'Unauthorized Counter',
+                'platform': 'android',
+                'staff_user_id': 32,
+                'role_code': 'employee',
+                'reason': 'Not designated owner device',
+            }, headers=hdrs)
+            self.assertEqual(denied.status_code, 403, denied.json)
+            self.assertEqual(denied.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+        # 2. Designated Owner Device (device 21) enrolls 3rd device within dynamic quota (2/3 -> 3/3).
+        enrolled = self.client.post('/api/v1/devices/owner/enroll', json={
+            'device_label': 'Counter 3 Billing',
+            'platform': 'android',
+            'staff_user_id': 32,
+            'role_code': 'senior_employee',
+            'allowed_modules': ['sales'],
+            'reason': 'New billing tablet',
+        }, headers=self.base.headers)
+        self.assertEqual(enrolled.status_code, 200, enrolled.json)
+        ed = enrolled.json['data']
+        new_device_id = ed['device_id']
+        self.assertRegex(ed['one_time_install_key'], r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertEqual(ed['quota'], {'used': 3, 'limit': 3})
+
+        # 3. 4th device enrollment MUST fail dynamically with DEVICE_LIMIT_REACHED.
+        overflow = self.client.post('/api/v1/devices/owner/enroll', json={
+            'device_label': 'Counter 4 Overflow',
+            'platform': 'android',
+            'staff_user_id': 32,
+            'role_code': 'employee',
+            'reason': 'Exceeds plan limit',
+        }, headers=self.base.headers)
+        self.assertEqual(overflow.status_code, 403, overflow.json)
+        self.assertEqual(overflow.json['error']['code'], 'DEVICE_LIMIT_REACHED')
+
+        # 4. Reassign newly enrolled device; protect primary Owner device (21).
+        reassigned = self.client.post(f'/api/v1/devices/owner/{new_device_id}/assign', json={
+            'staff_user_id': 32,
+            'role_code': 'manager',
+            'device_label': 'Counter 3 Manager Tablet',
+            'reason': 'Promoted to manager',
+        }, headers=self.base.headers)
+        self.assertEqual(reassigned.status_code, 200, reassigned.json)
+        self.assertEqual(reassigned.json['data']['role_code'], 'manager')
+
+        protect_owner = self.client.post('/api/v1/devices/owner/21/revoke', json={
+            'reason': 'Cannot revoke primary owner device',
+        }, headers=self.base.headers)
+        self.assertEqual(protect_owner.status_code, 409, protect_owner.json)
+        self.assertEqual(protect_owner.json['error']['code'], 'OWNER_DEVICE_PROTECTED')
+
+        # 5. Revoke test device (new_device_id) cleanly (leaving active emulators/devices untouched).
+        revoked = self.client.post(f'/api/v1/devices/owner/{new_device_id}/revoke', json={
+            'reason': 'Test device decommissioned',
+        }, headers=self.base.headers)
+        self.assertEqual(revoked.status_code, 200, revoked.json)
+        self.assertEqual(revoked.json['data']['status'], 'revoked')
+
+        # 6. License key rotation returns one-time key.
+        rotated = self.client.post('/api/v1/devices/owner/license-rotate', json={
+            'reason': 'Scheduled quarterly rotation',
+        }, headers=self.base.headers)
+        self.assertEqual(rotated.status_code, 200, rotated.json)
+        self.assertRegex(rotated.json['data']['one_time_activation_key'],
+                         r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+
+        # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
+        perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
+            'target_role': 'manager',
+            'target_user_id': 0,
+            'grants': {'sales.view': True},
+            'reason': 'Enable sales view for branch managers',
+        }, headers=self.base.headers)
+        self.assertEqual(perm_ok.status_code, 200, perm_ok.json)
+        self.assertEqual(perm_ok.json['data']['updated_count'], 1)
+
+        perm_list = self.client.get(
+            '/api/v1/devices/owner/permissions?role_code=manager&user_id=0',
+            headers=self.base.headers,
+        )
+        self.assertEqual(perm_list.status_code, 200, perm_list.json)
+        sales_entry = next(f for f in perm_list.json['data']['features'] if f['feature_code'] == 'sales.view')
+        self.assertTrue(sales_entry['allowed'])
+
+        perm_blocked = self.client.post('/api/v1/devices/owner/permissions', json={
+            'target_role': 'manager',
+            'grants': {'reports.diamond_only': True},
+            'reason': 'Should fail plan ceiling',
+        }, headers=self.base.headers)
+        self.assertEqual(perm_blocked.status_code, 403, perm_blocked.json)
+        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_DENIED')
+
+        # 8. Branch settings direct PUT + GET + Business Sync v2 capabilities/commands/changes/conflict/snapshot!
+        reject_printer = self.client.put('/api/v1/devices/branch-settings', json={
+            'setting_code': 'device.printer.bill',
+            'value': {'name': 'Local USB Printer'},
+        }, headers=self.base.headers)
+        self.assertEqual(reject_printer.status_code, 400, reject_printer.json)
+
+        saved_bset = self.client.put('/api/v1/devices/branch-settings', json={
+            'setting_code': 'admin.business.invoice_numbering',
+            'value': {'prefix': 'KLP', 'separator': '-', 'pad_width': 5, 'reset_yearly': True},
+        }, headers=self.base.headers)
+        self.assertEqual(saved_bset.status_code, 200, saved_bset.json)
+
+        staff_reads = self.client.get('/api/v1/devices/branch-settings', headers=self.staff_headers)
+        self.assertEqual(staff_reads.status_code, 200, staff_reads.json)
+        self.assertEqual(
+            staff_reads.json['data']['settings']['admin.business.invoice_numbering']['prefix'],
+            'KLP',
+        )
+
+        # Business Sync v2 advertises customer + branch_settings + work_items!
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.base.headers)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        self.assertIn('branch_settings', cd['domains'])
+        self.assertIn('work_items', cd['domains'])
+        epoch = cd['epoch']
+
+        scope = {
+            'installation_uid': self.inst,
+            'tenant_uid': '7',
+            'branch_uid': '11',
+            'device_uid': '21',
+            'epoch': epoch,
+        }
+        # Push a v2 branch_settings command and verify stale base_revision returns CONFLICT!
+        agg_uid = 'bset:11:admin.business.tax_defaults'
+        op1 = str(uuid4())
+        body1 = json.dumps({
+            'action': 'upsert',
+            'setting_code': 'admin.business.tax_defaults',
+            'value': {'gst_mode': 'GST_EXCLUSIVE', 'default_gst_percent': 12},
+        }, sort_keys=True, separators=(',', ':'))
+        r1 = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op1,
+                'installation_sequence': 1,
+                'aggregate_kind': 'branch_settings',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'admin.manage',
+                'policy_revision': 'rev1',
+                'command_body': body1,
+                'request_hash': hashlib.sha256(body1.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(r1.status_code, 200, r1.json)
+        self.assertEqual(r1.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        # Stale base_revision=0 on same aggregate_uid returns CONFLICT!
+        op2 = str(uuid4())
+        r2 = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op2,
+                'installation_sequence': 2,
+                'aggregate_kind': 'branch_settings',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'admin.manage',
+                'policy_revision': 'rev1',
+                'command_body': body1,
+                'request_hash': hashlib.sha256(body1.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(r2.status_code, 200, r2.json)
+        self.assertEqual(r2.json['data']['receipts'][0]['status'], 'CONFLICT')
+
+        # Staff device pulls v2 changes and sees BOTH direct & v2 branch_settings changes!
+        changes = self.client.get(
+            f'/api/v1/sync/v2/changes?installation_uid={self.staff_inst}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=general&filter_version=1&after=0&limit=50',
+            headers=self.staff_headers,
+        )
+        self.assertEqual(changes.status_code, 200, changes.json)
+        codes = [c['aggregate']['setting_code'] for c in changes.json['data']['changes'] if c['aggregate_kind'] == 'branch_settings']
+        self.assertIn('admin.business.invoice_numbering', codes)
+        self.assertIn('admin.business.tax_defaults', codes)
+
+        # Signed v2 snapshot includes branch_settings and verifies Ed25519 manifest!
+        snap = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst}&tenant_uid=7&branch_uid=11&device_uid=21&epoch={epoch}&stream=page:administration&filter_version=1',
+            headers=self.base.headers,
+        )
+        self.assertEqual(snap.status_code, 200, snap.json)
+        sd = snap.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        snap_kinds = {i['aggregate_kind'] for i in sd['items']}
+        self.assertIn('branch_settings', snap_kinds)
+        self.assertIn('work_items', snap_kinds)

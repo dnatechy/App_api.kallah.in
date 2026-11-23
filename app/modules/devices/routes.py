@@ -161,3 +161,78 @@ def submit_device_command_result(command_uid):
     if not isinstance(body, dict):
         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
     return success(service.submit_device_command_result(g.auth_session, command_uid, body))
+
+
+@blueprint.post("/devices/owner/enroll")
+@require_authentication
+def owner_enroll_device():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_enroll_device(g.auth_session, body))
+
+
+@blueprint.post("/devices/owner/<int:target_device_id>/assign")
+@require_authentication
+def owner_assign_device(target_device_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_assign_device(g.auth_session, target_device_id, body))
+
+
+@blueprint.post("/devices/owner/<int:target_device_id>/revoke")
+@require_authentication
+def owner_revoke_device(target_device_id):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_revoke_device(g.auth_session, target_device_id, body))
+
+
+@blueprint.post("/devices/owner/license-rotate")
+@require_authentication
+def owner_rotate_license():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_rotate_license(g.auth_session, body))
+
+
+@blueprint.get("/devices/owner/permissions")
+@require_authentication
+def owner_list_permissions():
+    return success(service.owner_list_permissions(g.auth_session, request.args))
+
+
+@blueprint.post("/devices/owner/permissions")
+@require_authentication
+def owner_update_permissions():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_update_permissions(g.auth_session, body))
+
+
+@blueprint.get("/devices/branch-settings")
+@require_authentication
+def get_branch_settings():
+    return success(service.get_branch_settings(g.auth_session))
+
+
+@blueprint.put("/devices/branch-settings")
+@require_authentication
+def put_branch_settings():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.put_branch_settings(g.auth_session, body))
+
+
+@blueprint.post("/devices/owner/work-items")
+@require_authentication
+def owner_create_work_item():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_create_work_item(g.auth_session, body))

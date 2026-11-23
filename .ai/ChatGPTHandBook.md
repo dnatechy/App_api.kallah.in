@@ -271,3 +271,37 @@ Activation already returns the authenticated user's top-level `user_id` and `rol
 - Existing `GET /devices/system-sync` includes `current_user` on every response, including unchanged catalog revisions. The role is taken from the authenticated session and must match an active assignment in the same branch roster; a missing or mismatched actor fails closed. No client-selected user ID, new endpoint, table, or SQL migration is added.
 - Companion POS stores user ID and role in protected activation storage, injects the authenticated user ID into the existing SQLite manager, and reads the user's branch role from existing `org_users` / `org_user_branches`. The device-assigned role remains separately readable and is not used as the logged-in actor.
 - Updated synthetic API tests cover actor projection, branch isolation, unchanged revisions and status response. No live SQL or Hosting deployment is implied by source push.
+
+
+## 2026-11-23 — Administration Owner Device Management, Branch Permissions, Branch Settings & Business Sync v2 Adapters (Publish)
+
+**Problem / Goal:** Complete the Hosting API contracts required for live KALLAH POS Administration across all 7 submodules, including Designated Owner Device Management, dynamic plan device quota enforcement, branch-scoped role/function permission updates within plan ceiling, branch settings synchronization, and Business Sync v2 `branch_settings` and `work_items` domain adapters.
+
+**What changed (existing files only; zero new files, folders, tables, or migrations):**
+- `app/modules/devices/system_sync.py`:
+  - Added `resolve_owner_device_id()`, `read_device_assignments()`, and `read_branch_settings()` reading existing `ops_branch_settings` (`security.owner_device_id`, `security.device_assignments`, and allowlisted `admin.business.*` / `admin.security.session_policy`) and active `org_auth_sessions` fallback.
+  - Included `owner_device_id`, `is_owner_device`, `branch_settings` (when `catalog_changed=true`), and `branch_devices[].assigned_user_id` in `GET /api/v1/devices/system-sync` and hashed them into `catalog_revision`.
+- `app/modules/devices/service.py` & `app/modules/devices/routes.py`:
+  - Included `owner_device_id` and `is_owner_device` in `GET /api/v1/devices/status`.
+  - Added Designated Owner Device guard `_require_designated_owner_device()` verifying active branch Owner assignment + designated primary Owner device identity (denies secondary Owner devices and non-Owner roles with `403 OWNER_DEVICE_REQUIRED`) and logging every action to `org_audit_logs`.
+  - Added POS Owner-authenticated endpoints reusing existing tables (`org_devices`, `org_licenses`, `org_plans`, `org_user_branches`, `org_tenant_role_permissions`, `ops_branch_settings`, `ops_work_items`, `org_audit_logs`, `org_auth_sessions`):
+    - `POST /api/v1/devices/owner/enroll` (dynamic `org_plans.device_limit` enforcement, one-time `XXXX-XXXX-XXXX-XXXX` installation key generation, staff/role assignment, plan-bounded module validation)
+    - `POST /api/v1/devices/owner/<int:target_device_id>/assign` (reassign non-owner device to active branch staff/role; protects primary Owner device with `409 OWNER_DEVICE_PROTECTED`)
+    - `POST /api/v1/devices/owner/<int:target_device_id>/revoke` (revokes target device + active `org_auth_sessions`; protects primary Owner device)
+    - `POST /api/v1/devices/owner/license-rotate` (rotates active branch license key digest & wrapped vault key, returns one-time key)
+    - `GET /api/v1/devices/owner/permissions` & `POST /api/v1/devices/owner/permissions` (reads/updates `org_tenant_role_permissions` for `employee`/`senior_employee`/`manager` strictly bounded by plan tier, entitlements, branch module overrides, branch feature overrides, and non-system-owner-only)
+    - `GET /api/v1/devices/branch-settings` & `PUT /api/v1/devices/branch-settings` (reads/writes allowlisted replicable branch settings into `ops_branch_settings`, rejects device-local printer/backup keys, and mirrors updates into Business Sync v2 `ops_replica_log` + `ops_revision_audit`)
+    - `POST /api/v1/devices/owner/work-items` (records Owner-governed catalog/policy work items in `ops_work_items`)
+- `app/modules/sync/service.py`:
+  - Extended Business Sync v2 `V2_ENABLED_DOMAINS` to `{"customer", "branch_settings", "work_items"}` and `V2_PAGE_DOMAINS` (`administration` -> `{"branch_settings", "work_items"}`, `sales` -> `{"customer", "branch_settings"}`).
+  - Added `_v2_apply_branch_settings()`, `_v2_apply_work_items()`, `record_direct_branch_setting_change()`, conflict detection on stale `base_revision`, and signed `snap1.` snapshot materialization for `branch_settings` and `work_items`.
+- `.ai/tests/test_operational_sync.py`: Added `OwnerAdministrationAndSyncV2Tests` covering non-owner & secondary-owner denial, dynamic quota enforcement, enroll/assign/revoke/license-rotate, plan-bounded permission updates, direct branch settings + rejection of device-local printers, and v2 commands/conflict/changes/signed snapshot.
+
+**Checks run:**
+- `python -m py_compile` on all 4 modified runtime Python files: exit 0.
+- `test_device_system_sync.py`: 22/22 PASS.
+- `test_operational_sync.py` (`SyncV2AndDeviceCommandTests` + `OwnerAdministrationAndSyncV2Tests`): 3/3 PASS.
+
+**Deployment / Remaining requirements:**
+- Zero new SQL migrations required (reuses existing `ops_branch_settings`, `ops_work_items`, `ops_replica_log`, `syn_replica_identity`, `syn_replica_checkpoints`, `ops_revision_audit`, `org_devices`, `org_licenses`, `org_tenant_role_permissions`, `org_audit_logs`).
+- Operator must pull `Publish` on Hosting and restart Passenger before Phase 2 live two-emulator testing.

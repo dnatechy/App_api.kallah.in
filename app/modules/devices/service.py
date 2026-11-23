@@ -407,6 +407,14 @@ def get_status(session: dict):
             "did":session["device_id"],"tid":session["tenant_id"],
             "bid":session["branch_id"]
         }).mappings().first()
+        owner_device_id = None
+        if row is not None:
+            from app.modules.devices.system_sync import resolve_owner_device_id
+            owner_device_id = resolve_owner_device_id(db, {
+                "tid": row["tenant_id"],
+                "bid": row["branch_id"],
+                "did": row["device_id"],
+            })
     if row is None or row["activation_claimed_at"] is None:
         raise ApiError(403, "ACTIVATION_REQUIRED", "Device not activated")
     actor = dict(row)
@@ -430,6 +438,12 @@ def get_status(session: dict):
         "tenant_name":actor["tenant_name"],"branch_name":actor["branch_name"],
         "branch_code":actor["branch_code"],"business_type":actor["business_type"],
         "plan":actor["plan_code"],"license_expires_at":_time_iso(actor["valid_until"]),
+        "owner_device_id": owner_device_id,
+        "is_owner_device": bool(
+            role_code == "owner"
+            and owner_device_id is not None
+            and owner_device_id == actor["device_id"]
+        ),
         "installation_key_revision":hashlib.sha256(
             b"kallah-install-key-revision-v1:" + bytes(actor["install_key_digest"])
         ).hexdigest(),
@@ -726,4 +740,899 @@ def submit_device_command_result(session: dict, command_uid: str, body: dict) ->
         "request_uid": request_uid,
         "installation_uid": installation_uid,
         "accepted": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# POS Owner Device Management, Branch Permissions, Branch Settings & Work Items
+# Reuses existing Hosting tables only (org_devices, org_licenses, org_plans,
+# org_users, org_user_branches, org_tenant_role_permissions, ops_branch_settings,
+# ops_work_items, ops_replica_log, ops_revision_audit, org_audit_logs).
+# ---------------------------------------------------------------------------
+
+OWNER_STAFF_ROLES = frozenset({"employee", "senior_employee", "manager"})
+
+
+def _lock_sql(engine) -> str:
+    return "" if engine.dialect.name == "sqlite" else " FOR UPDATE"
+
+
+def _now_ms() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def _as_naive_utc(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
+    return None
+
+
+def _new_activation_key() -> tuple[str, bytes]:
+    symbols = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    raw = "".join(secrets.choice(symbols) for _ in range(16))
+    value = "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+    return value, hashlib.sha256(value.encode("ascii")).digest()
+
+
+def _write_org_audit(db, scope, event_code: str, outcome: str, reason_code: str | None = None):
+    from sqlalchemy import inspect as sa_inspect
+    if not sa_inspect(db).has_table("org_audit_logs"):
+        return
+    db.execute(text("""
+        INSERT INTO org_audit_logs
+        (tenant_id, branch_id, actor_user_id, device_id, event_code, outcome, reason_code)
+        VALUES (:tid, :bid, :uid, :did, :ev, :out, :rc)
+    """), {
+        "tid": scope["tid"], "bid": scope["bid"],
+        "uid": scope["uid"], "did": scope["did"],
+        "ev": event_code[:40], "out": outcome[:12],
+        "rc": reason_code[:32] if reason_code else None,
+    })
+
+
+def _upsert_ops_branch_setting(db, scope, setting_code: str, value_dict: dict, now_ms: int) -> tuple[str, int]:
+    from sqlalchemy import inspect as sa_inspect
+    if not sa_inspect(db).has_table("ops_branch_settings"):
+        raise ApiError(503, "BRANCH_SETTINGS_SCHEMA_REQUIRED",
+                       "ops_branch_settings table is not installed")
+    encoded = json.dumps(value_dict, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    existing = db.execute(text("""
+        SELECT record_uid, config_version, record_version
+        FROM ops_branch_settings
+        WHERE tenant_id=:tid AND branch_id=:bid
+          AND owner_scope='BRANCH' AND setting_code=:code
+        LIMIT 1
+    """), {**scope, "code": setting_code}).mappings().first()
+    if existing is None:
+        record_uid = f"bset:{scope['bid']}:{setting_code}"[:128]
+        db.execute(text("""
+            INSERT INTO ops_branch_settings
+            (tenant_id, branch_id, record_uid, setting_code, owner_scope,
+             config_version, value_json, record_version, modified_at_ms, deleted_at_ms)
+            VALUES (:tid, :bid, :ruid, :code, 'BRANCH', 1, :vjson, 1, :now, NULL)
+        """), {**scope, "ruid": record_uid, "code": setting_code, "vjson": encoded, "now": now_ms})
+        return record_uid, 1
+    new_cfg_ver = int(existing["config_version"]) + 1
+    db.execute(text("""
+        UPDATE ops_branch_settings
+        SET value_json=:vjson, config_version=:cver,
+            record_version=record_version+1, modified_at_ms=:now, deleted_at_ms=NULL
+        WHERE branch_id=:bid AND record_uid=:ruid
+    """), {
+        "vjson": encoded, "cver": new_cfg_ver, "now": now_ms,
+        "bid": scope["bid"], "ruid": existing["record_uid"],
+    })
+    return str(existing["record_uid"]), new_cfg_ver
+
+
+def _record_ops_work_item(
+    db, scope, *, source_kind: str, source_uid: str, action_code: str,
+    state: str, reason: str, assignee_uid: str | None = None,
+    now_ms: int | None = None,
+) -> str | None:
+    from sqlalchemy import inspect as sa_inspect
+    if not sa_inspect(db).has_table("ops_work_items"):
+        return None
+    ts = now_ms if now_ms is not None else _now_ms()
+    record_uid = f"owi:{uuid4().hex}"
+    req_key = f"{action_code.lower()}:{scope['bid']}:{ts}:{uuid4().hex[:8]}"[:128]
+    db.execute(text("""
+        INSERT INTO ops_work_items
+        (tenant_id, branch_id, record_uid, source_kind, source_uid, action_code,
+         state, requested_by, assignee_uid, reason, request_key,
+         record_version, modified_at_ms)
+        VALUES (:tid, :bid, :ruid, :skind, :suid, :acode, :state, :reqby,
+                :assign, :reason, :rkey, 1, :now)
+    """), {
+        "tid": scope["tid"], "bid": scope["bid"], "ruid": record_uid,
+        "skind": source_kind[:64], "suid": source_uid[:128],
+        "acode": action_code[:64], "state": state[:64],
+        "reqby": f"user:{scope['uid']}", "assign": assignee_uid,
+        "reason": reason.strip()[:250] if reason else None,
+        "rkey": req_key, "now": ts,
+    })
+    return record_uid
+
+
+def _require_designated_owner_device(db, session: dict, feature_candidates: tuple[str, ...]):
+    from app.core.business_access import load_business_policy
+    from app.modules.devices.system_sync import resolve_owner_device_id
+
+    scope, plan, decisions = load_business_policy(db, session)
+    role_code = str(session.get("role_code") or "").strip().lower()
+    if role_code != "owner":
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "OWNER_ROLE_REQUIRED")
+        raise ApiError(403, "OWNER_DEVICE_REQUIRED",
+                       "Only the designated Owner device can perform this operation")
+    # Confirm active owner assignment in DB (never trust token role alone).
+    now = _utc_now()
+    owner_assign = db.execute(text("""
+        SELECT role_code FROM org_user_branches
+        WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid
+          AND status='active' AND role_code='owner'
+          AND access_from<=:now AND (access_until IS NULL OR access_until>:now)
+        LIMIT 1
+    """), {**scope, "now": now}).first()
+    if owner_assign is None:
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "OWNER_ASSIGNMENT_INACTIVE")
+        raise ApiError(403, "OWNER_DEVICE_REQUIRED", "Active Owner branch assignment required")
+
+    owner_device_id = resolve_owner_device_id(db, scope)
+    if owner_device_id is None:
+        # First verified active owner device claims explicit designation safely.
+        now_ms = _now_ms()
+        from sqlalchemy import inspect as sa_inspect
+        if sa_inspect(db).has_table("ops_branch_settings"):
+            _upsert_ops_branch_setting(db, scope, "security.owner_device_id", {
+                "device_id": scope["did"],
+                "designated_by_user_id": scope["uid"],
+                "designated_at_ms": now_ms,
+            }, now_ms)
+        owner_device_id = scope["did"]
+    if owner_device_id != scope["did"]:
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "SECONDARY_OWNER_DEVICE")
+        raise ApiError(
+            403, "OWNER_DEVICE_REQUIRED",
+            "Only the designated primary Owner device can manage branch devices and permissions",
+        )
+
+    # Check canonical feature permission if registered in org_features.
+    matched_any = False
+    for code in feature_candidates:
+        dec = decisions.get(code)
+        if dec is not None:
+            matched_any = True
+            if dec.allowed:
+                return scope, plan, decisions, owner_device_id
+    if matched_any:
+        raise ApiError(403, "FEATURE_DENIED",
+                       "Required administration permission is not enabled for this branch")
+    return scope, plan, decisions, owner_device_id
+
+
+def _load_device_assignments_map(db, scope) -> dict[str, int]:
+    from sqlalchemy import inspect as sa_inspect
+    if not sa_inspect(db).has_table("ops_branch_settings"):
+        return {}
+    row = db.execute(text("""
+        SELECT value_json FROM ops_branch_settings
+        WHERE tenant_id=:tid AND branch_id=:bid
+          AND owner_scope='BRANCH' AND setting_code='security.device_assignments'
+          AND deleted_at_ms IS NULL
+        LIMIT 1
+    """), scope).mappings().first()
+    if not row or not row.get("value_json"):
+        return {}
+    try:
+        parsed = json.loads(row["value_json"])
+        raw = parsed.get("device_users") if isinstance(parsed, dict) else None
+        if isinstance(raw, dict):
+            return {str(k): int(v) for k, v in raw.items() if str(k).isdigit() and isinstance(v, int) and v > 0}
+    except Exception:
+        pass
+    return {}
+
+
+def _check_branch_feature_ceiling(db, scope, plan, feature_ids: list[int]) -> dict[int, dict]:
+    """Return {feature_id: feature_row} verified against plan tier, entitlements,
+    branch module overrides, branch feature overrides, and non-system-owner-only."""
+    from app.core import feature_policy
+    if not feature_ids:
+        return {}
+    ph = ",".join(f":f{i}" for i in range(len(feature_ids)))
+    fparams = {f"f{i}": fid for i, fid in enumerate(feature_ids)}
+    rows = db.execute(text(f"""
+        SELECT f.feature_id, f.feature_code, f.feature_group, f.status,
+               f.min_plan_level, f.is_system_owner_only,
+               e.is_enabled AS entitlement, b.is_enabled AS branch_override
+        FROM org_features f
+        LEFT JOIN org_plan_entitlements e
+          ON e.feature_id=f.feature_id AND e.plan_id=:pid
+        LEFT JOIN org_branch_feature_overrides b
+          ON b.feature_id=f.feature_id AND b.tenant_id=:tid AND b.branch_id=:bid
+        WHERE f.feature_id IN ({ph})
+    """), {**scope, "pid": plan["plan_id"], **fparams}).mappings().all()
+    mod_overrides = dict(db.execute(text("""
+        SELECT module_code, is_enabled FROM org_branch_module_overrides
+        WHERE tenant_id=:tid AND branch_id=:bid
+    """), scope).all())
+    by_id = {}
+    for r in rows:
+        f = dict(r)
+        if feature_policy.enabled(f.get("is_system_owner_only")):
+            raise ApiError(403, "SYSTEM_CONTROL",
+                           f"Feature {f['feature_code']} is system-owner controlled")
+        if not feature_policy.plan_feature_enabled(f, plan, f.get("entitlement")):
+            raise ApiError(403, "PLAN_DENIED",
+                           f"Feature {f['feature_code']} is not enabled in the current branch plan")
+        mod_code = feature_policy.module_for_feature(f)
+        if mod_code in mod_overrides and not feature_policy.enabled(mod_overrides[mod_code]):
+            raise ApiError(403, "MODULE_DISABLED",
+                           f"Module {mod_code} is disabled for this branch")
+        if f.get("branch_override") is not None and not feature_policy.enabled(f["branch_override"]):
+            raise ApiError(403, "BRANCH_DISABLED",
+                           f"Feature {f['feature_code']} is disabled for this branch")
+        by_id[int(f["feature_id"])] = f
+    return by_id
+
+
+def owner_enroll_device(session: dict, body: dict) -> dict:
+    """Designated Owner Device prepares an additional staff device within dynamic plan quota."""
+    label = str(body.get("device_label") or "").strip()
+    platform = str(body.get("platform") or "").strip().lower()
+    staff_user_id = body.get("staff_user_id")
+    role_code = str(body.get("role_code") or "").strip().lower()
+    allowed_modules = body.get("allowed_modules")
+    reason = str(body.get("reason") or "Owner enrolled staff device").strip()
+
+    if not label or len(label) > 80:
+        raise ApiError(400, "INVALID_INPUT", "device_label must be 1 to 80 characters")
+    if platform not in ("android", "windows"):
+        raise ApiError(400, "INVALID_PLATFORM", "platform must be android or windows")
+    if type(staff_user_id) is not int or staff_user_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "Valid staff_user_id is required")
+    if role_code not in OWNER_STAFF_ROLES:
+        raise ApiError(400, "INVALID_ROLE", "role_code must be employee, senior_employee, or manager")
+    if allowed_modules is not None and (
+        not isinstance(allowed_modules, list)
+        or not all(isinstance(m, str) and m.strip() for m in allowed_modules)
+    ):
+        raise ApiError(400, "INVALID_INPUT", "allowed_modules must be a list of module keys")
+
+    engine = get_engine()
+    now = _utc_now()
+    now_ms = _now_ms()
+    lock = _lock_sql(engine)
+    with engine.begin() as db:
+        scope, plan, _, _ = _require_designated_owner_device(
+            db, session,
+            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+        )
+        lic = db.execute(text(f"""
+            SELECT l.license_id, l.plan_id, l.status, l.valid_from, l.valid_until,
+                   p.device_limit, p.plan_code, p.plan_name, p.status AS plan_status
+            FROM org_licenses l
+            JOIN org_plans p ON p.plan_id=l.plan_id
+            WHERE l.tenant_id=:tid AND l.branch_id=:bid AND l.status='active'
+            ORDER BY l.license_id DESC LIMIT 1{lock}
+        """), scope).mappings().first()
+        lic_until = _as_naive_utc(lic["valid_until"]) if lic else None
+        lic_from = _as_naive_utc(lic["valid_from"]) if lic else None
+        if (lic is None or lic["plan_status"] != "active"
+                or lic_until is None or lic_until <= now
+                or (lic_from is not None and lic_from > now)):
+            raise ApiError(403, "LICENSE_INACTIVE", "Active branch license required")
+        device_limit = int(lic["device_limit"])
+        used_count = int(db.execute(text("""
+            SELECT COUNT(*) FROM org_devices
+            WHERE license_id=:lid AND status='active' AND revoked_at IS NULL
+        """), {"lid": lic["license_id"]}).scalar_one())
+        if used_count >= device_limit:
+            _write_org_audit(db, scope, "OWNER_ENROLL_DEVICE", "denied", "DEVICE_LIMIT_REACHED")
+            raise ApiError(
+                403, "DEVICE_LIMIT_REACHED",
+                f"Device quota reached ({used_count}/{device_limit} allowed by {lic['plan_name']} plan)",
+                details={"used": used_count, "limit": device_limit, "plan_code": lic["plan_code"]},
+            )
+
+        # Verify target staff member belongs to this active branch.
+        staff = db.execute(text("""
+            SELECT ub.assignment_id, ub.role_code, u.user_id, u.status AS user_status
+            FROM org_user_branches ub
+            JOIN org_users u ON u.user_id=ub.user_id AND u.tenant_id=ub.tenant_id
+            WHERE ub.tenant_id=:tid AND ub.branch_id=:bid AND ub.user_id=:suid
+              AND ub.status='active' AND u.status='active'
+              AND ub.access_from<=:now AND (ub.access_until IS NULL OR ub.access_until>:now)
+            LIMIT 1
+        """), {**scope, "suid": staff_user_id, "now": now}).mappings().first()
+        if staff is None:
+            raise ApiError(404, "STAFF_NOT_FOUND", "Selected staff member is not active in this branch")
+
+        # Validate allowed_modules against active plan/branch modules if provided.
+        if allowed_modules:
+            from app.core import feature_policy
+            mod_overrides = dict(db.execute(text("""
+                SELECT module_code, is_enabled FROM org_branch_module_overrides
+                WHERE tenant_id=:tid AND branch_id=:bid
+            """), scope).all())
+            all_features = db.execute(text("""
+                SELECT f.feature_id, f.feature_code, f.feature_group, f.status,
+                       f.min_plan_level, f.is_system_owner_only,
+                       e.is_enabled AS entitlement, b.is_enabled AS branch_override
+                FROM org_features f
+                LEFT JOIN org_plan_entitlements e
+                  ON e.feature_id=f.feature_id AND e.plan_id=:pid
+                LEFT JOIN org_branch_feature_overrides b
+                  ON b.feature_id=f.feature_id AND b.tenant_id=:tid AND b.branch_id=:bid
+            """), {**scope, "pid": plan["plan_id"]}).mappings().all()
+            alias_map = {
+                "administration": "admin",
+                "customers": "customer",
+                "suppliers": "supplier",
+                "expenses": "expense",
+                "employees": "employee",
+            }
+            normalized_mods = {alias_map.get(m.strip().lower(), m.strip().lower()) for m in allowed_modules}
+            eligible_by_mod: dict[str, list[int]] = {}
+            for f in all_features:
+                mc = feature_policy.module_for_feature(f)
+                if (mc in mod_overrides and not feature_policy.enabled(mod_overrides[mc])):
+                    continue
+                if (f.get("branch_override") is not None
+                        and not feature_policy.enabled(f["branch_override"])):
+                    continue
+                if feature_policy.plan_feature_enabled(f, plan, f.get("entitlement")):
+                    eligible_by_mod.setdefault(mc, []).append(int(f["feature_id"]))
+            unavailable = sorted(m for m in normalized_mods if m not in eligible_by_mod)
+            if unavailable:
+                raise ApiError(
+                    403, "PLAN_DENIED",
+                    f"Modules unavailable on this branch plan: {', '.join(unavailable)}",
+                )
+
+        install_key, install_digest = _new_activation_key()
+        created = db.execute(text("""
+            INSERT INTO org_devices
+            (tenant_id, branch_id, license_id, install_key_digest, platform,
+             device_label, status, activated_at, updated_at)
+            VALUES (:tid, :bid, :lid, :digest, :platform, :label, 'active', :now, :now)
+        """), {
+            "tid": scope["tid"], "bid": scope["bid"], "lid": lic["license_id"],
+            "digest": install_digest, "platform": platform, "label": label, "now": now,
+        })
+        new_device_id = int(created.lastrowid)
+
+        # Persist staff assignment mapping in ops_branch_settings.
+        from sqlalchemy import inspect as sa_inspect
+        if sa_inspect(db).has_table("ops_branch_settings"):
+            amap = _load_device_assignments_map(db, scope)
+            amap[str(new_device_id)] = staff_user_id
+            _upsert_ops_branch_setting(
+                db, scope, "security.device_assignments", {"device_users": amap}, now_ms
+            )
+
+        # Update non-owner staff role in org_user_branches if different.
+        if staff["role_code"] != "owner" and staff["role_code"] != role_code:
+            db.execute(text("""
+                UPDATE org_user_branches SET role_code=:role, updated_at=:now
+                WHERE assignment_id=:aid AND tenant_id=:tid AND branch_id=:bid
+            """), {"role": role_code, "now": now, "aid": staff["assignment_id"],
+                   "tid": scope["tid"], "bid": scope["bid"]})
+
+        work_uid = _record_ops_work_item(
+            db, scope, source_kind="DEVICE_ENROLLMENT",
+            source_uid=f"device:{new_device_id}", action_code="PREPARE_STAFF_DEVICE",
+            state="COMPLETED", reason=reason, assignee_uid=f"user:{staff_user_id}",
+            now_ms=now_ms,
+        )
+        _write_org_audit(db, scope, "OWNER_ENROLL_DEVICE", "success", "ENROLLED")
+
+    return {
+        "device_id": new_device_id,
+        "device_label": label,
+        "platform": platform,
+        "status": "active",
+        "staff_user_id": staff_user_id,
+        "role_code": role_code,
+        "one_time_install_key": install_key,
+        "work_item_uid": work_uid,
+        "quota": {"used": used_count + 1, "limit": device_limit},
+    }
+
+
+def owner_assign_device(session: dict, target_device_id: int, body: dict) -> dict:
+    """Designated Owner Device reassigns a non-owner branch device to another active staff member."""
+    if type(target_device_id) is not int or target_device_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "Valid device_id required")
+    staff_user_id = body.get("staff_user_id")
+    role_code = str(body.get("role_code") or "").strip().lower()
+    new_label = body.get("device_label")
+    reason = str(body.get("reason") or "Owner device reassignment").strip()
+    if type(staff_user_id) is not int or staff_user_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "Valid staff_user_id required")
+    if role_code not in OWNER_STAFF_ROLES:
+        raise ApiError(400, "INVALID_ROLE", "role_code must be employee, senior_employee, or manager")
+    if new_label is not None:
+        new_label = str(new_label).strip()
+        if not new_label or len(new_label) > 80:
+            raise ApiError(400, "INVALID_INPUT", "device_label must be 1 to 80 characters")
+
+    engine = get_engine()
+    now = _utc_now()
+    now_ms = _now_ms()
+    with engine.begin() as db:
+        scope, _, _, owner_device_id = _require_designated_owner_device(
+            db, session,
+            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+        )
+        if target_device_id == owner_device_id:
+            raise ApiError(409, "OWNER_DEVICE_PROTECTED",
+                           "Cannot reassign the designated primary Owner device locally")
+        target = db.execute(text("""
+            SELECT device_id, device_label, status, revoked_at
+            FROM org_devices
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:tdid
+        """), {**scope, "tdid": target_device_id}).mappings().first()
+        if target is None or target["status"] != "active" or target["revoked_at"] is not None:
+            raise ApiError(404, "DEVICE_UNAVAILABLE", "Target device is not active in this branch")
+
+        staff = db.execute(text("""
+            SELECT ub.assignment_id, ub.role_code
+            FROM org_user_branches ub
+            JOIN org_users u ON u.user_id=ub.user_id AND u.tenant_id=ub.tenant_id
+            WHERE ub.tenant_id=:tid AND ub.branch_id=:bid AND ub.user_id=:suid
+              AND ub.status='active' AND u.status='active'
+              AND ub.access_from<=:now AND (ub.access_until IS NULL OR ub.access_until>:now)
+            LIMIT 1
+        """), {**scope, "suid": staff_user_id, "now": now}).mappings().first()
+        if staff is None:
+            raise ApiError(404, "STAFF_NOT_FOUND", "Selected staff member is not active in this branch")
+
+        if new_label:
+            db.execute(text("""
+                UPDATE org_devices SET device_label=:label, updated_at=:now
+                WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:tdid
+            """), {"label": new_label, "now": now, "tid": scope["tid"],
+                   "bid": scope["bid"], "tdid": target_device_id})
+        if staff["role_code"] != "owner" and staff["role_code"] != role_code:
+            db.execute(text("""
+                UPDATE org_user_branches SET role_code=:role, updated_at=:now
+                WHERE assignment_id=:aid AND tenant_id=:tid AND branch_id=:bid
+            """), {"role": role_code, "now": now, "aid": staff["assignment_id"],
+                   "tid": scope["tid"], "bid": scope["bid"]})
+
+        from sqlalchemy import inspect as sa_inspect
+        if sa_inspect(db).has_table("ops_branch_settings"):
+            amap = _load_device_assignments_map(db, scope)
+            amap[str(target_device_id)] = staff_user_id
+            _upsert_ops_branch_setting(
+                db, scope, "security.device_assignments", {"device_users": amap}, now_ms
+            )
+        work_uid = _record_ops_work_item(
+            db, scope, source_kind="DEVICE_REASSIGNMENT",
+            source_uid=f"device:{target_device_id}", action_code="REASSIGN_DEVICE",
+            state="COMPLETED", reason=reason, assignee_uid=f"user:{staff_user_id}",
+            now_ms=now_ms,
+        )
+        _write_org_audit(db, scope, "OWNER_ASSIGN_DEVICE", "success", "REASSIGNED")
+
+    return {
+        "device_id": target_device_id,
+        "device_label": new_label or target["device_label"],
+        "staff_user_id": staff_user_id,
+        "role_code": role_code,
+        "work_item_uid": work_uid,
+    }
+
+
+def owner_revoke_device(session: dict, target_device_id: int, body: dict) -> dict:
+    """Designated Owner Device revokes a non-owner branch device and all its active sessions."""
+    if type(target_device_id) is not int or target_device_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "Valid device_id required")
+    reason = str(body.get("reason") or "").strip()
+    if not reason or len(reason) > 240:
+        raise ApiError(400, "REASON_REQUIRED", "Provide a revocation reason (1 to 240 characters)")
+
+    engine = get_engine()
+    now = _utc_now()
+    now_ms = _now_ms()
+    with engine.begin() as db:
+        scope, _, _, owner_device_id = _require_designated_owner_device(
+            db, session,
+            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+        )
+        if target_device_id == owner_device_id:
+            raise ApiError(409, "OWNER_DEVICE_PROTECTED",
+                           "Cannot revoke the designated primary Owner device locally")
+        target = db.execute(text("""
+            SELECT device_id, device_label, status, revoked_at
+            FROM org_devices
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:tdid
+        """), {**scope, "tdid": target_device_id}).mappings().first()
+        if target is None:
+            raise ApiError(404, "DEVICE_NOT_FOUND", "Target device not found in this branch")
+        if target["status"] == "revoked" or target["revoked_at"] is not None:
+            raise ApiError(409, "ALREADY_REVOKED", "Target device is already revoked")
+
+        db.execute(text("""
+            UPDATE org_devices
+            SET status='revoked', revoked_at=:now, updated_at=:now
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:tdid
+        """), {**scope, "tdid": target_device_id, "now": now})
+        revoked_sessions = db.execute(text("""
+            UPDATE org_auth_sessions
+            SET revoked_at=:now
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:tdid
+              AND revoked_at IS NULL
+        """), {**scope, "tdid": target_device_id, "now": now}).rowcount
+
+        from sqlalchemy import inspect as sa_inspect
+        if sa_inspect(db).has_table("ops_branch_settings"):
+            amap = _load_device_assignments_map(db, scope)
+            if amap.pop(str(target_device_id), None) is not None:
+                _upsert_ops_branch_setting(
+                    db, scope, "security.device_assignments", {"device_users": amap}, now_ms
+                )
+        work_uid = _record_ops_work_item(
+            db, scope, source_kind="DEVICE_REVOCATION",
+            source_uid=f"device:{target_device_id}", action_code="REVOKE_DEVICE",
+            state="COMPLETED", reason=reason, now_ms=now_ms,
+        )
+        _write_org_audit(db, scope, "OWNER_REVOKE_DEVICE", "success", "REVOKED")
+
+    return {
+        "device_id": target_device_id,
+        "status": "revoked",
+        "revoked_sessions": int(revoked_sessions or 0),
+        "work_item_uid": work_uid,
+    }
+
+
+def owner_rotate_license(session: dict, body: dict) -> dict:
+    """Designated Owner Device rotates the active branch license activation key."""
+    reason = str(body.get("reason") or "").strip()
+    if not reason or len(reason) > 240:
+        raise ApiError(400, "REASON_REQUIRED", "Provide a reason for license key rotation")
+
+    engine = get_engine()
+    now = _utc_now()
+    now_ms = _now_ms()
+    lock = _lock_sql(engine)
+    with engine.begin() as db:
+        scope, _, _, _ = _require_designated_owner_device(
+            db, session,
+            ("admin.license_devices.device_reassignment_request", "admin.manage", "admin.view"),
+        )
+        lic = db.execute(text(f"""
+            SELECT license_id, status, valid_until
+            FROM org_licenses
+            WHERE tenant_id=:tid AND branch_id=:bid AND status='active'
+            ORDER BY license_id DESC LIMIT 1{lock}
+        """), scope).mappings().first()
+        lic_until = _as_naive_utc(lic["valid_until"]) if lic else None
+        if lic is None or lic_until is None or lic_until <= now:
+            raise ApiError(403, "LICENSE_INACTIVE", "Active current branch license required")
+
+        new_key, key_digest = _new_activation_key()
+        wrapped = None
+        try:
+            from app.modules.platform_admin import license_key_vault as vault
+            wrapped = vault.wrap_license_key(new_key, lic["license_id"], scope["tid"], scope["bid"])
+        except RuntimeError:
+            wrapped = None
+
+        from sqlalchemy import inspect as sa_inspect
+        lic_cols = {c["name"] for c in sa_inspect(db).get_columns("org_licenses")}
+        if wrapped is not None and "activation_key_wrapped" in lic_cols:
+            db.execute(text("""
+                UPDATE org_licenses
+                SET activation_key_digest=:digest, activation_key_wrapped=:wrapped, updated_at=:now
+                WHERE license_id=:lid AND tenant_id=:tid AND branch_id=:bid
+            """), {"digest": key_digest, "wrapped": wrapped, "now": now,
+                   "lid": lic["license_id"], "tid": scope["tid"], "bid": scope["bid"]})
+        else:
+            db.execute(text("""
+                UPDATE org_licenses
+                SET activation_key_digest=:digest, updated_at=:now
+                WHERE license_id=:lid AND tenant_id=:tid AND branch_id=:bid
+            """), {"digest": key_digest, "now": now,
+                   "lid": lic["license_id"], "tid": scope["tid"], "bid": scope["bid"]})
+
+        work_uid = _record_ops_work_item(
+            db, scope, source_kind="LICENSE_ROTATION",
+            source_uid=f"license:{lic['license_id']}", action_code="ROTATE_LICENSE_KEY",
+            state="COMPLETED", reason=reason, now_ms=now_ms,
+        )
+        _write_org_audit(db, scope, "OWNER_ROTATE_LICENSE", "success", "ROTATED")
+
+    return {
+        "license_id": int(lic["license_id"]),
+        "one_time_activation_key": new_key,
+        "rotated_at": _time_iso(now),
+        "work_item_uid": work_uid,
+    }
+
+
+def owner_list_permissions(session: dict, args) -> dict:
+    """Return branch role/user permission grants and plan eligibility for Owner management UI."""
+    target_role = str(args.get("role_code") or "senior_employee").strip().lower()
+    if target_role not in OWNER_STAFF_ROLES:
+        raise ApiError(400, "INVALID_ROLE", "role_code must be employee, senior_employee, or manager")
+    raw_uid = args.get("user_id", "0")
+    try:
+        target_user_id = int(raw_uid)
+    except (TypeError, ValueError):
+        raise ApiError(400, "INVALID_INPUT", "Invalid user_id") from None
+    if target_user_id < 0:
+        raise ApiError(400, "INVALID_INPUT", "Invalid user_id")
+
+    from app.core import feature_policy
+    with get_engine().connect() as db:
+        scope, plan, _, _ = _require_designated_owner_device(
+            db, session,
+            ("admin.access_security.role_permission_matrix", "admin.view"),
+        )
+        features = db.execute(text("""
+            SELECT f.feature_id, f.feature_code, f.feature_name, f.feature_group,
+                   f.status, f.min_plan_level, f.is_system_owner_only,
+                   e.is_enabled AS entitlement, b.is_enabled AS branch_override
+            FROM org_features f
+            LEFT JOIN org_plan_entitlements e
+              ON e.feature_id=f.feature_id AND e.plan_id=:pid
+            LEFT JOIN org_branch_feature_overrides b
+              ON b.feature_id=f.feature_id AND b.tenant_id=:tid AND b.branch_id=:bid
+            ORDER BY f.feature_code ASC
+        """), {**scope, "pid": plan["plan_id"]}).mappings().all()
+        mod_overrides = dict(db.execute(text("""
+            SELECT module_code, is_enabled FROM org_branch_module_overrides
+            WHERE tenant_id=:tid AND branch_id=:bid
+        """), scope).all())
+        rules = db.execute(text("""
+            SELECT branch_id, user_id, role_code, feature_id, is_allowed
+            FROM org_tenant_role_permissions
+            WHERE tenant_id=:tid AND branch_id IN (0, :bid)
+              AND user_id IN (0, :tuid) AND role_code=:role
+        """), {**scope, "tuid": target_user_id, "role": target_role}).mappings().all()
+        rule_list = [dict(r, tenant_id=scope["tid"]) for r in rules]
+
+        items = []
+        for f in features:
+            fd = dict(f)
+            mc = feature_policy.module_for_feature(fd)
+            dec = feature_policy.evaluate(
+                fd, plan, fd.get("entitlement"), fd.get("branch_override"),
+                {target_role}, rule_list,
+                tenant_id=scope["tid"], branch_id=scope["bid"],
+                user_id=target_user_id, module_override=mod_overrides.get(mc),
+            )
+            plan_ok = (
+                feature_policy.plan_feature_enabled(fd, plan, fd.get("entitlement"))
+                and not feature_policy.enabled(fd.get("is_system_owner_only"))
+                and (mc not in mod_overrides or feature_policy.enabled(mod_overrides[mc]))
+                and (fd.get("branch_override") is None or feature_policy.enabled(fd["branch_override"]))
+            )
+            items.append({
+                "feature_id": int(fd["feature_id"]),
+                "feature_code": fd["feature_code"],
+                "feature_name": fd["feature_name"] or fd["feature_code"],
+                "feature_group": fd["feature_group"] or mc,
+                "module_code": mc,
+                "eligible": bool(plan_ok),
+                "allowed": bool(dec.allowed),
+                "reason_code": dec.reason_code,
+            })
+    return {
+        "tenant_id": scope["tid"],
+        "branch_id": scope["bid"],
+        "role_code": target_role,
+        "user_id": target_user_id,
+        "features": items,
+    }
+
+
+def owner_update_permissions(session: dict, body: dict) -> dict:
+    """Designated Owner Device updates org_tenant_role_permissions within branch plan ceiling."""
+    target_role = str(body.get("target_role") or "").strip().lower()
+    target_user_id = body.get("target_user_id", 0)
+    grants = body.get("grants")
+    reason = str(body.get("reason") or "").strip()
+
+    if target_role not in OWNER_STAFF_ROLES:
+        raise ApiError(400, "INVALID_ROLE", "target_role must be employee, senior_employee, or manager")
+    if target_user_id is None:
+        target_user_id = 0
+    if type(target_user_id) is not int or target_user_id < 0:
+        raise ApiError(400, "INVALID_INPUT", "target_user_id must be 0 or a valid branch user ID")
+    if not isinstance(grants, dict) or not grants or len(grants) > 200:
+        raise ApiError(400, "INVALID_INPUT", "Provide 1 to 200 feature grants")
+    if not reason or len(reason) > 240:
+        raise ApiError(400, "REASON_REQUIRED", "Provide a reason (1 to 240 characters)")
+    for k, v in grants.items():
+        if not isinstance(k, str) or not k.strip() or type(v) is not bool:
+            raise ApiError(400, "INVALID_INPUT", "Each grant must map feature_code -> boolean")
+
+    engine = get_engine()
+    now = _utc_now()
+    now_ms = _now_ms()
+    with engine.begin() as db:
+        scope, plan, _, _ = _require_designated_owner_device(
+            db, session,
+            ("admin.access_security.function_permission_policy", "admin.manage", "admin.view"),
+        )
+        if target_user_id > 0:
+            member = db.execute(text("""
+                SELECT u.user_id FROM org_user_branches ub
+                JOIN org_users u ON u.user_id=ub.user_id AND u.tenant_id=ub.tenant_id
+                WHERE ub.tenant_id=:tid AND ub.branch_id=:bid AND ub.user_id=:tuid
+                  AND ub.status='active' AND u.status='active'
+                  AND ub.access_from<=:now AND (ub.access_until IS NULL OR ub.access_until>:now)
+                LIMIT 1
+            """), {**scope, "tuid": target_user_id, "now": now}).first()
+            if member is None:
+                raise ApiError(404, "STAFF_NOT_FOUND", "Target staff user is not active in this branch")
+
+        codes = sorted(grants.keys())
+        ph = ",".join(f":c{i}" for i in range(len(codes)))
+        cparams = {f"c{i}": code for i, code in enumerate(codes)}
+        frows = db.execute(text(f"""
+            SELECT feature_id, feature_code FROM org_features
+            WHERE feature_code IN ({ph})
+        """), cparams).mappings().all()
+        code_to_id = {r["feature_code"]: int(r["feature_id"]) for r in frows}
+        unknown = [c for c in codes if c not in code_to_id]
+        if unknown:
+            raise ApiError(400, "UNKNOWN_FEATURE", f"Unregistered feature code(s): {', '.join(unknown[:5])}")
+
+        # Enforce strict plan/branch/module ceiling for every grant=True.
+        grant_true_ids = [code_to_id[c] for c, val in grants.items() if val is True]
+        _check_branch_feature_ceiling(db, scope, plan, grant_true_ids)
+
+        updated_count = 0
+        for code, allowed_bool in grants.items():
+            fid = code_to_id[code]
+            allowed_int = 1 if allowed_bool else 0
+            existing = db.execute(text("""
+                SELECT is_allowed FROM org_tenant_role_permissions
+                WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:tuid
+                  AND role_code=:role AND feature_id=:fid
+            """), {
+                "tid": scope["tid"], "bid": scope["bid"], "tuid": target_user_id,
+                "role": target_role, "fid": fid,
+            }).mappings().first()
+            if existing is None:
+                db.execute(text("""
+                    INSERT INTO org_tenant_role_permissions
+                    (tenant_id, branch_id, user_id, role_code, feature_id, is_allowed, updated_at)
+                    VALUES (:tid, :bid, :tuid, :role, :fid, :allowed, :now)
+                """), {
+                    "tid": scope["tid"], "bid": scope["bid"], "tuid": target_user_id,
+                    "role": target_role, "fid": fid, "allowed": allowed_int, "now": now,
+                })
+                updated_count += 1
+            elif int(existing["is_allowed"]) != allowed_int:
+                db.execute(text("""
+                    UPDATE org_tenant_role_permissions
+                    SET is_allowed=:allowed, updated_at=:now
+                    WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:tuid
+                      AND role_code=:role AND feature_id=:fid
+                """), {
+                    "allowed": allowed_int, "now": now, "tid": scope["tid"],
+                    "bid": scope["bid"], "tuid": target_user_id,
+                    "role": target_role, "fid": fid,
+                })
+                updated_count += 1
+
+        work_uid = _record_ops_work_item(
+            db, scope, source_kind="POLICY_CHANGE",
+            source_uid=f"user:{target_user_id}" if target_user_id else f"role:{target_role}",
+            action_code="UPDATE_ROLE_PERMISSIONS", state="COMPLETED",
+            reason=reason,
+            assignee_uid=f"user:{target_user_id}" if target_user_id else None,
+            now_ms=now_ms,
+        )
+        _write_org_audit(db, scope, "OWNER_UPDATE_PERMISSIONS", "success", "UPDATED")
+
+    return {
+        "target_role": target_role,
+        "target_user_id": target_user_id,
+        "updated_count": updated_count,
+        "requested_count": len(grants),
+        "work_item_uid": work_uid,
+    }
+
+
+def get_branch_settings(session: dict) -> dict:
+    """Read branch-scoped replicated settings from ops_branch_settings."""
+    from app.core.business_access import load_business_policy
+    from app.modules.devices.system_sync import read_branch_settings
+    with get_engine().connect() as db:
+        scope, _, _ = load_business_policy(db, session)
+        settings = read_branch_settings(db, scope)
+    return {
+        "tenant_id": scope["tid"],
+        "branch_id": scope["bid"],
+        "settings": settings,
+    }
+
+
+def put_branch_settings(session: dict, body: dict) -> dict:
+    """Persist approved branch settings to ops_branch_settings and emit v2 replica log."""
+    from app.core.business_access import load_business_policy
+    from app.modules.devices.system_sync import REPLICABLE_BRANCH_SETTING_KEYS
+    from app.modules.sync import service as sync_service
+
+    setting_code = str(body.get("setting_code") or "").strip()
+    value = body.get("value")
+    if setting_code not in REPLICABLE_BRANCH_SETTING_KEYS:
+        raise ApiError(
+            400, "UNSUPPORTED_SETTING",
+            "Only approved replicable branch settings can be synced (device-local printers stay local)",
+        )
+    if not isinstance(value, dict):
+        raise ApiError(400, "INVALID_INPUT", "value must be a JSON object")
+
+    engine = get_engine()
+    now_ms = _now_ms()
+    with engine.begin() as db:
+        scope, _, decisions = load_business_policy(db, session)
+        role_code = str(session.get("role_code") or "").strip().lower()
+        if role_code not in ("owner", "manager"):
+            raise ApiError(403, "ROLE_DENIED", "Owner or Manager role required to update branch settings")
+        record_uid, cfg_ver = _upsert_ops_branch_setting(db, scope, setting_code, value, now_ms)
+        # Also mirror into Business Sync v2 change log when v2 schema is installed
+        # so counterpart devices using v2 pull receive the exact same revision.
+        sync_service.record_direct_branch_setting_change(
+            db, scope, setting_code, value, cfg_ver, now_ms, engine=engine
+        )
+        _write_org_audit(db, scope, "UPDATE_BRANCH_SETTINGS", "success", "SAVED")
+
+    return {
+        "tenant_id": scope["tid"],
+        "branch_id": scope["bid"],
+        "record_uid": record_uid,
+        "setting_code": setting_code,
+        "config_version": cfg_ver,
+        "value": value,
+    }
+
+
+def owner_create_work_item(session: dict, body: dict) -> dict:
+    """Stage/record an Owner-governed administrative work item (e.g. CATALOG_CHANGE)."""
+    source_kind = str(body.get("source_kind") or "").strip().upper()
+    source_uid = str(body.get("source_uid") or "").strip()
+    action_code = str(body.get("action_code") or "").strip().upper()
+    reason = str(body.get("reason") or "").strip()
+    if source_kind not in ("CATALOG_CHANGE", "POLICY_CHANGE", "LICENSE_ROTATION"):
+        raise ApiError(400, "INVALID_INPUT", "Unsupported work item source_kind")
+    if not source_uid or len(source_uid) > 128 or not action_code or len(action_code) > 64:
+        raise ApiError(400, "INVALID_INPUT", "Valid source_uid and action_code required")
+    if not reason or len(reason) > 240:
+        raise ApiError(400, "REASON_REQUIRED", "Provide a reason (1 to 240 characters)")
+
+    now_ms = _now_ms()
+    with get_engine().begin() as db:
+        scope, _, _, _ = _require_designated_owner_device(
+            db, session,
+            ("admin.system_maintenance.safe_cache_cleanup", "admin.manage", "admin.view"),
+        )
+        work_uid = _record_ops_work_item(
+            db, scope, source_kind=source_kind, source_uid=source_uid,
+            action_code=action_code, state="PENDING_REVIEW", reason=reason,
+            now_ms=now_ms,
+        )
+        if work_uid is None:
+            raise ApiError(503, "WORK_ITEMS_SCHEMA_REQUIRED", "ops_work_items table is not installed")
+        _write_org_audit(db, scope, "OWNER_WORK_ITEM", "success", "CREATED")
+
+    return {
+        "record_uid": work_uid,
+        "source_kind": source_kind,
+        "source_uid": source_uid,
+        "action_code": action_code,
+        "state": "PENDING_REVIEW",
     }
