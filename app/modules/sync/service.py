@@ -1031,10 +1031,17 @@ def _v2_authorize_inventory_command(decisions, session: dict, agg_kind: str, fn_
     exact = decisions.get(fn_key)
     if exact is not None:
         return bool(exact.allowed)
-    has_canonical_three_part = any(
-        k.startswith("inventory.") and k.count(".") == 2 for k in decisions
+    # Only enforce strict 3-part-only mode when canonical Inventory write keys
+    # are seeded in org_features; legacy/outdated feature catalogs fall back cleanly.
+    canonical_write_seeded = any(
+        k in decisions
+        for k in (
+            "inventory.products.create_product",
+            "inventory.count_adjust.post_adjustment",
+            "inventory.stock_ledger.idempotent_posting",
+        )
     )
-    if has_canonical_three_part:
+    if canonical_write_seeded:
         return False
     parts = fn_key.split(".")
     if len(parts) >= 2 and parts[0] == "inventory":
@@ -1049,8 +1056,11 @@ def _v2_authorize_inventory_command(decisions, session: dict, agg_kind: str, fn_
     legacy = decisions.get(legacy_key)
     if legacy is not None:
         return bool(legacy.allowed)
-    view = decisions.get("inventory.view")
-    return bool(role in ("owner", "manager") and view is not None and view.allowed)
+    any_inv_allowed = any(
+        k.lower().startswith("inventory.") and bool(d.allowed)
+        for k, d in decisions.items()
+    )
+    return bool(role in ("owner", "manager") and any_inv_allowed)
 
 
 def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
