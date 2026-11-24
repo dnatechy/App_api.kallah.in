@@ -417,31 +417,77 @@ V2_INVENTORY_DOMAINS = frozenset({
     "inv_stock_reservation",
     "inv_stock_cost",
 })
-V2_ENABLED_DOMAINS = frozenset({"customer", "branch_settings", "work_items"}) | V2_INVENTORY_DOMAINS
+V2_MODULE_DOMAINS = frozenset({
+    "supplier",
+    "supplier_catalog",
+    "crm_group",
+    "crm_engagement",
+    "sales_document",
+    "order_document",
+    "purchase_document",
+    "return_document",
+    "cash_register",
+    "credit_obligation",
+    "expense_entry",
+    "staff_hr",
+    "branch_ops",
+    "asset_ops",
+    "report_def",
+})
+V2_ENABLED_DOMAINS = frozenset({"customer", "branch_settings", "work_items"}) | V2_INVENTORY_DOMAINS | V2_MODULE_DOMAINS
 V2_PAGE_DOMAINS = {
-    "customers": frozenset({"customer"}),
-    "people": frozenset({"customer"}),
+    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
+    "people": frozenset({"customer", "supplier", "staff_hr"}),
+    "suppliers": frozenset({"supplier", "supplier_catalog", "purchase_document", "credit_obligation"}),
     "sales": frozenset({
-        "customer", "branch_settings", "inv_unit", "inv_category",
+        "customer", "branch_settings", "sales_document", "cash_register",
+        "credit_obligation", "inv_unit", "inv_category",
         "inv_product", "inv_branch_item", "inv_stock_movement",
         "inv_stock_reservation",
     }),
     "orders": frozenset({
-        "customer", "branch_settings", "inv_unit", "inv_product",
+        "customer", "branch_settings", "order_document", "inv_unit", "inv_product",
         "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
     }),
     "purchase": frozenset({
+        "supplier", "supplier_catalog", "purchase_document",
         "branch_settings", "work_items", "inv_unit", "inv_category",
         "inv_product", "inv_branch_item", "inv_stock_movement",
         "inv_stock_cost",
     }),
     "returns": frozenset({
+        "customer", "supplier", "return_document", "sales_document", "cash_register",
         "branch_settings", "work_items", "inv_unit", "inv_product",
         "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
         "inv_stock_cost",
     }),
+    "cash": frozenset({
+        "cash_register", "sales_document", "expense_entry", "credit_obligation", "branch_settings",
+    }),
+    "credit_dues": frozenset({
+        "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
+    }),
+    "expenses": frozenset({
+        "expense_entry", "cash_register", "work_items", "branch_settings",
+    }),
+    "employees": frozenset({
+        "staff_hr", "work_items", "branch_settings",
+    }),
+    "branches": frozenset({
+        "branch_ops", "branch_settings", "work_items", "inv_stock_movement",
+    }),
+    "assets": frozenset({
+        "asset_ops", "work_items", "branch_settings",
+    }),
+    "reports": frozenset({
+        "report_def", "sales_document", "purchase_document", "expense_entry",
+        "cash_register", "credit_obligation", "inv_product", "inv_branch_item",
+        "inv_stock_movement", "inv_stock_cost",
+    }),
     "dashboard": frozenset({
-        "customer", "branch_settings", "work_items", "inv_product",
+        "customer", "supplier", "sales_document", "order_document", "purchase_document",
+        "cash_register", "credit_obligation", "expense_entry",
+        "branch_settings", "work_items", "inv_product",
         "inv_branch_item", "inv_stock_movement", "inv_stock_cost",
     }),
     "administration": frozenset({"branch_settings", "work_items"}),
@@ -564,6 +610,35 @@ def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
             allowed.append("inv_stock_reservation")
         if insp.has_table("inv_stock_cost_entries"):
             allowed.append("inv_stock_cost")
+    # Enable canonical business module domains strictly gated by tenant/role policy
+    # (requires full v2 schema with ops_branch_settings + ops_replica_log)
+    if has_branch_settings and (insp is None or insp.has_table("ops_replica_log")):
+        def _has_any(*prefixes):
+            return any(
+                d.allowed and any(k == px or k.startswith(f"{px}.") for px in prefixes)
+                for k, d in decisions.items()
+            )
+
+        module_domain_gates = {
+            "supplier": ("suppliers", "supplier", "purchase"),
+            "supplier_catalog": ("suppliers", "supplier", "purchase"),
+            "crm_group": ("customers",),
+            "crm_engagement": ("customers",),
+            "sales_document": ("sales", "sale"),
+            "order_document": ("orders", "order"),
+            "purchase_document": ("purchase", "purchases"),
+            "return_document": ("returns", "return"),
+            "cash_register": ("cash", "sales", "sale"),
+            "credit_obligation": ("credit", "credit_dues", "customers", "suppliers"),
+            "expense_entry": ("expenses", "expense"),
+            "staff_hr": ("employees", "employee", "staff"),
+            "branch_ops": ("branches", "branch"),
+            "asset_ops": ("assets", "asset"),
+            "report_def": ("reports", "report"),
+        }
+        for dom, prefixes in module_domain_gates.items():
+            if _has_any(*prefixes):
+                allowed.append(dom)
     return sorted(d for d in set(allowed) if d in V2_ENABLED_DOMAINS)
 
 
@@ -1915,6 +1990,54 @@ def record_direct_branch_setting_change(
         })
 
 
+def _v2_authorize_module_command(decisions, session, agg_kind: str, fn_key: str) -> bool:
+    """Strict Control-First authorization for all 14 business module v2 domains.
+    An explicit feature-key deny (allowed == False) ALWAYS blocks — even on the
+    Primary Owner device — so plan discounts/feature toggles apply universally."""
+    key = (fn_key or "").strip().lower()
+    if key in decisions:
+        return bool(decisions[key].allowed)
+    parts = key.split(".")
+    if len(parts) >= 2:
+        sub = f"{parts[0]}.{parts[1]}"
+        if sub in decisions and not decisions[sub].allowed:
+            return False
+    mod_prefix = parts[0] if parts else ""
+    if mod_prefix and mod_prefix in decisions and not decisions[mod_prefix].allowed:
+        return False
+    # If canonical 3-part keys for this module are seeded, require an explicit allow.
+    canonical_seeded = sum(
+        1 for k in decisions.keys()
+        if mod_prefix and k.startswith(f"{mod_prefix}.") and k.count(".") >= 2
+    )
+    if canonical_seeded >= 3:
+        return False
+    # Legacy catalog fallback when canonical 3-part keys haven't been seeded yet.
+    return bool(session and session.get("user_id"))
+
+
+def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict, base_revision: int, now_ms: int):
+    action = str(body_obj.get("action") or "").strip().lower()
+    if action not in ("upsert", "archive", "post", "cancel", "approve", "reject"):
+        return "REJECTED", None, None, None
+    fields = body_obj.get("fields")
+    if not isinstance(fields, dict):
+        return "REJECTED", None, None, None
+    identity = _v2_get_identity(db, scope["bid"], agg_kind, aggregate_uid)
+    known_rev = int(identity["server_revision"]) if identity is not None else 0
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
+    new_rev = known_rev + 1
+    _v2_upsert_identity(db, scope, agg_kind, aggregate_uid, aggregate_uid, new_rev, now_ms)
+    aggregate = {
+        "record_uid": aggregate_uid,
+        "action": action,
+        "deleted": action in ("archive", "cancel"),
+        **fields,
+    }
+    return "APPLIED", new_rev, aggregate, None
+
+
 def v2_commands(session: dict, body: dict) -> dict:
     from uuid import uuid4
     from sqlalchemy import inspect as sa_inspect
@@ -2052,6 +2175,13 @@ def v2_commands(session: dict, body: dict) -> dict:
                     )
                 else:
                     status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+            elif agg_kind in V2_MODULE_DOMAINS:
+                if not _v2_authorize_module_command(decisions, session, agg_kind, cmd["function_key"]):
+                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                else:
+                    status, new_rev, aggregate, before_img = _v2_apply_module_domain(
+                        db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                    )
             else:
                 decision = decisions.get(cmd["function_key"])
                 if decision is None and agg_kind in ("branch_settings", "work_items"):
@@ -2661,6 +2791,36 @@ def v2_snapshot(session: dict, args) -> dict:
                         "deleted": r["deleted_at_ms"] is not None,
                     },
                 })
+        mod_domains = [d for d in domains if d in V2_MODULE_DOMAINS]
+        if mod_domains:
+            for mdom in mod_domains:
+                mrows = db.execute(text("""
+                    SELECT i.entity_uid, i.server_revision,
+                           (SELECT l.event_body FROM ops_replica_log l
+                             WHERE l.branch_id=i.branch_id
+                               AND l.aggregate_kind=i.entity_kind
+                               AND l.aggregate_uid=i.entity_uid
+                               AND l.result_code='APPLIED'
+                             ORDER BY l.change_seq DESC LIMIT 1) AS event_body
+                    FROM syn_replica_identity i
+                    WHERE i.tenant_id=:tid AND i.branch_id=:bid AND i.entity_kind=:kind
+                    ORDER BY i.modified_at_ms ASC LIMIT :lim
+                """), {**scope, "kind": mdom, "lim": 500}).mappings().all()
+                for r in mrows:
+                    raw = r["event_body"]
+                    if not raw:
+                        continue
+                    try:
+                        agg_obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    if isinstance(agg_obj, dict):
+                        items.append({
+                            "aggregate_kind": mdom,
+                            "aggregate_uid": str(r["entity_uid"]),
+                            "revision": int(r["server_revision"]),
+                            "aggregate": agg_obj,
+                        })
     canonical_items = json.dumps(
         items, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
