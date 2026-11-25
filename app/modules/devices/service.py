@@ -776,8 +776,8 @@ def _as_naive_utc(value):
 
 def _new_activation_key() -> tuple[str, bytes]:
     symbols = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    raw = "".join(secrets.choice(symbols) for _ in range(16))
-    value = "-".join(raw[i:i + 4] for i in range(0, 16, 4))
+    raw = "".join(secrets.choice(symbols) for _ in range(8))
+    value = f"LC-{raw[:4]}-{raw[4:]}"
     return value, hashlib.sha256(value.encode("ascii")).digest()
 
 

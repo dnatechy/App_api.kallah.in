@@ -5,14 +5,39 @@ import os
 from contextlib import contextmanager
 from functools import lru_cache
 
+from flask import has_request_context, request
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
 
 from app.core.config import required
 
+_ALLOWED_ENVS = ("dev", "tst", "prd")
 
-@lru_cache(maxsize=1)
-def get_engine():
+
+def current_db_env() -> str:
+    """Resolve active DB sector (dev / tst / prd) from X-Kallah-Env header or default."""
+    default_env = os.getenv("DB_DEFAULT_ENV", "dev").strip().lower()
+    if default_env not in _ALLOWED_ENVS:
+        default_env = "dev"
+    if has_request_context():
+        raw = (request.headers.get("X-Kallah-Env") or "").strip().lower()
+        if raw in _ALLOWED_ENVS:
+            return raw
+    return default_env
+
+
+def _resolve_db_name(env: str) -> str:
+    if env == "dev":
+        return (os.getenv("DB_NAME_DEV") or "").strip() or required("DB_NAME")
+    if env == "tst":
+        return (os.getenv("DB_NAME_TST") or "").strip() or "dnatechy_kallah_tst"
+    if env == "prd":
+        return (os.getenv("DB_NAME_PRD") or "").strip() or "dnatechy_kallah_prd"
+    return required("DB_NAME")
+
+
+@lru_cache(maxsize=4)
+def _get_engine_for_db(db_name: str):
     if os.getenv("DB_PROVIDER", "mysql").lower() != "mysql":
         raise RuntimeError("Only MySQL is implemented; provider switch needs implementation.")
     tz = os.getenv("DB_TIMEZONE", "+00:00")
@@ -25,7 +50,7 @@ def get_engine():
         password=required("DB_PASSWORD"),
         host=os.getenv("DB_HOST", "localhost"),
         port=int(os.getenv("DB_PORT", "3306")),
-        database=required("DB_NAME"),
+        database=db_name,
         query={"charset": os.getenv("DB_CHARSET", "utf8mb4")},
     )
     engine = create_engine(
@@ -48,6 +73,11 @@ def get_engine():
             cursor.close()
 
     return engine
+
+
+def get_engine():
+    """Return the cached SQLAlchemy engine for the request's X-Kallah-Env (dev/tst/prd)."""
+    return _get_engine_for_db(_resolve_db_name(current_db_env()))
 
 
 @contextmanager

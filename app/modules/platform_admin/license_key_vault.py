@@ -24,7 +24,8 @@ def _aad(license_id, tenant_id, branch_id):
 
 
 def wrap_license_key(key, license_id, tenant_id, branch_id):
-    if not isinstance(key, str) or len(key) != 19:
+    # Accept new 12-char LC-XXXX-XXXX format and legacy 19-char XXXX-XXXX-XXXX-XXXX format.
+    if not isinstance(key, str) or len(key) not in (12, 19):
         raise ValueError('Invalid activation key format')
     nonce = secrets.token_bytes(12)
     return nonce + AESGCM(_kek()).encrypt(
@@ -33,7 +34,9 @@ def wrap_license_key(key, license_id, tenant_id, branch_id):
 
 def unwrap_license_key(wrapped, digest, license_id, tenant_id, branch_id):
     blob = bytes(wrapped)
-    if len(blob) != 47:
+    # 40 bytes = 12 nonce + 12 plaintext (LC-XXXX-XXXX) + 16 GCM tag
+    # 47 bytes = 12 nonce + 19 plaintext (legacy key)   + 16 GCM tag
+    if len(blob) not in (40, 47):
         raise RuntimeError('Invalid encrypted license key length')
     raw = AESGCM(_kek()).decrypt(
         blob[:12], blob[12:], _aad(license_id, tenant_id, branch_id))

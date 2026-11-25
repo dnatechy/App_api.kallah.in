@@ -683,7 +683,7 @@ def validate(db, name, values, old=None):
             if registered >= limit:
                 user_limit_error(limit, registered, names)
     if name == 'branches' and not old:
-        required(merged, 'branch_code', 'branch_name')
+        required(merged, 'branch_name')
     if name == 'assignments':
         required(merged, 'user_id', 'branch_id', 'role_code', 'access_from')
         target_user = locked(db, users, and_(users.c.user_id == merged['user_id'], users.c.tenant_id == merged['tenant_id']))
@@ -1017,7 +1017,7 @@ def prepare(db, body):
         if name == 'devices' and operation == 'create':
             required(changes, 'platform', 'branch_id', 'license_id', 'tenant_id')
         if name == 'tenants' and operation == 'create':
-            required(changes, 'tenant_name', 'branch_code', 'branch_name', 'owner_email', '_password_hash')
+            required(changes, 'tenant_name', 'branch_name', 'owner_email', '_password_hash')
             if ('plan_code' in changes) == ('plan_id' in changes):
                 c.fail('INVALID_PLAN', 400, 'Choose exactly one commercial plan')
             if 'plan_id' in changes:
@@ -1088,10 +1088,10 @@ def bump(db, name, target):
         db.execute(update(a.versions).where(a.versions.c.resource_key == key).values(revision=exists + 1))
 
 
-def new_key():
+def new_key(prefix='LC'):
     symbols = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-    raw = ''.join(secrets.choice(symbols) for _ in range(16))
-    value = '-'.join(raw[i:i+4] for i in range(0, 16, 4))
+    raw = ''.join(secrets.choice(symbols) for _ in range(8))
+    value = f'{prefix}-{raw[:4]}-{raw[4:]}'
     # Matches the existing POS normalize_key: hash uppercase HYPHENATED text.
     return value, hashlib.sha256(value.encode('ascii')).digest()
 
@@ -1138,7 +1138,7 @@ def execute(db, change):
             bump(db, 'assignments', str(resumed_id))
     elif operation == 'replace-device':
         verify_device_replacement(db, old)
-        one_time, key_digest = new_key()
+        one_time, key_digest = new_key('DA')
         replacement_label = (old['device_label'] or 'POS device')[:66] + ' (replacement)'
         replacement_id = db.execute(insert(devices).values(
             tenant_id=old['tenant_id'], branch_id=old['branch_id'],
@@ -1159,7 +1159,7 @@ def execute(db, change):
             verify_device_key_rotation(old)
         elif old.get('status') == 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked records cannot rotate keys')
-        one_time, key_digest = new_key()
+        one_time, key_digest = new_key('LC' if name == 'licenses' else 'DA')
         field = 'activation_key_digest' if name == 'licenses' else 'install_key_digest'
         new_values = {field: key_digest, 'updated_at': stamp}
         if name == 'licenses':
@@ -1198,11 +1198,14 @@ def execute(db, change):
             values['revoked_at'] = stamp
         db.execute(update(tbl).where(condition(name, target)).values(**values, updated_at=stamp))
     elif name == 'tenants':
-        required(values, 'tenant_name', 'branch_code', 'branch_name', 'owner_email', '_password_hash')
+        required(values, 'tenant_name', 'branch_name', 'owner_email', '_password_hash')
         if 'plan_code' in values:
             values['plan_id'] = ensure_commercial_plan(db, values.pop('plan_code'), stamp)
         required(values, 'plan_id')
-        values['tenant_code'] = next_tenant_code(db)
+        # Leave tenant_code / branch_code empty when omitted so MariaDB BEFORE INSERT
+        # trigger auto-generates K+5 and B+2 short random codes.
+        values['tenant_code'] = values.get('tenant_code') or ''
+        values['branch_code'] = values.get('branch_code') or ''
         owner_password_hash = values.pop('_password_hash')
         tid = secrets.randbelow(2 ** 63 - 1) + 1
         if db.execute(select(branches.c.tenant_id).where(branches.c.tenant_id == tid)).first():
@@ -1215,7 +1218,7 @@ def execute(db, change):
         bid = db.execute(insert(branches).values(**branch)).inserted_primary_key[0]
         user = db.execute(insert(users).values(tenant_id=tid, email=values['owner_email'], password_hash=owner_password_hash, status='active', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
         db.execute(insert(assignments).values(tenant_id=tid, branch_id=bid, user_id=user, role_code='owner', status='active', access_from=stamp, created_at=stamp, updated_at=stamp))
-        initial_key, key_digest = new_key()
+        initial_key, key_digest = new_key('LC')
         new_lic_id = db.execute(insert(licenses).values(
             tenant_id=tid, branch_id=bid, plan_id=values['plan_id'],
             status='draft', activation_key_digest=key_digest,
@@ -1229,6 +1232,7 @@ def execute(db, change):
             tenant = locked(db, branches, branches.c.tenant_id == values['tenant_id'])
             for field in ('tenant_code', 'tenant_name', 'business_type', 'tenant_status'):
                 values[field] = tenant[field]
+            values['branch_code'] = values.get('branch_code') or ''
             values.setdefault('branch_status', 'active')
             values.setdefault('timezone_name', 'Asia/Kolkata')
             values['sync_revision'] = 0
@@ -1242,7 +1246,7 @@ def execute(db, change):
                 }
             values.update(status='active', password_hash=values.pop('_password_hash'))
         if name in ('devices', 'licenses'):
-            one_time, key_digest = new_key()
+            one_time, key_digest = new_key('LC' if name == 'licenses' else 'DA')
             values['install_key_digest' if name == 'devices' else 'activation_key_digest'] = key_digest
             values.setdefault('status', 'active' if name == 'devices' else 'draft')
             if name == 'devices':

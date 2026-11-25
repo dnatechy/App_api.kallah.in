@@ -41,7 +41,7 @@ def cors(response):
     if origin in origins():
         response.headers['Access-Control-Allow-Origin'] = origin
         response.headers['Access-Control-Allow-Credentials'] = 'true'
-        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-CSRF-Token, Authorization'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-CSRF-Token, Authorization, X-Kallah-Env'
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, OPTIONS'
         response.headers['Vary'] = 'Origin'
     if request.path.endswith('/logout') and response.status_code == 200:
