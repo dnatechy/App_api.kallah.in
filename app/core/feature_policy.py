@@ -12,7 +12,7 @@ import unicodedata
 PLAN_LEVELS = {'mini': 1, 'silver': 2, 'gold': 3, 'diamond': 4}
 MODULES = frozenset(('dashboard', 'sales', 'purchase', 'supplier', 'customer',
     'inventory', 'cash', 'assets', 'admin', 'expense', 'returns', 'employee',
-    'orders', 'branches', 'reports'))
+    'orders', 'branches', 'reports', 'credit'))
 
 # Original 15 feature groups keep their existing stable module keys.
 # All additional groups (including Credit) come directly from org_features.
@@ -26,7 +26,7 @@ MODULE_GROUPS = {
     'Admin': 'admin', 'Expense': 'expense',
     'Returns & Refunds': 'returns', 'Employee Management': 'employee',
     'Orders Management': 'orders', 'Branch Management': 'branches',
-    'Reports & Analytics': 'reports',
+    'Reports & Analytics': 'reports', 'Credit': 'credit',
 }
 
 

@@ -3,6 +3,8 @@
 No new policy table, no global entitlement edit, and no user-specific override.
 The exact eligible set and scoped policy snapshot are rechecked at commit.
 """
+import re
+
 from sqlalchemy import select, insert, update
 
 from app.core import feature_policy
@@ -11,6 +13,7 @@ from . import crypto as c, management as m
 
 ROLE_CODES = frozenset(('owner', 'manager', 'senior_employee', 'employee'))
 RESOURCE = 'role-feature-batch'
+_MODULE_CODE_RE = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
 
 
 def _parse(changes):
@@ -24,8 +27,8 @@ def _parse(changes):
     value = changes['is_allowed']
     if not isinstance(role, str) or role not in ROLE_CODES:
         c.fail('INVALID_ROLE', 400, 'Choose a supported branch role')
-    if not isinstance(module, str) or module not in feature_policy.MODULES | {'all'}:
-        c.fail('INVALID_MODULE', 400, 'Choose one of the 15 modules or all modules')
+    if not isinstance(module, str) or (module != 'all' and not _MODULE_CODE_RE.fullmatch(module)):
+        c.fail('INVALID_MODULE', 400, 'Choose a valid module code or all modules')
     if type(value) is not bool:
         c.fail('INVALID_PERMISSION', 400, 'Permission must be true or false')
     return {'tenant_id': tenant_id, 'branch_id': branch_id,
@@ -65,6 +68,16 @@ def _context(db, changes):
     if plan['status'] != 'active':
         c.fail('PLAN_DISABLED', 409, 'Active licensed plan required')
 
+    module_rows = list(db.execute(select(
+        m.modules.c.module_id, m.modules.c.module_code, m.modules.c.status
+    )).mappings())
+    module_code_by_id = {r['module_id']: r['module_code'] for r in module_rows}
+    active_db_modules = {
+        r['module_code'] for r in module_rows if r['status'] == 'active'
+    }
+    if module != 'all' and module not in (active_db_modules | feature_policy.MODULES):
+        c.fail('INVALID_MODULE', 400, 'Choose an active business module or all modules')
+
     catalog = list(db.execute(select(m.features).order_by(
         m.features.c.feature_id).with_for_update()).mappings())
     entitlements = dict(db.execute(select(
@@ -93,7 +106,10 @@ def _context(db, changes):
 
     eligible = []
     for feature in catalog:
-        code = feature_policy.module_for_feature(feature)
+        feature_view = dict(feature)
+        if not feature_view.get('module_code') and feature_view.get('module_id') in module_code_by_id:
+            feature_view['module_code'] = module_code_by_id[feature_view['module_id']]
+        code = feature_policy.module_for_feature(feature_view)
         if (code is None or (module != 'all' and code != module)
                 or not _grantable(feature, role)
                 or not feature_policy.plan_feature_enabled(
