@@ -87,10 +87,11 @@ def _load_policy(db, scope, sid):
     rules = list(db.execute(text("""SELECT tenant_id,branch_id,user_id,role_code,feature_id,is_allowed
         FROM org_tenant_role_permissions WHERE tenant_id=:tid
           AND branch_id IN (0,:bid) AND user_id IN (0,:uid)"""), scope).mappings())
+    role_defaults = feature_policy.load_role_defaults(db)
     decisions = feature_policy.evaluate_catalog(features, row,
         {f['feature_id']: f['entitlement'] for f in features},
         {f['feature_id']: f['branch_override'] for f in features}, roles, rules,
-        module_overrides=module_overrides,
+        module_overrides=module_overrides, role_defaults=role_defaults,
         tenant_id=scope['tid'], branch_id=scope['bid'], user_id=scope['uid'])
     row = dict(row)
     row['assignment_expiries'] = [a['access_until'] for a in assignments if a['access_until']]

@@ -100,9 +100,46 @@ def plan_feature_enabled(feature, plan, entitlement):
                 and eligible_for_plan(feature, plan) and enabled(entitlement))
 
 
+def branch_effective_enabled(feature, plan, entitlement, branch_override,
+                             module_override=None):
+    """Effective branch availability.
+
+    Admin branch_override=1 explicitly overrides plan ceiling/entitlements;
+    branch_override=0 or module_override=0 explicitly hides plan features.
+    """
+    if feature.get('status') != 'active':
+        return False
+    if feature.get('module_status') not in (None, 'active'):
+        return False
+    if enabled(feature.get('is_system_owner_only')):
+        return False
+    if not plan or plan.get('status') != 'active':
+        return False
+    if module_override is not None and not enabled(module_override):
+        return False
+    if branch_override is not None:
+        return enabled(branch_override)
+    return plan_feature_enabled(feature, plan, entitlement)
+
+
+def load_role_defaults(db):
+    """Load {(role_code, feature_id): is_allowed} from org_role_default_features."""
+    try:
+        from sqlalchemy import inspect, text
+        if not inspect(db).has_table('org_role_default_features'):
+            return {}
+        rows = db.execute(text(
+            'SELECT role_code, feature_id, is_allowed FROM org_role_default_features'
+        )).all()
+        return {(str(r[0]).strip().lower(), int(r[1])): int(r[2]) for r in rows}
+    except Exception:
+        return {}
+
+
 def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
-             tenant_id, branch_id, user_id, scope_active=True, module_override=None):
-    """Plan -> branch -> current role/user; equal-priority denials win.
+             tenant_id, branch_id, user_id, scope_active=True,
+             module_override=None, role_defaults=None):
+    """Plan (+ Admin branch override) -> module -> role default -> explicit role/user rule.
 
     Only rules for the exact tenant, current branch or tenant scope, current
     user or role scope, current role and exact feature can participate.
@@ -121,22 +158,17 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
         return Decision(False, 'SYSTEM_CONTROL', 'System control requires its separate recovery flow')
     if not plan or plan.get('status') != 'active':
         return Decision(False, 'LICENSE_OR_PLAN_INACTIVE', 'No current active licensed plan')
-    if not eligible_for_plan(feature, plan):
-        return Decision(False, 'PLAN_TIER_DENIED', 'Feature is outside the licensed plan tier')
-    if not enabled(entitlement):
-        return Decision(False, 'PLAN_ENTITLEMENT_REQUIRED', 'An explicit enabled plan entitlement is required')
     if module_override is not None and not enabled(module_override):
         return Decision(False, 'MODULE_DISABLED', 'Entire business module disabled for this branch')
     if branch_override is not None and not enabled(branch_override):
         return Decision(False, 'BRANCH_DISABLED', 'Feature disabled for this branch')
+    # Explicit branch_override=1 allows Admin to grant a feature above the plan tier.
+    if branch_override is None:
+        if not eligible_for_plan(feature, plan):
+            return Decision(False, 'PLAN_TIER_DENIED', 'Feature is outside the licensed plan tier')
+        if not enabled(entitlement):
+            return Decision(False, 'PLAN_ENTITLEMENT_REQUIRED', 'An explicit enabled plan entitlement is required')
     owner = 'owner' in roles
-    if not owner and feature.get('feature_code') == 'purchase.receive_post':
-        return Decision(False, 'POSTING_POLICY_UNAPPROVED',
-                        'Staff purchase posting requires separately approved limits and policy')
-    if not owner and feature.get('feature_code') in ('purchase.create', 'purchase.draft_edit', 'purchase.draft_cancel'):
-        roles = set(roles) & {'manager', 'senior_employee'}
-        if not roles:
-            return Decision(False, 'ROLE_ACTION_RESTRICTED', 'Current role is limited to explicitly granted Purchase reads')
     matches = [r for r in rules
                if r['tenant_id'] == tenant_id and r['branch_id'] in (0, branch_id)
                and r['user_id'] in (0, user_id)
@@ -147,6 +179,19 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
         if owner:
             return Decision(True, 'OWNER_WITHIN_PLAN_BRANCH',
                             'Tenant Owner default within enabled plan and branch; no scoped override')
+        if role_defaults:
+            default_vals = [
+                role_defaults[(r, int(feature['feature_id']))]
+                for r in roles
+                if (r, int(feature['feature_id'])) in role_defaults
+            ]
+            if default_vals:
+                allowed = any(enabled(v) for v in default_vals)
+                return Decision(
+                    allowed,
+                    'ROLE_DEFAULT_GRANTED' if allowed else 'ROLE_DEFAULT_DENIED',
+                    'Default role permission from org_role_default_features',
+                )
         return Decision(False, 'ROLE_GRANT_REQUIRED', 'An explicit current branch role grant is required')
     def rank(rule):
         return int(rule['branch_id'] != 0) * 2 + int(rule['user_id'] != 0)
@@ -157,19 +202,29 @@ def evaluate(feature, plan, entitlement, branch_override, roles, rules, *,
 
 
 def evaluate_catalog(features, plan, entitlements, branch_overrides, roles, rules,
-                     module_overrides=None, **scope):
+                     module_overrides=None, role_defaults=None, **scope):
     module_overrides = module_overrides or {}
     decisions = {f['feature_code']: evaluate(f, plan, entitlements.get(f['feature_id']),
         branch_overrides.get(f['feature_id']), roles, rules,
-        module_override=module_overrides.get(module_for_feature(f)), **scope) for f in features}
-    # An action or alternate deep link cannot bypass its disabled module view.
+        module_override=module_overrides.get(module_for_feature(f)),
+        role_defaults=role_defaults, **scope) for f in features}
+    # An action or alternate deep link cannot bypass its disabled module view or parent submodule.
     by_code = {feature['feature_code']: feature for feature in features}
     for code, decision in list(decisions.items()):
-        prefix = code.split('.', 1)[0]
+        if not decision.allowed or '.' not in code:
+            continue
+        parts = code.split('.')
+        if len(parts) == 3:
+            sub_code = f'{parts[0]}.{parts[1]}'
+            sub_gate = decisions.get(sub_code)
+            if sub_gate is not None and not sub_gate.allowed:
+                decisions[code] = Decision(False, 'PARENT_SUBMODULE_DENIED',
+                                           'Parent submodule access is restricted')
+                continue
+        prefix = parts[0]
         parent = prefix + '.view'
         feature = by_code[code]
-        if (decision.allowed and '.' in code and code != parent
-                and module_for_feature(feature) == prefix):
+        if code != parent and parent in decisions and module_for_feature(feature) == prefix:
             gate = decisions.get(parent)
             if gate is None or not gate.allowed:
                 decisions[code] = Decision(False, 'PARENT_FEATURE_DENIED',

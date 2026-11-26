@@ -53,6 +53,7 @@ plans = table('org_plans', 'plan_id plan_code plan_name device_limit db_storage_
 features = table('org_features', 'feature_id module_id feature_code feature_name feature_group min_plan_level is_system_owner_only status updated_at', 'feature_id')
 modules = table('org_modules', 'module_id module_code module_key module_title feature_group group_key icon_key display_order status created_at updated_at', 'module_id')
 entitlements = table('org_plan_entitlements', 'plan_id feature_id is_enabled updated_at', None)
+role_defaults = table('org_role_default_features', 'role_code feature_id is_allowed updated_at', None)
 permissions = table('org_tenant_role_permissions', 'tenant_id branch_id user_id role_code feature_id is_allowed updated_at', None)
 branch_features = table('org_branch_feature_overrides', 'tenant_id branch_id feature_id is_enabled created_at updated_at', None)
 branch_modules = table('org_branch_module_overrides', 'tenant_id branch_id module_code is_enabled created_at updated_at', None)
@@ -69,6 +70,7 @@ RESOURCES = {
  'features': (features, 'feature_id', set()),
  'modules': (modules, 'module_id', {'module_title', 'group_key', 'icon_key', 'display_order', 'status'}),
  'entitlements': (entitlements, ('plan_id', 'feature_id'), {'is_enabled'}),
+ 'role-defaults': (role_defaults, ('role_code', 'feature_id'), {'is_allowed'}),
  'permissions': (permissions, ('tenant_id', 'branch_id', 'user_id', 'role_code', 'feature_id'), {'is_allowed'}),
  'branch-features': (branch_features, ('branch_id', 'feature_id'), {'is_enabled'}),
  'branch-modules': (branch_modules, ('branch_id', 'module_code'), {'is_enabled'}),
@@ -849,9 +851,8 @@ def validate(db, name, values, old=None):
                         lic['valid_until'] <= utc() or
                         (lic['valid_from'] and lic['valid_from'] > utc())):
                     c.fail('LICENSE_INACTIVE', 409, 'Current active branch license is required')
-                scoped_plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
-                if not plan_feature_enabled(db, scoped_plan, feature):
-                    c.fail('PLAN_DENIED', 409, 'Feature is not enabled in this branch plan tier')
+                locked(db, plans, plans.c.plan_id == lic['plan_id'])
+                # Admin is explicitly allowed to override plan tier via branch_features=1.
         if name == 'permissions':
             required(merged, 'branch_id', 'user_id', 'role_code', 'is_allowed')
             if feature['is_system_owner_only']:
@@ -871,10 +872,15 @@ def validate(db, name, values, old=None):
                     if not lic:
                         c.fail('PLAN_DENIED', 409, 'A current active branch plan is required')
                     scoped_plan = locked(db, plans, plans.c.plan_id == lic['plan_id'])
-                    if not plan_feature_enabled(db, scoped_plan, feature):
+                    bf_row = db.execute(select(branch_features.c.is_enabled).where(
+                        branch_features.c.branch_id == bid,
+                        branch_features.c.feature_id == feature['feature_id'],
+                    )).scalar_one_or_none()
+                    if bf_row is not None:
+                        if not feature_policy.enabled(bf_row):
+                            c.fail('BRANCH_DENIED', 409, 'Feature is disabled for this branch')
+                    elif not plan_feature_enabled(db, scoped_plan, feature):
                         c.fail('PLAN_DENIED', 409, 'Feature is disabled for this branch plan')
-                    if not branch_feature_enabled(db, bid, feature['feature_id']):
-                        c.fail('BRANCH_DENIED', 409, 'Feature is disabled for this branch')
     return merged
 
 

@@ -962,8 +962,9 @@ def _load_device_assignments_map(db, scope) -> dict[str, int]:
 
 
 def _check_branch_feature_ceiling(db, scope, plan, feature_ids: list[int]) -> dict[int, dict]:
-    """Return {feature_id: feature_row} verified against plan tier, entitlements,
-    branch module overrides, branch feature overrides, and non-system-owner-only."""
+    """Return {feature_id: feature_row} verified against the Owner's effective access:
+    Plan + Admin branch overrides - module overrides - Owner role/user restrictions.
+    The Owner can only grant staff features that the Owner themselves can access."""
     from app.core import feature_policy
     if not feature_ids:
         return {}
@@ -984,22 +985,30 @@ def _check_branch_feature_ceiling(db, scope, plan, feature_ids: list[int]) -> di
         SELECT module_code, is_enabled FROM org_branch_module_overrides
         WHERE tenant_id=:tid AND branch_id=:bid
     """), scope).all())
+    owner_rules = [
+        dict(r, tenant_id=scope["tid"])
+        for r in db.execute(text("""
+            SELECT branch_id, user_id, role_code, feature_id, is_allowed
+            FROM org_tenant_role_permissions
+            WHERE tenant_id=:tid AND branch_id IN (0, :bid)
+              AND user_id IN (0, :uid) AND role_code='owner'
+        """), scope).mappings().all()
+    ]
     by_id = {}
     for r in rows:
         f = dict(r)
-        if feature_policy.enabled(f.get("is_system_owner_only")):
-            raise ApiError(403, "SYSTEM_CONTROL",
-                           f"Feature {f['feature_code']} is system-owner controlled")
-        if not feature_policy.plan_feature_enabled(f, plan, f.get("entitlement")):
-            raise ApiError(403, "PLAN_DENIED",
-                           f"Feature {f['feature_code']} is not enabled in the current branch plan")
         mod_code = feature_policy.module_for_feature(f)
-        if mod_code in mod_overrides and not feature_policy.enabled(mod_overrides[mod_code]):
-            raise ApiError(403, "MODULE_DISABLED",
-                           f"Module {mod_code} is disabled for this branch")
-        if f.get("branch_override") is not None and not feature_policy.enabled(f["branch_override"]):
-            raise ApiError(403, "BRANCH_DISABLED",
-                           f"Feature {f['feature_code']} is disabled for this branch")
+        owner_dec = feature_policy.evaluate(
+            f, plan, f.get("entitlement"), f.get("branch_override"),
+            {"owner"}, owner_rules,
+            tenant_id=scope["tid"], branch_id=scope["bid"],
+            user_id=scope["uid"], module_override=mod_overrides.get(mod_code),
+        )
+        if not owner_dec.allowed:
+            raise ApiError(
+                403, owner_dec.reason_code,
+                f"Owner does not have access to {f['feature_code']}: {owner_dec.reason}",
+            )
         by_id[int(f["feature_id"])] = f
     return by_id
 
@@ -1422,32 +1431,45 @@ def owner_list_permissions(session: dict, args) -> dict:
               AND user_id IN (0, :tuid) AND role_code=:role
         """), {**scope, "tuid": target_user_id, "role": target_role}).mappings().all()
         rule_list = [dict(r, tenant_id=scope["tid"]) for r in rules]
+        owner_rules = [
+            dict(r, tenant_id=scope["tid"])
+            for r in db.execute(text("""
+                SELECT branch_id, user_id, role_code, feature_id, is_allowed
+                FROM org_tenant_role_permissions
+                WHERE tenant_id=:tid AND branch_id IN (0, :bid)
+                  AND user_id IN (0, :uid) AND role_code='owner'
+            """), scope).mappings().all()
+        ]
+        role_defaults = feature_policy.load_role_defaults(db)
 
         items = []
         for f in features:
             fd = dict(f)
             mc = feature_policy.module_for_feature(fd)
+            owner_dec = feature_policy.evaluate(
+                fd, plan, fd.get("entitlement"), fd.get("branch_override"),
+                {"owner"}, owner_rules,
+                tenant_id=scope["tid"], branch_id=scope["bid"],
+                user_id=scope["uid"], module_override=mod_overrides.get(mc),
+                role_defaults=role_defaults,
+            )
             dec = feature_policy.evaluate(
                 fd, plan, fd.get("entitlement"), fd.get("branch_override"),
                 {target_role}, rule_list,
                 tenant_id=scope["tid"], branch_id=scope["bid"],
                 user_id=target_user_id, module_override=mod_overrides.get(mc),
+                role_defaults=role_defaults,
             )
-            plan_ok = (
-                feature_policy.plan_feature_enabled(fd, plan, fd.get("entitlement"))
-                and not feature_policy.enabled(fd.get("is_system_owner_only"))
-                and (mc not in mod_overrides or feature_policy.enabled(mod_overrides[mc]))
-                and (fd.get("branch_override") is None or feature_policy.enabled(fd["branch_override"]))
-            )
+            # Owner can only grant/modify features that Owner themselves can access.
             items.append({
                 "feature_id": int(fd["feature_id"]),
                 "feature_code": fd["feature_code"],
                 "feature_name": fd["feature_name"] or fd["feature_code"],
                 "feature_group": fd["feature_group"] or mc,
                 "module_code": mc,
-                "eligible": bool(plan_ok),
-                "allowed": bool(dec.allowed),
-                "reason_code": dec.reason_code,
+                "eligible": bool(owner_dec.allowed),
+                "allowed": bool(dec.allowed and owner_dec.allowed),
+                "reason_code": dec.reason_code if owner_dec.allowed else owner_dec.reason_code,
             })
     return {
         "tenant_id": scope["tid"],
