@@ -22,16 +22,19 @@ from app.core.device_crypto import (
 )
 from app.modules.auth import service as auth
 
-KEY_RE = re.compile(r"^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$")
+# Accept both new prefixed keys (LC-XXXX-XXXX / DA-XXXX-XXXX) and legacy 19-char keys (XXXX-XXXX-XXXX-XXXX).
+KEY_RE = re.compile(
+    r"^(?:[A-Z]{2}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}|[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3})$"
+)
 SUPPORTED_PLATFORMS = {"android", "windows", "web"}
 
 
 def normalize_key(value):
     if not isinstance(value, str):
-        raise ApiError(400, "INVALID_KEY_FORMAT", "Enter XXXX-XXXX-XXXX-XXXX")
+        raise ApiError(400, "INVALID_KEY_FORMAT", "Enter LC-XXXX-XXXX / DA-XXXX-XXXX")
     key = value.strip().upper()
     if not KEY_RE.fullmatch(key):
-        raise ApiError(400, "INVALID_KEY_FORMAT", "Enter XXXX-XXXX-XXXX-XXXX")
+        raise ApiError(400, "INVALID_KEY_FORMAT", "Enter LC-XXXX-XXXX / DA-XXXX-XXXX")
     return hashlib.sha256(key.encode("ascii")).digest()
 
 
