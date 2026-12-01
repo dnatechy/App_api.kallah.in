@@ -1,8 +1,8 @@
 """Cloudflare R2 presigned original-image sync and curated catalog search.
 
 R2 object layout (original files ONLY — devices crop & cache thumbnails locally):
-  tenants/{tenant_id}/branches/{branch_id}/media/{entity_kind}/{uid_hex}/{sha256}.{ext}
-  tenants/{tenant_id}/branches/{branch_id}/media/manifest.json
+  tenants/{tenant_code}-{branch_code}/media/{entity_kind}/DEV-{device_id}/{clean_name}_{short8}.{ext}
+  tenants/{tenant_code}-{branch_code}/media/manifest.json
   catalog/products/{...}.{ext}
   catalog/categories/{...}.{ext}
 """
@@ -45,6 +45,7 @@ ALLOWED_EXTENSIONS = {
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_CODE_CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
 def _session_field(session, key: str):
@@ -53,12 +54,47 @@ def _session_field(session, key: str):
     return getattr(session, key, None)
 
 
-def _scope_prefix(session) -> str:
+def _safe_code(value, fallback: str) -> str:
+    raw = str(value or "").strip()
+    cleaned = _CODE_CLEAN_RE.sub("-", raw).strip("-_")
+    return cleaned[:40] if cleaned else fallback
+
+
+def _safe_name_slug(entity_name: str, fallback: str) -> str:
+    raw = str(entity_name or "").strip().lower()
+    tokens = _TOKEN_RE.findall(raw)
+    slug = "_".join(tokens)[:48].strip("_")
+    return slug if slug else fallback
+
+
+def _legacy_scope_prefix(session) -> str:
     tenant_id = str(_session_field(session, "tenant_id") or "").strip()
     branch_id = str(_session_field(session, "branch_id") or "").strip()
     if not tenant_id.isdigit() or not branch_id.isdigit():
         raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
     return f"tenants/{int(tenant_id)}/branches/{int(branch_id)}/media"
+
+
+def _scope_prefix(session) -> str:
+    tenant_id = str(_session_field(session, "tenant_id") or "").strip()
+    branch_id = str(_session_field(session, "branch_id") or "").strip()
+    if not tenant_id.isdigit() or not branch_id.isdigit():
+        raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
+    tenant_code = _safe_code(_session_field(session, "tenant_code"), str(int(tenant_id)))
+    branch_code = _safe_code(_session_field(session, "branch_code"), str(int(branch_id)))
+    return f"tenants/{tenant_code}-{branch_code}/media"
+
+
+def _device_folder(session) -> str:
+    raw = _session_field(session, "device_id") or _session_field(session, "device_uid") or ""
+    clean = _safe_code(raw, "0")
+    if clean.upper().startswith("DEV-"):
+        return clean.upper()
+    return f"DEV-{clean}"
+
+
+def _allowed_scope_prefixes(session) -> tuple[str, str]:
+    return (_scope_prefix(session), _legacy_scope_prefix(session))
 
 
 def _uid_hex(entity_uid: str) -> str:
@@ -87,6 +123,10 @@ def _manifest_key(session) -> str:
     return f"{_scope_prefix(session)}/manifest.json"
 
 
+def _legacy_manifest_key(session) -> str:
+    return f"{_legacy_scope_prefix(session)}/manifest.json"
+
+
 def _read_manifest(client, bucket: str, key: str) -> dict:
     try:
         resp = client.get_object(Bucket=bucket, Key=key)
@@ -107,7 +147,7 @@ def _read_manifest(client, bucket: str, key: str) -> dict:
 def create_upload_url(session, payload: dict) -> dict:
     entity_kind = _validate_kind(payload.get("entity_kind", ""))
     entity_uid = str(payload.get("entity_uid") or "").strip()
-    uid_hex = _uid_hex(entity_uid)
+    _uid_hex(entity_uid)
     sha256 = str(payload.get("sha256") or "").strip().lower()
     if not _SHA256_RE.fullmatch(sha256):
         raise ApiError(400, "INVALID_SHA256", "sha256 must be 64 lowercase hex characters")
@@ -117,8 +157,13 @@ def create_upload_url(session, payload: dict) -> dict:
     if type(size_bytes) is not int or size_bytes <= 0 or size_bytes > MAX_IMAGE_BYTES:
         raise ApiError(400, "INVALID_SIZE", "size_bytes must be between 1 byte and 20 MB")
 
+    entity_name = str(payload.get("entity_name") or "").strip()
+    name_slug = _safe_name_slug(entity_name, entity_kind)
+    short_hash = sha256[:8]
+
     prefix = _scope_prefix(session)
-    object_key = f"{prefix}/{entity_kind}/uid_{uid_hex}/{sha256}.{ext}"
+    device_seg = _device_folder(session)
+    object_key = f"{prefix}/{entity_kind}/{device_seg}/{name_slug}_{short_hash}.{ext}"
 
     try:
         client, bucket = get_r2_client(), bucket_name()
@@ -162,7 +207,7 @@ def upsert_manifest(session, payload: dict) -> dict:
     if not isinstance(raw_entries, list) or len(raw_entries) > 200:
         raise ApiError(400, "INVALID_ENTRIES", "entries must be a list of up to 200 items")
 
-    prefix = _scope_prefix(session)
+    primary_prefix, legacy_prefix = _allowed_scope_prefixes(session)
     m_key = _manifest_key(session)
     client, bucket = get_r2_client(), bucket_name()
     manifest = _read_manifest(client, bucket, m_key)
@@ -177,6 +222,7 @@ def upsert_manifest(session, payload: dict) -> dict:
         entity_kind = _validate_kind(item.get("entity_kind", ""))
         entity_uid = str(item.get("entity_uid") or "").strip()
         _uid_hex(entity_uid)
+        entity_name = str(item.get("entity_name") or "").strip()[:120]
         updated_at_ms = item.get("updated_at_ms")
         if type(updated_at_ms) is not int or updated_at_ms <= 0:
             updated_at_ms = now_ms
@@ -195,7 +241,11 @@ def upsert_manifest(session, payload: dict) -> dict:
             if not _SHA256_RE.fullmatch(active_sha256):
                 raise ApiError(400, "INVALID_SHA256", "active_sha256 must be 64 hex characters")
             extension, _ = _validate_extension(extension)
-            if not object_key.startswith(f"{prefix}/") or ".." in object_key:
+            in_scope = (
+                object_key.startswith(f"{primary_prefix}/")
+                or object_key.startswith(f"{legacy_prefix}/")
+            )
+            if not in_scope or ".." in object_key:
                 raise ApiError(403, "INVALID_OBJECT_KEY", "object_key outside tenant branch media scope")
         else:
             object_key = ""
@@ -208,6 +258,7 @@ def upsert_manifest(session, payload: dict) -> dict:
             entries[composite_key] = {
                 "entity_kind": entity_kind,
                 "entity_uid": entity_uid,
+                "entity_name": entity_name,
                 "active_sha256": active_sha256,
                 "extension": extension,
                 "object_key": object_key,
@@ -238,13 +289,25 @@ def upsert_manifest(session, payload: dict) -> dict:
 
 def get_manifest(session, since_ms: int = 0) -> dict:
     m_key = _manifest_key(session)
+    legacy_key = _legacy_manifest_key(session)
     client, bucket = get_r2_client(), bucket_name()
-    manifest = _read_manifest(client, bucket, m_key)
-    entries_map = manifest.get("entries") or {}
-    out = []
-    for entry in entries_map.values():
-        if not isinstance(entry, dict):
+    merged = {}
+    if legacy_key != m_key:
+        legacy_entries = (_read_manifest(client, bucket, legacy_key).get("entries") or {})
+        for k, v in legacy_entries.items():
+            if isinstance(v, dict):
+                merged[k] = v
+    primary_entries = (_read_manifest(client, bucket, m_key).get("entries") or {})
+    for k, v in primary_entries.items():
+        if not isinstance(v, dict):
             continue
+        prev = merged.get(k)
+        prev_ts = int(prev.get("updated_at_ms") or 0) if isinstance(prev, dict) else 0
+        if int(v.get("updated_at_ms") or 0) >= prev_ts:
+            merged[k] = v
+
+    out = []
+    for entry in merged.values():
         ts = int(entry.get("updated_at_ms") or 0)
         srv_ts = int(entry.get("server_updated_at_ms") or ts)
         if since_ms > 0 and max(ts, srv_ts) <= since_ms:
@@ -258,9 +321,10 @@ def get_manifest(session, since_ms: int = 0) -> dict:
 
 def create_download_url(session, payload: dict) -> dict:
     object_key = str(payload.get("object_key") or "").strip()
-    prefix = _scope_prefix(session)
+    primary_prefix, legacy_prefix = _allowed_scope_prefixes(session)
     allowed = (
-        object_key.startswith(f"{prefix}/")
+        object_key.startswith(f"{primary_prefix}/")
+        or object_key.startswith(f"{legacy_prefix}/")
         or object_key.startswith("catalog/products/")
         or object_key.startswith("catalog/categories/")
     )
