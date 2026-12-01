@@ -47,9 +47,15 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
+def _session_field(session, key: str):
+    if isinstance(session, dict):
+        return session.get(key)
+    return getattr(session, key, None)
+
+
 def _scope_prefix(session) -> str:
-    tenant_id = str(getattr(session, "tenant_id", "") or "").strip()
-    branch_id = str(getattr(session, "branch_id", "") or "").strip()
+    tenant_id = str(_session_field(session, "tenant_id") or "").strip()
+    branch_id = str(_session_field(session, "branch_id") or "").strip()
     if not tenant_id.isdigit() or not branch_id.isdigit():
         raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
     return f"tenants/{int(tenant_id)}/branches/{int(branch_id)}/media"
@@ -178,7 +184,12 @@ def upsert_manifest(session, payload: dict) -> dict:
         active_sha256 = str(item.get("active_sha256") or "").strip().lower()
         object_key = str(item.get("object_key") or "").strip()
         extension = str(item.get("extension") or "").strip().lower().lstrip(".")
-        device_uid = str(item.get("device_uid") or getattr(session, "device_uid", "") or "").strip()[:80]
+        device_uid = str(
+            item.get("device_uid")
+            or _session_field(session, "device_uid")
+            or _session_field(session, "device_id")
+            or ""
+        ).strip()[:80]
 
         if active_sha256:
             if not _SHA256_RE.fullmatch(active_sha256):

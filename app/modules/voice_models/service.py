@@ -22,9 +22,15 @@ _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 _SAFE_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}\Z")
 
 
+def _session_field(session, key: str):
+    if isinstance(session, dict):
+        return session.get(key)
+    return getattr(session, key, None)
+
+
 def _scope_prefix(session) -> str:
-    tenant_id = str(getattr(session, "tenant_id", "") or "").strip()
-    branch_id = str(getattr(session, "branch_id", "") or "").strip()
+    tenant_id = str(_session_field(session, "tenant_id") or "").strip()
+    branch_id = str(_session_field(session, "branch_id") or "").strip()
     if not tenant_id.isdigit() or not branch_id.isdigit():
         raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
     return f"voice-models/tenants/{int(tenant_id)}/branches/{int(branch_id)}"
