@@ -1,0 +1,379 @@
+"""Cloudflare R2 presigned original-image sync and curated catalog search.
+
+R2 object layout (original files ONLY — devices crop & cache thumbnails locally):
+  tenants/{tenant_id}/branches/{branch_id}/media/{entity_kind}/{uid_hex}/{sha256}.{ext}
+  tenants/{tenant_id}/branches/{branch_id}/media/manifest.json
+  catalog/products/{...}.{ext}
+  catalog/categories/{...}.{ext}
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from botocore.exceptions import ClientError
+
+from app.core.errors import ApiError
+from app.integrations.r2 import bucket_name, get_r2_client
+
+UPLOAD_TTL_SECONDS = 300
+DOWNLOAD_TTL_SECONDS = 300
+CATALOG_TTL_SECONDS = 600
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB original limit
+
+ALLOWED_ENTITY_KINDS = frozenset({
+    "product",
+    "category",
+    "customer",
+    "supplier",
+    "staff",
+    "employee",
+    "branch",
+    "asset",
+    "expense",
+})
+
+ALLOWED_EXTENSIONS = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+}
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _scope_prefix(session) -> str:
+    tenant_id = str(getattr(session, "tenant_id", "") or "").strip()
+    branch_id = str(getattr(session, "branch_id", "") or "").strip()
+    if not tenant_id.isdigit() or not branch_id.isdigit():
+        raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
+    return f"tenants/{int(tenant_id)}/branches/{int(branch_id)}/media"
+
+
+def _uid_hex(entity_uid: str) -> str:
+    clean = entity_uid.strip()
+    raw = clean.encode("utf-8")
+    if not clean or len(raw) > 512:
+        raise ApiError(400, "INVALID_ENTITY_UID", "entity_uid must be 1..512 UTF-8 bytes")
+    return raw.hex()
+
+
+def _validate_kind(kind: str) -> str:
+    clean = str(kind or "").strip().lower()
+    if clean not in ALLOWED_ENTITY_KINDS:
+        raise ApiError(400, "INVALID_ENTITY_KIND", "Unsupported entity_kind")
+    return clean
+
+
+def _validate_extension(ext: str) -> tuple[str, str]:
+    clean = str(ext or "").strip().lower().lstrip(".")
+    if clean not in ALLOWED_EXTENSIONS:
+        raise ApiError(400, "INVALID_EXTENSION", "Unsupported image extension")
+    return clean, ALLOWED_EXTENSIONS[clean]
+
+
+def _manifest_key(session) -> str:
+    return f"{_scope_prefix(session)}/manifest.json"
+
+
+def _read_manifest(client, bucket: str, key: str) -> dict:
+    try:
+        resp = client.get_object(Bucket=bucket, Key=key)
+        raw = resp["Body"].read()
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return data
+        return {"schema": 1, "entries": {}}
+    except ClientError as error:
+        code = str(error.response.get("Error", {}).get("Code", ""))
+        if code in ("NoSuchKey", "NotFound", "404"):
+            return {"schema": 1, "entries": {}}
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Media R2 storage is unavailable") from None
+    except Exception:
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Media R2 storage is unavailable") from None
+
+
+def create_upload_url(session, payload: dict) -> dict:
+    entity_kind = _validate_kind(payload.get("entity_kind", ""))
+    entity_uid = str(payload.get("entity_uid") or "").strip()
+    uid_hex = _uid_hex(entity_uid)
+    sha256 = str(payload.get("sha256") or "").strip().lower()
+    if not _SHA256_RE.fullmatch(sha256):
+        raise ApiError(400, "INVALID_SHA256", "sha256 must be 64 lowercase hex characters")
+
+    ext, content_type = _validate_extension(payload.get("extension", ""))
+    size_bytes = payload.get("size_bytes")
+    if type(size_bytes) is not int or size_bytes <= 0 or size_bytes > MAX_IMAGE_BYTES:
+        raise ApiError(400, "INVALID_SIZE", "size_bytes must be between 1 byte and 20 MB")
+
+    prefix = _scope_prefix(session)
+    object_key = f"{prefix}/{entity_kind}/uid_{uid_hex}/{sha256}.{ext}"
+
+    try:
+        client, bucket = get_r2_client(), bucket_name()
+        already_exists = False
+        try:
+            head = client.head_object(Bucket=bucket, Key=object_key)
+            if int(head.get("ContentLength") or 0) == size_bytes:
+                already_exists = True
+        except ClientError as err:
+            code = str(err.response.get("Error", {}).get("Code", ""))
+            if code not in ("NoSuchKey", "NotFound", "404"):
+                raise
+
+        upload_url = None
+        if not already_exists:
+            upload_url = client.generate_presigned_url(
+                "put_object",
+                Params={
+                    "Bucket": bucket,
+                    "Key": object_key,
+                    "ContentType": content_type,
+                },
+                ExpiresIn=UPLOAD_TTL_SECONDS,
+            )
+    except ApiError:
+        raise
+    except Exception:
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Media R2 storage is unavailable") from None
+
+    return {
+        "already_exists": already_exists,
+        "object_key": object_key,
+        "upload_url": upload_url,
+        "content_type": content_type,
+        "expires_in_seconds": UPLOAD_TTL_SECONDS,
+    }
+
+
+def upsert_manifest(session, payload: dict) -> dict:
+    raw_entries = payload.get("entries")
+    if not isinstance(raw_entries, list) or len(raw_entries) > 200:
+        raise ApiError(400, "INVALID_ENTRIES", "entries must be a list of up to 200 items")
+
+    prefix = _scope_prefix(session)
+    m_key = _manifest_key(session)
+    client, bucket = get_r2_client(), bucket_name()
+    manifest = _read_manifest(client, bucket, m_key)
+    entries = manifest.setdefault("entries", {})
+
+    accepted = 0
+    now_ms = int(time.time() * 1000)
+
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        entity_kind = _validate_kind(item.get("entity_kind", ""))
+        entity_uid = str(item.get("entity_uid") or "").strip()
+        _uid_hex(entity_uid)
+        updated_at_ms = item.get("updated_at_ms")
+        if type(updated_at_ms) is not int or updated_at_ms <= 0:
+            updated_at_ms = now_ms
+
+        active_sha256 = str(item.get("active_sha256") or "").strip().lower()
+        object_key = str(item.get("object_key") or "").strip()
+        extension = str(item.get("extension") or "").strip().lower().lstrip(".")
+        device_uid = str(item.get("device_uid") or getattr(session, "device_uid", "") or "").strip()[:80]
+
+        if active_sha256:
+            if not _SHA256_RE.fullmatch(active_sha256):
+                raise ApiError(400, "INVALID_SHA256", "active_sha256 must be 64 hex characters")
+            extension, _ = _validate_extension(extension)
+            if not object_key.startswith(f"{prefix}/") or ".." in object_key:
+                raise ApiError(403, "INVALID_OBJECT_KEY", "object_key outside tenant branch media scope")
+        else:
+            object_key = ""
+            extension = ""
+
+        composite_key = f"{entity_kind}::{entity_uid}"
+        existing = entries.get(composite_key)
+        existing_ts = int(existing.get("updated_at_ms") or 0) if isinstance(existing, dict) else 0
+        if updated_at_ms >= existing_ts:
+            entries[composite_key] = {
+                "entity_kind": entity_kind,
+                "entity_uid": entity_uid,
+                "active_sha256": active_sha256,
+                "extension": extension,
+                "object_key": object_key,
+                "updated_at_ms": updated_at_ms,
+                "device_uid": device_uid,
+                "server_updated_at_ms": now_ms,
+            }
+            accepted += 1
+
+    manifest["schema"] = 1
+    manifest["updated_at_ms"] = now_ms
+    try:
+        client.put_object(
+            Bucket=bucket,
+            Key=m_key,
+            Body=json.dumps(manifest, separators=(",", ":")).encode("utf-8"),
+            ContentType="application/json",
+        )
+    except Exception:
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Unable to write media manifest") from None
+
+    return {
+        "accepted": accepted,
+        "total_entries": len(entries),
+        "server_time_ms": now_ms,
+    }
+
+
+def get_manifest(session, since_ms: int = 0) -> dict:
+    m_key = _manifest_key(session)
+    client, bucket = get_r2_client(), bucket_name()
+    manifest = _read_manifest(client, bucket, m_key)
+    entries_map = manifest.get("entries") or {}
+    out = []
+    for entry in entries_map.values():
+        if not isinstance(entry, dict):
+            continue
+        ts = int(entry.get("updated_at_ms") or 0)
+        srv_ts = int(entry.get("server_updated_at_ms") or ts)
+        if since_ms > 0 and max(ts, srv_ts) <= since_ms:
+            continue
+        out.append(entry)
+    return {
+        "entries": out,
+        "server_time_ms": int(time.time() * 1000),
+    }
+
+
+def create_download_url(session, payload: dict) -> dict:
+    object_key = str(payload.get("object_key") or "").strip()
+    prefix = _scope_prefix(session)
+    allowed = (
+        object_key.startswith(f"{prefix}/")
+        or object_key.startswith("catalog/products/")
+        or object_key.startswith("catalog/categories/")
+    )
+    if not allowed or ".." in object_key or object_key.endswith("/"):
+        raise ApiError(403, "INVALID_OBJECT_KEY", "object_key is not permitted for this session")
+
+    try:
+        client, bucket = get_r2_client(), bucket_name()
+        head = client.head_object(Bucket=bucket, Key=object_key)
+        size_bytes = int(head.get("ContentLength") or 0)
+        download_url = client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": bucket, "Key": object_key},
+            ExpiresIn=DOWNLOAD_TTL_SECONDS,
+        )
+    except ClientError as error:
+        code = str(error.response.get("Error", {}).get("Code", ""))
+        if code in ("NoSuchKey", "NotFound", "404"):
+            # Missing on server is non-fatal: local devices retain their own copies.
+            return {
+                "available": False,
+                "object_key": object_key,
+                "download_url": None,
+                "size_bytes": 0,
+            }
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Media R2 storage is unavailable") from None
+    except Exception:
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Media R2 storage is unavailable") from None
+
+    return {
+        "available": True,
+        "object_key": object_key,
+        "download_url": download_url,
+        "size_bytes": size_bytes,
+        "expires_in_seconds": DOWNLOAD_TTL_SECONDS,
+    }
+
+
+def _human_title(object_key: str) -> str:
+    base = object_key.rsplit("/", 1)[-1]
+    stem = base.rsplit(".", 1)[0]
+    cleaned = re.sub(r"[_\-\s]+", " ", stem).strip()
+    return cleaned.title() if cleaned else base
+
+
+def search_catalog(kind: str, query: str, limit: int = 24) -> dict:
+    clean_kind = str(kind or "product").strip().lower()
+    if clean_kind in ("category", "categories"):
+        prefixes = ["catalog/categories/"]
+    elif clean_kind == "all":
+        prefixes = ["catalog/products/", "catalog/categories/"]
+    else:
+        prefixes = ["catalog/products/"]
+
+    limit = max(1, min(int(limit), 60))
+    q_clean = str(query or "").strip().lower()
+    q_tokens = _TOKEN_RE.findall(q_clean)
+
+    try:
+        client, bucket = get_r2_client(), bucket_name()
+        candidates = []
+        for pref in prefixes:
+            continuation = None
+            scanned = 0
+            while scanned < 2000:
+                kwargs = {"Bucket": bucket, "Prefix": pref, "MaxKeys": 500}
+                if continuation:
+                    kwargs["ContinuationToken"] = continuation
+                resp = client.list_objects_v2(**kwargs)
+                for obj in resp.get("Contents") or []:
+                    key = str(obj.get("Key") or "")
+                    if not key or key.endswith("/"):
+                        continue
+                    ext = key.rsplit(".", 1)[-1].lower() if "." in key else ""
+                    if ext not in ALLOWED_EXTENSIONS:
+                        continue
+                    rel = key[len(pref):].lower()
+                    rel_stem = rel.rsplit(".", 1)[0]
+                    rel_tokens = set(_TOKEN_RE.findall(rel_stem))
+
+                    if not q_tokens:
+                        score = 10
+                    else:
+                        matched = sum(1 for t in q_tokens if any(t in rt for rt in rel_tokens))
+                        if matched == 0:
+                            continue
+                        exact_phrase = 100 if q_clean.replace(" ", "") in rel_stem.replace("_", "").replace("-", "").replace(" ", "") else 0
+                        all_match = 50 if matched == len(q_tokens) else 0
+                        score = exact_phrase + all_match + matched * 15 - len(rel_tokens)
+
+                    candidates.append({
+                        "object_key": key,
+                        "title": _human_title(key),
+                        "extension": ext,
+                        "size_bytes": int(obj.get("Size") or 0),
+                        "score": score,
+                    })
+                    scanned += 1
+                if not resp.get("IsTruncated"):
+                    break
+                continuation = resp.get("NextContinuationToken")
+
+        candidates.sort(key=lambda c: (-c["score"], c["title"]))
+        selected = candidates[:limit]
+        items = []
+        for entry in selected:
+            url = client.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": entry["object_key"]},
+                ExpiresIn=CATALOG_TTL_SECONDS,
+            )
+            items.append({
+                "object_key": entry["object_key"],
+                "title": entry["title"],
+                "extension": entry["extension"],
+                "size_bytes": entry["size_bytes"],
+                "download_url": url,
+            })
+    except Exception:
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Catalog R2 storage is unavailable") from None
+
+    return {
+        "kind": clean_kind,
+        "query": q_clean,
+        "items": items,
+        "expires_in_seconds": CATALOG_TTL_SECONDS,
+    }

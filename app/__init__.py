@@ -41,7 +41,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.modules.business_counter.routes import blueprint as business_counter
     from app.modules.app_updates.routes import blueprint as app_updates
     from app.modules.voice_models.routes import blueprint as voice_models
-    for blueprint in (health, auth, devices, diagnostics, sync, inventory, suppliers, phase1, purchases, capabilities, business_counter, app_updates, voice_models):
+    from app.modules.media_sync.routes import blueprint as media_sync
+    for blueprint in (health, auth, devices, diagnostics, sync, inventory, suppliers, phase1, purchases, capabilities, business_counter, app_updates, voice_models, media_sync):
         app.register_blueprint(blueprint, url_prefix="/api/v1")
 
     from app.modules.platform_admin.routes import blueprint as platform_admin
