@@ -566,9 +566,15 @@ def _v2_ensure_epoch(db, scope, branch):
 
 def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
     allowed = []
-    if (decisions.get("customer.view") and decisions["customer.view"].allowed) or (
-        decisions.get("customer.manage") and decisions["customer.manage"].allowed
-    ):
+    has_customer_access = any(
+        d.allowed and (
+            k in ("customer.view", "customer.manage", "customers")
+            or k.startswith("customers.")
+            or k.startswith("customer.")
+        )
+        for k, d in decisions.items()
+    )
+    if has_customer_access:
         allowed.append("customer")
     insp = None
     if db is not None:
@@ -2102,7 +2108,7 @@ def _v2_authorize_module_command(decisions, session, agg_kind: str, fn_key: str)
 
 def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict, base_revision: int, now_ms: int):
     action = str(body_obj.get("action") or "").strip().lower()
-    if action not in ("upsert", "archive", "post", "cancel", "approve", "reject"):
+    if not action or not V2_IDENTIFIER_RE.fullmatch(action):
         return "REJECTED", None, None, None
     fields = body_obj.get("fields")
     if not isinstance(fields, dict):
@@ -2112,7 +2118,7 @@ def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_o
     if base_revision != known_rev:
         return "CONFLICT", None, None, None
     new_rev = known_rev + 1
-    _v2_upsert_identity(db, scope, agg_kind, aggregate_uid, aggregate_uid, new_rev, now_ms)
+    _v2_upsert_identity(db, scope, agg_kind, aggregate_uid, aggregate_uid, new_rev, now_ms, identity)
     aggregate = {
         "record_uid": aggregate_uid,
         "action": action,

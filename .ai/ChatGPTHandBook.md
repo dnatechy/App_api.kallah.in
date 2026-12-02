@@ -353,3 +353,36 @@ Activation already returns the authenticated user's top-level `user_id` and `rol
 
 **Deployment requirements:**
 - Zero new SQL migrations required (reuses existing Hosting tables). Pull `Publish` on Hosting and restart Passenger before live multi-device UAT.
+
+### 2026-12-02 — Sync v2 Schema Compatibility (`V2_SCHEMA_MAX = 9`), Customer Envelope Normalization & Mandatory Schema-Bump Contract (Publish)
+
+**Problem / Root Cause:**
+- POS `v1.0.1` bumped local SQLCipher `DatabaseTables.version` from `7` → `9` (for local-only notification engine tables), while Hosting `app/modules/sync/service.py` still advertised `V2_SCHEMA_MAX = 7`.
+- Because POS `InfrastructureEngine.checkCompatibility()` fails closed when `DatabaseTables.version > schema_max`, all v9 POS devices received `Contract: 2 · v2 Business Writes: Disabled · Enabled v2 Domains: None reported`, pausing all v2 PUSH/PULL replication across Owner/Manager/Employee devices.
+- In addition, `ModuleFoundation.saveBranchParty` in `App_Kallah_POS` emits extra envelope keys (`table`, `uid_col`, `uid_val`, `row`, `expected_row_version`), `status='inactive'`, optional `customer_code`/`contact_name`/`email`, 10-digit phones, JSON `address_line`, plus `save_preferences` and `merge_profiles` actions on domain `customer`, which previously failed strict `cust.fields()` key-set equality and could reject/stall an aggregate's `local_seq` queue.
+
+**What changed (existing file only; zero new files or migrations):**
+- `app/modules/sync/service.py`:
+  - Raised `V2_SCHEMA_MAX` from `7` to `9` (preserving `V2_SCHEMA_MIN = 7` so v7, v8, and v9 POS devices remain compatible).
+  - Updated `_v2_enabled_domains_for_policy()` to enable `"customer"` for canonical 3-part `customers.*` permissions (in addition to legacy `customer.view`/`customer.manage`), fixing `"customer"` missing from `Enabled v2 Domains`.
+  - Fixed HTTP 500 `TypeError` in `_v2_apply_module_domain()` where `_v2_upsert_identity()` was called missing its 8th `existing` (`identity`) argument, and allowed valid snake_case module actions (`V2_IDENTIFIER_RE`) so all 15 business modules replicate cleanly without rejecting or stalling queues.
+  - Added `_normalize_v2_customer_fields()` so `_v2_apply_customer()` accepts both canonical 8-field `cust.FIELDS` payloads and `ModuleFoundation.saveBranchParty` envelopes (normalizing 10-digit phones to `+91...`, `inactive` → `disabled`, auto `CUST-...` code when omitted, JSON address unwrap, uppercase GSTIN) before still running strict `cust.fields()` validation.
+  - Added support for `save_preferences` and `merge_profiles` actions in `_v2_apply_customer()` (archiving merged duplicate customer when mapped in `syn_replica_identity` and advancing revision cleanly).
+
+**Mandatory Rule for All Future Agents (ChatGPT / Codex / Antigravity) — Sync v2 Schema & Payload Compatibility:**
+1. **Whenever POS SQLite `DatabaseTables.version` (`App_Kallah_POS/lib/core/database/database_tables.dart`) is incremented — EVEN for local-only tables that do not touch Hosting MariaDB:**
+   - **Check & update `V2_SCHEMA_MAX`** in `api.kallah.in/Publish/app/modules/sync/service.py` so `V2_SCHEMA_MAX >= DatabaseTables.version` (keep `V2_SCHEMA_MIN = 7` unless breaking migrations drop old clients).
+   - **Document the bump in BOTH places** with date, old version → new version, and reason:
+     1. Hosting: `api.kallah.in/Publish/.ai/ChatGPTHandBook.md`
+     2. POS App: `App_Kallah_POS/.ai/AGENT_RULES.md` (Section `5.2`)
+   - **Tell the user explicitly** that Hosting `app/modules/sync/service.py` must be deployed/restarted before v(N) POS devices can resume Sync v2 PUSH/PULL.
+2. **Whenever a POS module adds a new `action` or payload field shape to `syn_replica_commands` (`ModuleFoundation.commitEnvelope` / `saveBranchParty`):**
+   - Verify the matching `_v2_apply_<domain>` handler in `app/modules/sync/service.py` accepts that `action` and normalizes/validates its `fields`. Never ship a POS command `action` that returns `REJECTED` on Hosting, because a rejected command blocks all subsequent `local_seq` commands for that same `(aggregate_kind, aggregate_uid)`.
+3. **Quick diagnostic check if multi-device sync stops:** Open POS **Administration → Backup & Sync** and inspect `Contract`, `v2 Business Writes`, and `Enabled v2 Domains`. If `Contract: 2` shows `v2 Business Writes: Disabled` and `Enabled v2 Domains: None reported`, check `DatabaseTables.version` vs Hosting `V2_SCHEMA_MAX` first.
+
+**Checks run:**
+- `py_compile.compile('app/modules/sync/service.py', doraise=True)`: PASS.
+- Python venv unit assertions covering `V2_SCHEMA_MIN == 7`, `V2_SCHEMA_MAX == 9`, `ModuleFoundation` customer envelope normalization (`+91`, JSON address, GSTIN, `inactive` → `disabled`), and canonical 8-field payloads: PASS.
+
+**Deployment requirements:**
+- Zero new SQL migrations required. Deploy updated `app/modules/sync/service.py` to Hosting and restart Passenger; then tap Sync on Owner device followed by Manager/Employee devices.
