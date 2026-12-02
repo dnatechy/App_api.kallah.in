@@ -400,7 +400,7 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
 
 V2_CONTRACT_VERSION = 2
 V2_SCHEMA_MIN = 7
-V2_SCHEMA_MAX = 7
+V2_SCHEMA_MAX = 9
 V2_FILTER_VERSION = 1
 V2_MAX_COMMANDS = 20
 V2_MAX_CHANGES = 50
@@ -730,11 +730,73 @@ def v2_capabilities(session: dict) -> dict:
         }
 
 
+def _normalize_v2_customer_fields(raw_fields, aggregate_uid: str):
+    """Accept both canonical 8-field customer payloads and ModuleFoundation party envelopes."""
+    if not isinstance(raw_fields, dict):
+        return raw_fields
+    if "row" not in raw_fields and "table" not in raw_fields and "customer_code" in raw_fields:
+        return raw_fields
+    row = raw_fields.get("row") if isinstance(raw_fields.get("row"), dict) else {}
+    raw_code = raw_fields.get("customer_code")
+    if not isinstance(raw_code, str) or not raw_code.strip():
+        clean_uid = re.sub(r"[^A-Za-z0-9]", "", str(aggregate_uid or ""))
+        raw_code = f"CUST-{clean_uid[:12].upper()}" if clean_uid else "CUST-LOCAL"
+    raw_name = raw_fields.get("customer_name") or row.get("party_name")
+    raw_phone = raw_fields.get("phone_e164") or row.get("phone")
+    phone_val = None
+    if isinstance(raw_phone, str) and raw_phone.strip():
+        compact = re.sub(r"[\s\-()]+", "", raw_phone.strip())
+        if re.fullmatch(r"[0-9]{10}", compact):
+            phone_val = f"+91{compact}"
+        elif re.fullmatch(r"[1-9][0-9]{6,14}", compact):
+            phone_val = f"+{compact}"
+        else:
+            phone_val = compact
+    raw_addr = raw_fields.get("address_line")
+    if raw_addr is None:
+        raw_addr = row.get("address_json")
+    addr_val = None
+    if isinstance(raw_addr, str) and raw_addr.strip():
+        addr_str = raw_addr.strip()
+        if addr_str.startswith("{"):
+            try:
+                parsed = json.loads(addr_str)
+                if isinstance(parsed, dict):
+                    addr_str = str(
+                        parsed.get("text")
+                        or parsed.get("line1")
+                        or parsed.get("address")
+                        or ""
+                    ).strip()
+            except Exception:
+                pass
+        addr_str = re.sub(r"[\x00-\x1f]+", " ", addr_str).strip()
+        addr_val = addr_str[:255] if addr_str else None
+    raw_gst = raw_fields.get("gstin")
+    if raw_gst is None:
+        raw_gst = row.get("tax_number")
+    gst_val = None
+    if isinstance(raw_gst, str) and raw_gst.strip():
+        gst_val = raw_gst.strip().upper()
+    raw_status = str(raw_fields.get("status") or "active").strip().lower()
+    status_val = "disabled" if raw_status in ("inactive", "disabled") else "active"
+    return {
+        "customer_code": str(raw_code).strip()[:50],
+        "customer_name": str(raw_name).strip()[:140] if isinstance(raw_name, str) else raw_name,
+        "contact_name": raw_fields.get("contact_name") if isinstance(raw_fields.get("contact_name"), str) else None,
+        "phone_e164": phone_val,
+        "email": raw_fields.get("email") if isinstance(raw_fields.get("email"), str) else None,
+        "address_line": addr_val,
+        "gstin": gst_val,
+        "status": status_val,
+    }
+
+
 def _v2_apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
     from uuid import uuid4
     from app.modules.business_counter import customer as cust
     action = body_obj.get("action")
-    if action not in ("upsert", "archive"):
+    if action not in ("upsert", "archive", "save_preferences", "merge_profiles"):
         return "REJECTED", None, None, None
     identity = db.execute(text("""
         SELECT record_uid, host_key, server_revision
@@ -765,8 +827,30 @@ def _v2_apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms
             SET status='deleted', record_version=record_version+1
             WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
         """), {**scope, "cid": cid})
+    elif action in ("save_preferences", "merge_profiles"):
+        if cid is None or before_img is None:
+            return "REJECTED", None, None, None
+        if action == "merge_profiles":
+            raw_fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
+            dup_uid = raw_fields.get("duplicate_party_uid")
+            if isinstance(dup_uid, str) and dup_uid.strip():
+                dup_id = db.execute(text("""
+                    SELECT host_key FROM syn_replica_identity
+                    WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+                """), {"bid": scope["bid"], "uid": dup_uid.strip()}).mappings().first()
+                if dup_id and dup_id["host_key"]:
+                    db.execute(text("""
+                        UPDATE mst_customers
+                        SET status='deleted', record_version=record_version+1
+                        WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+                    """), {**scope, "cid": int(dup_id["host_key"])})
+        db.execute(text("""
+            UPDATE mst_customers
+            SET record_version=record_version+1
+            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+        """), {**scope, "cid": cid})
     else:
-        raw_fields = body_obj.get("fields")
+        raw_fields = _normalize_v2_customer_fields(body_obj.get("fields"), aggregate_uid)
         try:
             normalized = cust.fields(raw_fields)
         except ApiError:
