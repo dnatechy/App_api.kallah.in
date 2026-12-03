@@ -386,3 +386,64 @@ Activation already returns the authenticated user's top-level `user_id` and `rol
 
 **Deployment requirements:**
 - Zero new SQL migrations required. Deploy updated `app/modules/sync/service.py` to Hosting and restart Passenger; then tap Sync on Owner device followed by Manager/Employee devices.
+
+
+## 2026-12-03 - Device sync root-cause repair, phase 1 (approved API scope)
+
+The user explicitly approved changes to only app/modules/sync/service.py,
+.ai/tests/test_operational_sync.py and this handbook. No Hosting SQL, schema
+change, deployment, Admin change or new file is authorized by that approval.
+
+Live-device diagnosis belongs to the POS repository, commit 136f122 on v1.0.1.
+Both existing Android installations were updated in place without data reset.
+Physical phone retained activation and successfully refreshed its saved token.
+Emulator TLS failed under Norton HTTPS inspection; user-added API Safe Web
+exclusion restored a normally verified Let's Encrypt connection. After an
+unrelated Android system_server failure, cold boot without loading a snapshot
+restored the emulator. It remains activated, capability-compatible, FK-clean,
+with 54 legacy PUSH/PENDING events and v2 totals 162 APPLIED / 36 CONFLICT /
+10 PENDING. Its honest hold is snapshot_blocked_by_local_work. Phone has no
+local outbox and holds incomplete server business projections. None of those
+records were deleted, rewritten or marked APPLIED by diagnostic tooling.
+
+Confirmed API defect: _v2_apply_module_domain advanced identity and returned
+APPLIED after echoing action/fields, without canonical business persistence.
+Old successful receipts therefore do not prove recoverable invoices, cash,
+assets, payroll or related child graphs.
+
+Phase 1 source changes:
+- Supplier master upsert/archive now persists mst_suppliers transactionally,
+  reuses existing supplier validation and customer envelope normalization,
+  derives tenant/actor scope from the authenticated context, serializes shared
+  tenant references, checks stale revisions and duplicate identities, and
+  produces a complete POS mst_parties row from the saved canonical master.
+- Long device UIDs stay in replica identity; a deterministic UUID is used only
+  for the existing 36-character hosted client_record_id. Missing or historical
+  nonnumeric identity mappings require reconciliation instead of a new insert.
+- Supplier snapshot recovery reads canonical masters, including when receipt
+  event_body payloads are compacted/missing. Historical echo-only identities
+  with no master remain explicit unavailable items; they are not silently
+  dropped from an acknowledged snapshot.
+- Other generic module intents now return repairable HTTP 409
+  SYNC_V2_CANONICAL_PROJECTION_REQUIRED instead of inventing APPLIED. This
+  preserves an unsent operation without creating a terminal REJECTED receipt.
+  Existing receipts/replays, v1 routes, policy, branch and actor checks remain.
+
+Basic checks: two focused synthetic tests pass (real supplier create/update,
+long UID, stale base, disabled state, before/after canonical projection,
+snapshot without retained log and missing-master hold; unsupported module
+intents create no identity/receipt). The existing v2 protocol round-trip
+fixture returns BUSINESS_POLICY_UNAVAILABLE 503 before capability negotiation.
+The same failure was reproduced with the committed baseline service loaded
+only in memory, so no protocol pass is claimed. No live database was used.
+
+Remaining phases (not complete):
+- Replace the remaining action-only module writers with validated domain
+  transactions and complete canonical source/child projections. Do not deploy
+  this intermediate phase as complete multi-module sync.
+- Establish an explicit reviewed legacy/CONFLICT reconciliation workflow; never
+  mutate old immutable receipts or bulk-ACK the emulator's historical queue.
+- Old thin financial events lack authoritative amounts/children. Recovery needs
+  the owning source graph; do not manufacture zero invoices or inferred cash.
+- All source changes still require separately authorized Hosting rollout before
+  they can affect device convergence. Source push is not deployment.

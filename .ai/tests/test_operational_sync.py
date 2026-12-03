@@ -340,6 +340,67 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
         ss_engine.start(); self.addCleanup(ss_engine.stop)
 
+
+    def test_supplier_v2_persists_canonical_master_and_preserves_long_uid(self):
+        from app.modules.sync import service
+        from app.core.errors import ApiError
+        scope = dict(tid=7, bid=11, uid=31, did=21)
+        uid = "sup-" + "a" * 80
+        with self.engine.begin() as db:
+            initial_count = db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar()
+            body = {"action": "upsert", "fields": {
+                "table": "mst_parties", "uid_col": "party_uid", "uid_val": uid,
+                "row": {"party_uid": uid, "party_type": "SUPPLIER",
+                        "party_name": "Canonical Supplier", "phone": "9876543210",
+                        "address_json": '{"address":"Test address"}', "is_active": 1}}}
+            status, revision, image, before = service._v2_apply_module_domain(
+                db, scope, "supplier", uid, body, 0, 100)
+            self.assertEqual((status, revision, before), ("APPLIED", 1, None))
+            self.assertEqual(image["row"]["party_uid"], uid)
+            stored = db.execute(text("SELECT * FROM mst_suppliers WHERE supplier_name='Canonical Supplier'")).mappings().one()
+            self.assertEqual(stored["supplier_name"], "Canonical Supplier")
+            self.assertEqual(stored["phone_e164"], "+919876543210")
+            self.assertEqual(len(stored["client_record_id"]), 36)
+            self.assertEqual(image["row"]["address_json"], '{"address": "Test address"}')
+            body["fields"]["row"].update(party_name="Updated Supplier", is_active=0)
+            status, revision, image, before = service._v2_apply_module_domain(
+                db, scope, "supplier", uid, body, 1, 101)
+            self.assertEqual((status, revision), ("APPLIED", 2))
+            self.assertEqual(before["row"]["party_name"], "Canonical Supplier")
+            self.assertEqual(image["row"]["party_name"], "Updated Supplier")
+            self.assertEqual(image["row"]["is_active"], 0)
+            stale = service._v2_apply_module_domain(db, scope, "supplier", uid, body, 1, 102)
+            self.assertEqual(stale[0], "CONFLICT")
+            self.assertEqual(db.execute(text("SELECT record_version FROM mst_suppliers WHERE supplier_id=:sid"), {"sid": stored["supplier_id"]}).scalar(), 2)
+            # Snapshot recovery reads canonical masters even without retained log payloads.
+            snapshot = service._v2_supplier_snapshot_items(db, scope, 102)
+            current = next(item for item in snapshot if item["aggregate_uid"] == uid)
+            self.assertEqual(current["aggregate"]["row"]["party_name"], "Updated Supplier")
+            self.assertEqual(current["revision"], 2)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar(), 0)
+            # Missing canonical parents require reconciliation instead of another insert.
+            db.execute(text("UPDATE syn_replica_identity SET host_key='999'"))
+            with self.assertRaises(ApiError) as caught:
+                service._v2_apply_module_domain(db, scope, "supplier", uid, body, 2, 103)
+            self.assertEqual(caught.exception.code, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED")
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar(), initial_count + 1)
+
+    def test_module_intents_never_acknowledge_without_canonical_business_writes(self):
+        from app.core.errors import ApiError
+        from app.modules.sync import service
+        with self.engine.begin() as db:
+            for domain, action in (("cash_register", "open_register"),
+                                   ("sales_document", "post"),
+                                   ("asset_ops", "register_asset")):
+                with self.assertRaises(ApiError) as caught:
+                    service._v2_apply_module_domain(
+                        db, dict(tid=7, bid=11, uid=31, did=21), domain,
+                        "intent-only", {"action": action, "fields": {}}, 0, 1)
+                self.assertEqual(caught.exception.status, 409)
+                self.assertEqual(caught.exception.code, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED")
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM syn_replica_identity")).scalar(), 0)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar(), 0)
+
     def test_v2_capabilities_commands_changes_checkpoints_and_signed_snapshot(self):
         import hashlib
         from app.core.device_crypto import verify_signed_envelope

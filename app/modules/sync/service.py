@@ -2106,26 +2106,151 @@ def _v2_authorize_module_command(decisions, session, agg_kind: str, fn_key: str)
     return bool(session and session.get("user_id"))
 
 
-def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict, base_revision: int, now_ms: int):
-    action = str(body_obj.get("action") or "").strip().lower()
-    if not action or not V2_IDENTIFIER_RE.fullmatch(action):
-        return "REJECTED", None, None, None
-    fields = body_obj.get("fields")
-    if not isinstance(fields, dict):
-        return "REJECTED", None, None, None
-    identity = _v2_get_identity(db, scope["bid"], agg_kind, aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
-    new_rev = known_rev + 1
-    _v2_upsert_identity(db, scope, agg_kind, aggregate_uid, aggregate_uid, new_rev, now_ms, identity)
-    aggregate = {
-        "record_uid": aggregate_uid,
-        "action": action,
-        "deleted": action in ("archive", "cancel"),
-        **fields,
+
+def _v2_projection_required(message="Complete canonical business data is required"):
+    # A repairable contract hold must not become an immutable REJECTED receipt.
+    raise ApiError(409, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED", message)
+
+
+def _v2_supplier_projection(uid, row, now_ms):
+    return {
+        "table": "mst_parties", "uid_col": "party_uid", "uid_val": uid,
+        "row": {
+            "party_uid": uid, "party_type": "SUPPLIER",
+            "party_name": row["supplier_name"], "phone": row["phone_e164"],
+            "tax_number": row["gstin"],
+            "address_json": json.dumps({"address": row["address_line"]}, ensure_ascii=False)
+                if row["address_line"] else None,
+            "is_active": 1 if row["status"] == "active" else 0,
+            "row_version": int(row["record_version"]), "last_updated": now_ms,
+            "sync_status": "SYNCED",
+        },
+        "deleted": row["status"] == "deleted",
     }
-    return "APPLIED", new_rev, aggregate, None
+
+
+
+def _v2_supplier_snapshot_items(db, scope, now_ms):
+    from app.modules.suppliers.directory import SELECT_COLUMNS
+    from app.modules.suppliers.service import legacy_client
+    selected = ",".join("s." + column.strip() for column in SELECT_COLUMNS.split(","))
+    rows = db.execute(text(
+        "SELECT " + selected + ",i.entity_uid AS replica_uid,"
+        "i.server_revision AS replica_revision FROM mst_suppliers s "
+        "LEFT JOIN syn_replica_identity i ON i.tenant_id=s.tenant_id "
+        "AND i.branch_id=:bid AND i.entity_kind='supplier' "
+        "AND i.host_key=CAST(s.supplier_id AS CHAR) "
+        "WHERE s.tenant_id=:tid ORDER BY s.supplier_id LIMIT :lim"
+    ), {**scope, "lim": V2_MAX_SNAPSHOT_ITEMS + 1}).mappings().all()
+    if len(rows) > V2_MAX_SNAPSHOT_ITEMS:
+        raise ApiError(413, "SNAPSHOT_TOO_LARGE", "Supplier snapshot exceeds bounded item limit")
+    result = []
+    for row in rows:
+        uid = row["replica_uid"] or row["client_record_id"] or legacy_client(scope["tid"], row["supplier_id"])
+        result.append({
+            "aggregate_kind": "supplier", "aggregate_uid": uid,
+            "revision": max(int(row["replica_revision"] or 0), int(row["record_version"])),
+            "aggregate": _v2_supplier_projection(uid, row, now_ms),
+        })
+    return result
+
+
+def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms):
+    from uuid import UUID, NAMESPACE_URL, uuid5
+    from app.modules.suppliers import service as suppliers
+    from app.modules.suppliers.directory import SELECT_COLUMNS as supplier_columns
+    action = body.get("action")
+    fields = body.get("fields")
+    if not isinstance(fields, dict) or action not in {"upsert", "archive"}:
+        _v2_projection_required("Supplier action requires a canonical domain adapter")
+    if fields.get("table", "mst_parties") != "mst_parties":
+        _v2_projection_required("Supplier child data requires its canonical adapter")
+    raw = fields.get("row", {})
+    if not isinstance(raw, dict) or fields.get("uid_col", "party_uid") != "party_uid":
+        _v2_projection_required("Invalid supplier row envelope")
+    if (fields.get("uid_val", uid) != uid or raw.get("party_uid", uid) != uid
+            or raw.get("party_type", "SUPPLIER") != "SUPPLIER"):
+        _v2_projection_required("Supplier row identity mismatch")
+    for key in ("tenant_id", "tenant_uid", "branch_id", "party_id"):
+        if key in raw:
+            _v2_projection_required("Supplier rows must not transport local scope IDs")
+    # Supplier masters are tenant references; serialize them across branches.
+    db.execute(text("SELECT branch_id FROM org_tenants WHERE tenant_id=:tid "
+                    "ORDER BY branch_id LIMIT 1" + _lock_clause(db.engine)), scope).first()
+    identity = _v2_get_identity(db, scope["bid"], "supplier", uid)
+    sid = None
+    if identity is not None:
+        host = str(identity["host_key"] or "")
+        if not host.isascii() or not host.isdigit():
+            _v2_projection_required("Historical supplier receipt needs identity reconciliation")
+        sid = int(host)
+    before = db.execute(text(
+        "SELECT " + supplier_columns +
+        " FROM mst_suppliers WHERE tenant_id=:tid AND supplier_id=:sid"
+    ), {**scope, "sid": sid}).mappings().first() if sid is not None else None
+    if identity is not None and before is None:
+        _v2_projection_required("Supplier identity has no canonical master")
+    known = max(int(identity["server_revision"]) if identity else 0,
+                int(before["record_version"]) if before else 0)
+    if base_revision != known:
+        return "CONFLICT", None, None, None
+    if before is not None and before["status"] == "deleted" and action != "archive":
+        return "CONFLICT", None, None, None
+    if action == "archive":
+        if before is None:
+            _v2_projection_required("Cannot archive an unknown supplier")
+        normalized = {k: before[k] for k in suppliers.FIELDS}
+        normalized["status"] = "deleted"
+    else:
+        if raw.get("is_active", 1) not in (0, 1):
+            _v2_projection_required("Supplier active flag is invalid")
+        customer = _normalize_v2_customer_fields({
+            **fields, "table": "mst_parties",
+            "status": fields.get("status") or ("active" if raw.get("is_active", 1) else "disabled"), "customer_name": fields.get("supplier_name", raw.get("party_name")),
+            "customer_code": fields.get("supplier_code") or
+                "SUP-" + hashlib.sha256(uid.encode("utf-8")).hexdigest()[:24],
+        }, uid)
+        normalized = suppliers.normalize_fields({
+            ("supplier_code" if k == "customer_code" else
+             "supplier_name" if k == "customer_name" else k): value
+            for k, value in customer.items()
+        })
+    try:
+        client = str(UUID(uid))
+    except (ValueError, AttributeError):
+        client = str(uuid5(NAMESPACE_URL, f"kallah:v2:supplier:{scope['tid']}:{uid}"))
+    duplicate = db.execute(text(
+        "SELECT supplier_id FROM mst_suppliers WHERE tenant_id=:tid AND supplier_id<>:sid "
+        "AND (supplier_code=:code OR client_record_id=:client)"
+    ), {**scope, "sid": sid or 0, "code": normalized["supplier_code"], "client": client}).first()
+    if duplicate:
+        return "CONFLICT", None, None, None
+    params = {**scope, **normalized, "client": client, "sid": sid}
+    if before is None:
+        sid = db.execute(text(
+            "INSERT INTO mst_suppliers(tenant_id,client_record_id," +
+            ",".join(suppliers.FIELDS) + ",record_version) VALUES(:tid,:client," +
+            ",".join(":" + k for k in suppliers.FIELDS) + ",1)"
+        ), params).lastrowid
+    else:
+        db.execute(text(
+            "UPDATE mst_suppliers SET " + ",".join(k + "=:" + k for k in suppliers.FIELDS) +
+            ",record_version=record_version+1 WHERE tenant_id=:tid AND supplier_id=:sid"
+        ), params)
+    after = db.execute(text(
+        "SELECT " + supplier_columns +
+        " FROM mst_suppliers WHERE tenant_id=:tid AND supplier_id=:sid"
+    ), {**scope, "sid": sid}).mappings().one()
+    revision = known + 1
+    _v2_upsert_identity(db, scope, "supplier", uid, str(sid), revision, now_ms, identity)
+    return ("APPLIED", revision, _v2_supplier_projection(uid, after, now_ms),
+            _v2_supplier_projection(uid, before, now_ms) if before else None)
+
+
+def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict, base_revision: int, now_ms: int):
+    if agg_kind == "supplier":
+        return _v2_apply_supplier(db, scope, aggregate_uid, body_obj, base_revision, now_ms)
+    _v2_projection_required("This action requires its complete canonical domain transaction")
 
 
 def v2_commands(session: dict, body: dict) -> dict:
@@ -2884,6 +3009,11 @@ def v2_snapshot(session: dict, args) -> dict:
         mod_domains = [d for d in domains if d in V2_MODULE_DOMAINS]
         if mod_domains:
             for mdom in mod_domains:
+                canonical_uids = set()
+                if mdom == "supplier":
+                    supplier_items = _v2_supplier_snapshot_items(db, scope, _v2_now_ms())
+                    items.extend(supplier_items)
+                    canonical_uids = {item["aggregate_uid"] for item in supplier_items}
                 mrows = db.execute(text("""
                     SELECT i.entity_uid, i.server_revision,
                            (SELECT l.event_body FROM ops_replica_log l
@@ -2897,6 +3027,17 @@ def v2_snapshot(session: dict, args) -> dict:
                     ORDER BY i.modified_at_ms ASC LIMIT :lim
                 """), {**scope, "kind": mdom, "lim": 500}).mappings().all()
                 for r in mrows:
+                    if str(r["entity_uid"]) in canonical_uids:
+                        continue
+                    if mdom == "supplier":
+                        # Old echo-only receipts are historical evidence, not a
+                        # canonical master. Keep the incomplete source visible.
+                        items.append({
+                            "aggregate_kind": mdom, "aggregate_uid": str(r["entity_uid"]),
+                            "revision": int(r["server_revision"]),
+                            "aggregate": {"unavailable": "canonical_supplier_source_missing"},
+                        })
+                        continue
                     raw = r["event_body"]
                     if not raw:
                         continue
