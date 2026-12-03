@@ -2085,6 +2085,27 @@ def _v2_authorize_module_command(decisions, session, agg_kind: str, fn_key: str)
     An explicit feature-key deny (allowed == False) ALWAYS blocks — even on the
     Primary Owner device — so plan discounts/feature toggles apply universally."""
     key = (fn_key or "").strip().lower()
+    prefixes = {
+        "supplier": {"suppliers", "supplier"},
+        "supplier_catalog": {"suppliers", "supplier"},
+        "crm_group": {"customers", "customer"},
+        "crm_engagement": {"customers", "customer"},
+        "sales_document": {"sales", "sale"},
+        "order_document": {"orders", "order"},
+        "purchase_document": {"purchase", "purchases"},
+        "return_document": {"returns", "return"},
+        "cash_register": {"cash", "sales"},
+        "credit_obligation": {"credit", "credit_dues"},
+        "expense_entry": {"expenses", "expense"},
+        "staff_hr": {"employees", "employee", "staff"},
+        "branch_ops": {"branches", "branch"},
+        "asset_ops": {"assets", "asset"},
+        "report_def": {"reports", "report"},
+    }
+    if (str(session.get("role_code") or "").lower() not in
+            {"owner", "manager", "senior_employee", "employee"}
+            or key.split(".", 1)[0] not in prefixes.get(agg_kind, set())):
+        return False
     if key in decisions:
         return bool(decisions[key].allowed)
     parts = key.split(".")
@@ -2155,7 +2176,7 @@ def _v2_supplier_snapshot_items(db, scope, now_ms):
     return result
 
 
-def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms):
+def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms, *, function_key=None):
     from uuid import UUID, NAMESPACE_URL, uuid5
     from app.modules.suppliers import service as suppliers
     from app.modules.suppliers.directory import SELECT_COLUMNS as supplier_columns
@@ -2194,6 +2215,13 @@ def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms):
                 int(before["record_version"]) if before else 0)
     if base_revision != known:
         return "CONFLICT", None, None, None
+    if function_key is not None:
+        expected = "supplier.archive" if action == "archive" else (
+            "supplier.create" if before is None else "supplier.update")
+        if function_key not in {
+                expected, "supplier.manage", "suppliers.supplier_directory.create_supplier"}:
+            raise ApiError(403, "FUNCTION_ACTION_MISMATCH",
+                           "Supplier write requires its matching mutation permission")
     if before is not None and before["status"] == "deleted" and action != "archive":
         return "CONFLICT", None, None, None
     if action == "archive":
@@ -2247,9 +2275,11 @@ def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms):
             _v2_supplier_projection(uid, before, now_ms) if before else None)
 
 
-def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict, base_revision: int, now_ms: int):
+def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict,
+                            base_revision: int, now_ms: int, *, function_key=None):
     if agg_kind == "supplier":
-        return _v2_apply_supplier(db, scope, aggregate_uid, body_obj, base_revision, now_ms)
+        return _v2_apply_supplier(db, scope, aggregate_uid, body_obj, base_revision, now_ms,
+                                  function_key=function_key)
     _v2_projection_required("This action requires its complete canonical domain transaction")
 
 
@@ -2395,7 +2425,8 @@ def v2_commands(session: dict, body: dict) -> dict:
                     status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                 else:
                     status, new_rev, aggregate, before_img = _v2_apply_module_domain(
-                        db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                        db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
+                        cmd["base_revision"], now_ms, function_key=cmd["function_key"]
                     )
             else:
                 decision = decisions.get(cmd["function_key"])

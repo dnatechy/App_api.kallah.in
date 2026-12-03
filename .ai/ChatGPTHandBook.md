@@ -447,3 +447,25 @@ Remaining phases (not complete):
   the owning source graph; do not manufacture zero invoices or inferred cash.
 - All source changes still require separately authorized Hosting rollout before
   they can affect device convergence. Source push is not deployment.
+
+
+## 2026-12-03 - Module mutation permission binding
+
+The generic module authorizer could accept an allowed function from another
+module. It now requires an active supported business role and a function prefix
+owned by the aggregate domain before evaluating effective grants. The real
+Supplier writer additionally binds upsert/archive to its matching mutation
+permission, preserving the POS canonical create_supplier key and appropriate
+legacy create/update/archive/manage keys. A read/view key cannot write a
+supplier. Existing per-feature deny behavior still applies to Owner devices.
+
+Three focused synthetic checks pass, including cross-domain key substitution,
+unsupported role, read-key rejection, canonical supplier persistence and
+unsupported-intent hold. This closes an authorization gap before more domain
+writers are implemented; it is not completion of those writers.
+
+The POS companion context now contains a concrete proposal for its missing
+canonical graph producers. The approved three API files cannot manufacture
+totals/children omitted by old POS commands. Additional POS feature-service
+paths need user approval under the existing file-scope rules. No new files,
+schema or dependencies are proposed. Hosting deployment remains unperformed.

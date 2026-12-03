@@ -362,6 +362,10 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
             self.assertEqual(stored["phone_e164"], "+919876543210")
             self.assertEqual(len(stored["client_record_id"]), 36)
             self.assertEqual(image["row"]["address_json"], '{"address": "Test address"}')
+            with self.assertRaises(ApiError) as denied:
+                service._v2_apply_module_domain(db, scope, "supplier", uid, body, 1, 101,
+                    function_key="suppliers.overview.open")
+            self.assertEqual(denied.exception.code, "FUNCTION_ACTION_MISMATCH")
             body["fields"]["row"].update(party_name="Updated Supplier", is_active=0)
             status, revision, image, before = service._v2_apply_module_domain(
                 db, scope, "supplier", uid, body, 1, 101)
@@ -384,6 +388,21 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
                 service._v2_apply_module_domain(db, scope, "supplier", uid, body, 2, 103)
             self.assertEqual(caught.exception.code, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED")
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar(), initial_count + 1)
+
+    def test_module_write_permission_cannot_be_borrowed_from_another_domain(self):
+        from types import SimpleNamespace
+        from app.modules.sync import service
+        allowed = SimpleNamespace(allowed=True)
+        decisions = {"customers.customer_directory.create_customer": allowed,
+                     "suppliers.supplier_directory.create_supplier": allowed}
+        owner = {"role_code": "owner", "user_id": 31}
+        self.assertFalse(service._v2_authorize_module_command(
+            decisions, owner, "supplier", "customers.customer_directory.create_customer"))
+        self.assertTrue(service._v2_authorize_module_command(
+            decisions, owner, "supplier", "suppliers.supplier_directory.create_supplier"))
+        self.assertFalse(service._v2_authorize_module_command(
+            decisions, {"role_code": "revoked", "user_id": 31}, "supplier",
+            "suppliers.supplier_directory.create_supplier"))
 
     def test_module_intents_never_acknowledge_without_canonical_business_writes(self):
         from app.core.errors import ApiError
