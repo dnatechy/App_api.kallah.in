@@ -732,6 +732,7 @@ def v2_capabilities(session: dict) -> dict:
             "filter_version": V2_FILTER_VERSION,
             "domains": domains,
             "business_writes": bool(domains and has_signing_key),
+            "canonical_graph_version": 1,
             "device_commands": bool(has_cmd and has_signing_key),
         }
 
@@ -799,6 +800,8 @@ def _normalize_v2_customer_fields(raw_fields, aggregate_uid: str):
 
 
 def _v2_apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
+    if "canonical_graph" in body_obj:
+        _v2_projection_required("Canonical customer graph writer is not available yet")
     from uuid import uuid4
     from app.modules.business_counter import customer as cust
     action = body_obj.get("action")
@@ -2402,6 +2405,8 @@ def _v2_crm_group_snapshot_items(db, scope):
 
 def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict,
                             base_revision: int, now_ms: int, *, function_key=None, decisions=None):
+    if "canonical_graph" in body_obj:
+        _v2_projection_required("Canonical graph writer is not available for this source yet")
     if agg_kind == "crm_group":
         return _v2_apply_crm_group(db, scope, aggregate_uid, body_obj, base_revision, now_ms,
                                    function_key=function_key, decisions=decisions)

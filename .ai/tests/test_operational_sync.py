@@ -492,6 +492,16 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
                         "intent-only", {"action": action, "fields": {}}, 0, 1)
                 self.assertEqual(caught.exception.status, 409)
                 self.assertEqual(caught.exception.code, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED")
+            # Unknown graphs are a retryable rollout hold, never a partial
+            # Supplier/Group write or a terminal receipt.
+            for domain in ("supplier", "crm_group", "sales_document"):
+                with self.assertRaises(ApiError) as caught:
+                    service._v2_apply_module_domain(
+                        db, dict(tid=7, bid=11, uid=31, did=21), domain,
+                        "graph-source", {"action": "upsert", "fields": {},
+                                         "canonical_graph": {"version": 1, "rows": []}}, 0, 1)
+                self.assertEqual(caught.exception.status, 409)
+                self.assertEqual(caught.exception.code, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED")
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM syn_replica_identity")).scalar(), 0)
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar(), 0)
 

@@ -496,3 +496,26 @@ Hosting deployment or device queue reconciliation was performed. The previously
 documented baseline BUSINESS_POLICY_UNAVAILABLE protocol-fixture failure remains
 unresolved; no full round-trip acceptance is claimed. Remaining domain graphs
 and reviewed historical receipt/legacy reconciliation are still in progress.
+
+## 2026-12-03 - Safe canonical graph rollout negotiation
+
+The approved POS shared engine and Sales service now capture the actual saved
+owner graph inside the original SQLite transaction. Commands contain action
+and canonical_graph {version:1,intent_hash,rows}; original intent parameters
+are omitted from the wire. Rows use explicit table/UID/full portable source
+envelopes, bounded to 512 rows/512 KiB. Existing v1 and Inventory formats remain.
+
+POS verifies canonical_graph_version=1 before transmitting a graph. Older
+Hosting versions can otherwise create terminal REJECTED receipts for an unknown
+shape. This service advertises graph version recognition and explicitly raises
+repairable SYNC_V2_CANONICAL_PROJECTION_REQUIRED 409 for unfinished module and
+customer graph writers. It never falls through to a partial master write or
+echo-only APPLIED receipt. Recognition is NOT completion of business writers.
+
+One selected synthetic test passed, extended to cover Supplier/CRM/Sales graph
+holds with no identity/receipt creation. Python syntax compilation and diff
+checks pass. POS basic tests: three focused graph tests plus the existing Sales
+checkout test extended for complete saved financial facts and historical import.
+Targeted POS analysis: zero errors/warnings. No Hosting SQL, deployment or new
+device installation occurred. Canonical graph persistence/recovery for remaining
+domains and historical reviewed reconciliation are still in progress.
