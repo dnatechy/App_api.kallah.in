@@ -469,3 +469,30 @@ canonical graph producers. The approved three API files cannot manufacture
 totals/children omitted by old POS commands. Additional POS feature-service
 paths need user approval under the existing file-scope rules. No new files,
 schema or dependencies are proposed. Hosting deployment remains unperformed.
+
+## 2026-12-03 - Canonical group persistence and shared supplier identity
+
+The user approved all POS graph-producer paths listed in the companion
+PROJECT_CONTEXT.md. The existing shared transaction/adapter files can be
+extended without new files, tables, schema versions or dependencies.
+
+API service changes in this phase:
+- CRM group upserts now validate the complete saved source, exact mutation
+  permission, classification permission, scope, duplicate labels and revision
+  before inserting/updating crm_groups. Recovery reads the canonical group,
+  independently of retained receipt payloads. Unsupported group actions remain
+  a repairable projection-required hold.
+- Supplier references reuse a stable tenant-wide master/UID across branch
+  identities. The canonical record version governs cross-branch conflicts;
+  snapshots preserve the original device UID instead of generating aliases.
+- A receipt revision ahead of its canonical supplier/group source is held for
+  reconciliation. It cannot label stale source data with a newer receipt version.
+
+Verification: five selected synthetic operational-sync tests passed, covering
+canonical supplier/group writes, shared supplier branch identity, stale base
+and missing-source holds, domain/action permissions and unsupported intent
+handling. Python syntax compilation and git diff --check passed. No live SQL,
+Hosting deployment or device queue reconciliation was performed. The previously
+documented baseline BUSINESS_POLICY_UNAVAILABLE protocol-fixture failure remains
+unresolved; no full round-trip acceptance is claimed. Remaining domain graphs
+and reviewed historical receipt/legacy reconciliation are still in progress.

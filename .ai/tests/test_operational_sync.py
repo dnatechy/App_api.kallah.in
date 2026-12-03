@@ -382,12 +382,87 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
             self.assertEqual(current["aggregate"]["row"]["party_name"], "Updated Supplier")
             self.assertEqual(current["revision"], 2)
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar(), 0)
+            db.execute(text("UPDATE syn_replica_identity SET server_revision=3"))
+            ahead = service._v2_supplier_snapshot_items(db, scope, 103)
+            current = next(item for item in ahead if item["aggregate_uid"] == uid)
+            self.assertEqual(current["aggregate"]["unavailable"], "canonical_supplier_revision_missing")
+            with self.assertRaises(ApiError):
+                service._v2_apply_module_domain(db, scope, "supplier", uid, body, 3, 103)
             # Missing canonical parents require reconciliation instead of another insert.
-            db.execute(text("UPDATE syn_replica_identity SET host_key='999'"))
+            db.execute(text("UPDATE syn_replica_identity SET host_key='999',server_revision=2"))
             with self.assertRaises(ApiError) as caught:
                 service._v2_apply_module_domain(db, scope, "supplier", uid, body, 2, 103)
             self.assertEqual(caught.exception.code, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED")
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar(), initial_count + 1)
+
+
+
+    def test_supplier_canonical_uid_and_version_are_shared_only_within_tenant(self):
+        from app.modules.sync import service
+        scope = dict(tid=7, bid=11, uid=31, did=21)
+        uid = "sup-shared-canonical"
+        body = {"action": "upsert", "fields": {"table": "mst_parties",
+            "uid_col": "party_uid", "uid_val": uid,
+            "row": {"party_uid": uid, "party_type": "SUPPLIER",
+                    "party_name": "Shared supplier", "is_active": 1}}}
+        with self.engine.begin() as db:
+            initial_count = db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar()
+            first = service._v2_apply_module_domain(db, scope, "supplier", uid, body, 0, 100)
+            self.assertEqual(first[:2], ("APPLIED", 1))
+            other_branch = {**scope, "bid": 12}
+            snapshot = service._v2_supplier_snapshot_items(db, other_branch, 101)
+            self.assertEqual(next(r for r in snapshot if r["aggregate_uid"] == uid)["revision"], 1)
+            changed = service._v2_apply_module_domain(
+                db, other_branch, "supplier", uid, body, 1, 102)
+            self.assertEqual(changed[:2], ("APPLIED", 2))
+            snapshot = service._v2_supplier_snapshot_items(db, scope, 103)
+            self.assertEqual(next(r for r in snapshot if r["aggregate_uid"] == uid)["revision"], 2)
+            self.assertEqual(service._v2_supplier_snapshot_items(
+                db, {**scope, "tid": 99, "bid": 99}, 104), [])
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar(),
+                             initial_count + 1)
+
+    def test_crm_group_v2_writes_canonical_rows_and_keeps_branch_scope(self):
+        from app.core.errors import ApiError
+        from app.modules.sync import service
+        scope = dict(tid=7, bid=11, uid=31, did=21)
+        with self.engine.begin() as db:
+            db.execute(text("""CREATE TABLE IF NOT EXISTS crm_groups (
+                tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                record_uid TEXT NOT NULL, group_code TEXT NOT NULL,
+                name TEXT NOT NULL, group_kind TEXT NOT NULL, state TEXT NOT NULL,
+                rule_ref TEXT, record_version INTEGER NOT NULL, modified_at_ms INTEGER NOT NULL,
+                deleted_at_ms INTEGER, PRIMARY KEY(branch_id,record_uid))"""))
+            db.execute(text("""INSERT INTO crm_groups VALUES
+                (7,12,'group-source','GRP-1','Other branch','VIP','ACTIVE',NULL,9,1,NULL)"""))
+            body = {"action": "upsert", "fields": {
+                "table": "crm_groups", "uid_col": "record_uid", "uid_val": "group-source",
+                "row": {"record_uid": "group-source", "group_code": "GRP-1",
+                        "name": "Current branch", "group_kind": "SEGMENT", "state": "ACTIVE"}}}
+            result = service._v2_apply_module_domain(
+                db, scope, "crm_group", "group-source", body, 0, 10,
+                function_key="customers.customer_groups.create_group")
+            self.assertEqual(result[:2], ("APPLIED", 1))
+            self.assertEqual(result[2]["row"]["name"], "Current branch")
+            self.assertNotIn("branch_id", result[2]["row"])
+            snapshot = service._v2_crm_group_snapshot_items(db, scope)
+            self.assertEqual(len(snapshot), 1)
+            self.assertEqual(snapshot[0]["aggregate"]["row"]["name"], "Current branch")
+            self.assertEqual(db.execute(text(
+                "SELECT name FROM crm_groups WHERE branch_id=12")).scalar(), "Other branch")
+            stale = service._v2_apply_module_domain(
+                db, scope, "crm_group", "group-source", body, 0, 11)
+            self.assertEqual(stale[0], "CONFLICT")
+            body["fields"]["row"]["branch_id"] = 12
+            with self.assertRaises(ApiError):
+                service._v2_apply_module_domain(
+                    db, scope, "crm_group", "group-source", body, 1, 11)
+            del body["fields"]["row"]["branch_id"]
+            body["fields"]["row"]["group_kind"] = "WHOLESALE"
+            with self.assertRaises(ApiError) as denied:
+                service._v2_apply_module_domain(
+                    db, scope, "crm_group", "group-source", body, 1, 11)
+            self.assertEqual(denied.exception.code, "CLASSIFICATION_DENIED")
 
     def test_module_write_permission_cannot_be_borrowed_from_another_domain(self):
         from types import SimpleNamespace
