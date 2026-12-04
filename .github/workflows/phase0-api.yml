@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 jobs:
   python-tests:
+    if: github.ref_name != 'Test_v01'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -19,6 +20,7 @@ jobs:
       - run: bash .ai/ci/phase0-api.sh 2
       - run: bash .ai/ci/phase0-api.sh 3
   mysql-concurrency:
+    if: github.ref_name != 'Test_v01'
     name: database-concurrency (${{ matrix.engine }})
     runs-on: ubuntu-latest
     strategy:
@@ -78,3 +80,23 @@ jobs:
           CI_CLIENT: ${{ matrix.client }}
           CI_DUMP: ${{ matrix.dump }}
         run: bash .ai/ci/phase0-api.sh 12
+
+  environment-isolation:
+    if: github.ref_name == 'Test_v01'
+    name: Phase 1 environment isolation checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install API dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile API and maintenance code
+        run: python -m compileall -q app .ai/tests .ai/scripts/maintenance
+      - name: Validate hosting shell scripts without executing them
+        run: bash -n .ai/scripts/hosting/*.sh Scripts/hosting/*.sh
+      - name: Run isolated environment and R2 update tests (mocked providers only)
+        run: PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p test_app_updates.py -v

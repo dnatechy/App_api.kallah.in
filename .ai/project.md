@@ -177,3 +177,21 @@ No new repository files/folders created. User is adding the .env.example fields;
 this continuation does not edit that file. No hosting folders, Passenger config,
 root .env, database, R2 objects/tokens, or PRD code changed. CI run and actual
 hosting/runtime validation pending; no deployment performed.
+
+
+## 2026-12-04 — Phase 1 CI validation findings
+
+The new Test_v01 push triggered the pre-existing full API regression workflow.
+The focused app-update/hosted-environment module passed, including environment
+pinning, DB/R2 mapping, header mismatch, duplicate credential and missing-key
+checks. The unrelated full suite currently reports 186 failures / 48 errors;
+observed failures include SQLite fixtures missing tenant_code and widespread
+BUSINESS_POLICY_UNAVAILABLE responses. The disposable MariaDB phase1 workflow
+also reports four failures from missing t.tenant_code in its fixture. These
+are not changes made in this environment-isolation task and must be triaged
+before using the full suite as a release gate. To avoid misrepresenting a red
+legacy suite as environment isolation failure, Test_v01 now runs a dedicated
+compile, shell syntax and mocked environment test job; full regression and
+MySQL/MariaDB matrix still run on Publish and existing feature branches and
+when a PR targets Publish. No test has been marked skipped or suppressed on
+Publish. No production or hosting operations performed.

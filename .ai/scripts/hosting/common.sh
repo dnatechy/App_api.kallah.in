@@ -37,7 +37,7 @@ confirm_environment_action() {
 guard_environment_install() {
   [[ -n "${KALLAH_PYTHON:-}" ]] || fail "Dependency installation is disabled until you provide this environment's dedicated Python path with KALLAH_PYTHON."
   [[ -x "$KALLAH_PYTHON" ]] || fail "KALLAH_PYTHON is not an executable Python path."
-  local selected_python legacy_python selected_real legacy_real
+  local legacy_python selected_real legacy_real
   selected_real="$(readlink -f -- "$KALLAH_PYTHON")" || fail "Cannot resolve KALLAH_PYTHON."
   legacy_python="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
   if [[ -x "$legacy_python" ]]; then
