@@ -537,3 +537,27 @@ checkout test extended for complete saved financial facts and historical import.
 Targeted POS analysis: zero errors/warnings. No Hosting SQL, deployment or new
 device installation occurred. Canonical graph persistence/recovery for remaining
 domains and historical reviewed reconciliation are still in progress.
+
+### 2026-12-04 - Offline-first local import caps clarification
+
+User explicitly authorized correcting import behavior: local Excel/CSV upload
+must validate/write existing SQLite tables offline, without requiring Hosting to
+supply an absent product/category/unit row-cap key. This supersedes the earlier
+POS handoff that treated missing row caps as a blocking policy prerequisite.
+
+- app/modules/devices/system_sync.py: clarify _current_plan's existing contract.
+  Confirmed org_plans schema supplies only device_limit; response remains
+  {devices:N}. Missing row-cap keys require no online lookup or fabricated
+  quota. No endpoint, response fields, schema or permissions changed.
+- POS existing data_import_service.dart enforces explicit cached caps against
+  local SQLite counts, permits absent row caps/snapshot, and retains Owner/
+  Manager, active branch/device, feature, write-lease, duplicate and transaction
+  checks. The POS fix works with the already deployed devices-only response;
+  this API comment clarification needs no Hosting deployment for import to work.
+- Existing .ai/tests/test_device_system_sync.py already asserts devices-only
+  snapshots, revisions, scoped plans, valid licenses and unavailable-plan
+  rejection; no duplicate test was added. All 22 mocked tests passed using the
+  existing local test runner. No live Hosting SQL, deployment or Admin edits.
+- POS native build and actual emulator save acceptance are recorded separately
+  in App_Kallah_POS/.ai/PROJECT_CONTEXT.md; source/tests are not proof of sync
+  acceptance or completed historical conflict reconciliation.

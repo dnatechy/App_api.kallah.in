@@ -186,8 +186,9 @@ def _current_plan(db, policy, expiry):
         "status": "ACTIVE",
         "valid_until": expiry.isoformat(),
     }
-    # Confirmed schema only has a device limit. An absent employee/product
-    # quota means unknown, NOT zero and NOT unlimited.
+    # Confirmed schema only has a device limit. Omitted row-cap keys do not
+    # require an online lookup or block local imports. POS checks explicit
+    # cached caps against SQLite counts; role/feature/write-lease rules remain.
     limits = {"devices": limit}
     return plan, limits
 
