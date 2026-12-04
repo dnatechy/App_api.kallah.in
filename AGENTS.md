@@ -40,3 +40,6 @@ to TST, then only tested releases to PRD with owner approval. Activation binds
 the device to its verified environment; update notifications, artifacts, DB and
 R2 retrieval must match that environment. Never publish a DEV/TST artifact or
 notification to PRD. Actual activation/update routing is later-phase work.
+
+## Isolated configuration candidate
+For nested hosted checkouts, use scoped suffix keys from .env.example only; do not copy or print actual secrets. No legacy credential fallback for nested environments. DEV/TST must never publish a PRD release. The live root and existing legacy header routing remain unchanged until authorized migration. A common root .env is not a hard filesystem security boundary; restrict hosting access.

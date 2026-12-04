@@ -16,6 +16,11 @@ _ALLOWED_ENVS = ("dev", "tst", "prd")
 
 def current_db_env() -> str:
     """Resolve active DB sector (dev / tst / prd) from X-Kallah-Env header or default."""
+    pinned = os.getenv("KALLAH_DEPLOY_ENV")
+    if pinned:
+        if pinned not in _ALLOWED_ENVS:
+            raise RuntimeError("Invalid hosting sector")
+        return pinned
     default_env = os.getenv("DB_DEFAULT_ENV", "dev").strip().lower()
     if default_env not in _ALLOWED_ENVS:
         default_env = "dev"
@@ -27,6 +32,11 @@ def current_db_env() -> str:
 
 
 def _resolve_db_name(env: str) -> str:
+    pinned = os.getenv("KALLAH_DEPLOY_ENV")
+    if pinned:
+        if env != pinned:
+            raise RuntimeError("Cross-environment database access denied")
+        return required("DB_NAME")
     if env == "dev":
         return (os.getenv("DB_NAME_DEV") or "").strip() or required("DB_NAME")
     if env == "tst":

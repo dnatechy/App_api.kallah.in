@@ -1,3 +1,29 @@
+## 2026-12-04 — Phase 1 isolated configuration candidate
+
+Owner confirms all current records are dummy data. Hosting read-only audit:
+all three named databases connect, each reports 84 base tables and 1 view;
+DEV has 16 tenants, 14 devices, 2166 ops_documents; TST has 1 tenant/device;
+PRD empty. org_branches query unavailable in all three; actual schema parity
+unverified. R2 buckets kallah, kallah-dev, kallah-tst already exist; preserve
+existing app-updates/kallah-pos/{platform}/latest.json and releases paths.
+Existing live root remains Publish a09799b8 and DB_DEFAULT_ENV=dev.
+
+On Test_v01 only, existing .env.example now lists scoped DB/R2 credentials,
+crypto and Admin settings plus reserved portal keys. Nested checkout config
+reads one parent .env, requires explicit scoped credentials, binds DB/R2 to
+physical environment, rejects mismatched client header, and refuses missing
+or duplicated scoped credentials. Legacy root behavior remains unchanged.
+All environments retain production-grade APP_ENV policy. No PRD cutover,
+data reset, SQL, R2 writes or hosting changes performed. User must create
+resource-scoped DB users/tokens and populate private root .env; same Unix UID
+does not provide hard secret isolation. Existing device keys and Flutter
+lease public-key compatibility must be handled before phase 2 activation.
+Existing public app-update endpoint still public; device-bound release
+eligibility is not implemented yet. Added mocked isolated-config test in
+existing test_app_updates.py; tests not executed in this connector session.
+DEV branch diverges substantially (84 unique commits); do not overwrite or
+merge blindly. Hosting folder/app configuration and schema comparison pending.
+
 ## 2026-12-04 — Phase 1 environment preparation (TST source candidate)
 
 Test_v01 created from Publish a09799b8fe816b0b78300be5e778986fea91538d.

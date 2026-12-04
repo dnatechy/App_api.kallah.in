@@ -5,13 +5,102 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 _ROOT = Path(__file__).resolve().parents[2]
 
 
+_HOSTED_MAP = {
+    "dev": ("dnatechy_kallah", "kallah-dev"),
+    "tst": ("dnatechy_kallah_tst", "kallah-tst"),
+    "prd": ("dnatechy_kallah_prd", "kallah"),
+}
+_SCOPED_REQUIRED = ['DB_NAME','DB_USER','DB_PASSWORD','R2_BUCKET','R2_ACCESS_KEY_ID','R2_SECRET_ACCESS_KEY','APP_SECRET_KEY','KALLAH_SQLITE_KEK_HEX','KALLAH_LEASE_PRIVATE_KEY_HEX','KALLAH_LICENSE_KEY_KEK_HEX']
+_SCOPED_OPTIONAL = {
+    "R2_PUBLIC_BASE_URL": "",
+    "KALLAH_PLATFORM_ADMIN_ENABLED": "false",
+    "KALLAH_ADMIN_CODE_SECRET_HEX": "",
+}
+_SHARED_DEFAULTS = {
+    "DB_PROVIDER": "mysql", "DB_HOST": "localhost", "DB_PORT": "3306",
+    "DB_CHARSET": "utf8mb4", "DB_TIMEZONE": "+00:00", "DB_POOL_SIZE": "2",
+    "DB_MAX_OVERFLOW": "1", "R2_REGION": "auto", "R2_PRESIGNED_URL_TTL_SECONDS": "300",
+    "R2_ENDPOINT_URL": "", "R2_ACCOUNT_ID": "",
+}
+
+
+def _hosted_sector(root: Path) -> str | None:
+    # Passenger mounts independently from the approved physical checkout roots.
+    if root.parent.name == "api.kallah.in" and root.name in _HOSTED_MAP:
+        return root.name
+    return None
+
+
+def _load_hosted_settings(root: Path, sector: str) -> None:
+    """Load only selected credentials; no fallback to the legacy live keys."""
+    path = root.parent / ".env"
+    if not path.is_file():
+        raise RuntimeError("Missing private hosting configuration")
+    values = dotenv_values(path, interpolate=False)
+    suffix = sector.upper()
+    selected = {}
+    for key in _SCOPED_REQUIRED:
+        value = (values.get(f"{key}_{suffix}") or "").strip()
+        if not value or value.lower().startswith(("replace_", "replace-", "your_")):
+            raise RuntimeError(f"Missing isolated configuration: {key}_{suffix}")
+        selected[key] = value
+    if (selected["DB_NAME"], selected["R2_BUCKET"]) != _HOSTED_MAP[sector]:
+        raise RuntimeError("Isolated database or bucket mapping does not match hosting sector")
+    for key in ("KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX",
+                "KALLAH_LICENSE_KEY_KEK_HEX"):
+        try:
+            valid = len(bytes.fromhex(selected[key])) == 32
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError(f"Invalid isolated configuration: {key}_{suffix}")
+    if len(selected["APP_SECRET_KEY"]) < 32:
+        raise RuntimeError("Isolated application secret is too short")
+    for key, default in _SCOPED_OPTIONAL.items():
+        selected[key] = (values.get(f"{key}_{suffix}") or default).strip()
+    if selected["KALLAH_PLATFORM_ADMIN_ENABLED"].lower() == "true":
+        try:
+            valid = len(bytes.fromhex(selected["KALLAH_ADMIN_CODE_SECRET_HEX"])) == 32
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError("Missing isolated Admin secret")
+    for key, default in _SHARED_DEFAULTS.items():
+        selected[key] = (values.get(key) or default).strip()
+    if not selected["R2_ENDPOINT_URL"].startswith("https://"):
+        raise RuntimeError("Missing isolated R2 HTTPS endpoint")
+    # Refuse duplicate credentials across configured sectors. The owner must
+    # additionally grant each DB user and R2 token only its own resource.
+    for other in _HOSTED_MAP:
+        if other == sector:
+            continue
+        for key in ("DB_USER", "R2_ACCESS_KEY_ID", "APP_SECRET_KEY",
+                    "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX",
+                    "KALLAH_LICENSE_KEY_KEK_HEX"):
+            candidate = (values.get(f"{key}_{other.upper()}") or "").strip()
+            if candidate and candidate == selected[key]:
+                raise RuntimeError(f"Shared isolated credential is not allowed: {key}")
+    previous = os.environ.get("KALLAH_DEPLOY_ENV")
+    if previous and previous != sector:
+        raise RuntimeError("Cannot mix hosting sectors in one process")
+    # Preserve production-grade policy for all three environments; do not
+    # import legacy pilot or test switches from the parent configuration.
+    selected.update({"APP_ENV": "production", "APP_DEBUG": "false",
+                     "DB_DEFAULT_ENV": sector, "KALLAH_DEPLOY_ENV": sector})
+    os.environ.update(selected)
+
+
 def load_settings() -> dict:
-    load_dotenv(dotenv_path=_ROOT / ".env", override=False)
+    sector = _hosted_sector(_ROOT)
+    if sector:
+        _load_hosted_settings(_ROOT, sector)
+    else:
+        load_dotenv(dotenv_path=_ROOT / ".env", override=False)
     # Secrets are NEVER returned by an HTTP endpoint or printed in logs.
     return {
         "MAX_CONTENT_LENGTH": 2 * 1024 * 1024,

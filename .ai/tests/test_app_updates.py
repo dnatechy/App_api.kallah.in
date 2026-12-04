@@ -1,6 +1,9 @@
 """Read-only App Update API tests; fake R2 only (never hosting / real credentials)."""
 import io
 import json
+import os
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -179,6 +182,48 @@ class AppUpdateTests(unittest.TestCase):
         response = self.get()
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("PRIVATE_R2_CREDENTIAL_CANARY", response.get_data(as_text=True))
+
+class HostedEnvironmentTests(unittest.TestCase):
+    def test_scoped_config_and_header_cannot_select_other_db(self):
+        from app.core import config, database
+        from app.integrations.r2 import bucket_name
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
+            root = Path(folder) / "api.kallah.in" / "tst"
+            root.mkdir(parents=True)
+            values = {
+                "DB_NAME_TST": "dnatechy_kallah_tst",
+                "DB_USER_TST": "test_db", "DB_PASSWORD_TST": "test_db_password",
+                "R2_BUCKET_TST": "kallah-tst", "R2_ACCESS_KEY_ID_TST": "test_r2",
+                "R2_SECRET_ACCESS_KEY_TST": "test_r2_secret",
+                "APP_SECRET_KEY_TST": "s" * 32,
+                "KALLAH_SQLITE_KEK_HEX_TST": "11" * 32,
+                "KALLAH_LEASE_PRIVATE_KEY_HEX_TST": "22" * 32,
+                "KALLAH_LICENSE_KEY_KEK_HEX_TST": "33" * 32,
+                "R2_ENDPOINT_URL": "https://test.invalid",
+                "R2_BUCKET": "kallah", "DB_NAME": "legacy_live",
+                "DB_USER": "legacy_user", "R2_ACCESS_KEY_ID": "legacy_r2",
+            }
+            path = root.parent / ".env"
+            path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+            with patch.object(config, "_ROOT", root):
+                app = create_app({"TESTING": True})
+                self.assertEqual(database.current_db_env(), "tst")
+                self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_tst")
+                self.assertEqual(bucket_name(), "kallah-tst")
+                self.assertEqual(os.environ["DB_USER"], "test_db")
+                with self.assertRaises(RuntimeError):
+                    database._resolve_db_name("prd")
+                self.assertEqual(app.test_client().get("/", headers={"X-Kallah-Env":"prd"}).status_code, 409)
+                self.assertEqual(app.test_client().get("/").status_code, 200)
+                values["DB_USER_PRD"] = "test_db"
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                with self.assertRaises(RuntimeError):
+                    config._load_hosted_settings(root, "tst")
+                values.pop("DB_USER_PRD")
+                values.pop("R2_ACCESS_KEY_ID_TST")
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                with self.assertRaises(RuntimeError):
+                    config._load_hosted_settings(root, "tst")
 
 
 if __name__ == "__main__":
