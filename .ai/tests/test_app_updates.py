@@ -237,7 +237,7 @@ class HostedEnvironmentTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     config._load_hosted_settings(root, "tst")
 
-    def test_prd_is_pinned_to_live_bucket_and_forces_device_test_off(self):
+    def test_prd_is_pinned_and_preserves_explicit_auth_enable(self):
         from app.core import config, database
         from app.integrations.r2 import bucket_name
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
@@ -265,7 +265,13 @@ class HostedEnvironmentTests(unittest.TestCase):
                 self.assertEqual(database.current_db_env(), "prd")
                 self.assertEqual(database._resolve_db_name("prd"), "dnatechy_kallah_prd")
                 self.assertEqual(bucket_name(), "kallah")
-                self.assertEqual(os.environ["KALLAH_DEVICE_TEST_ENABLED"], "false")
+                self.assertEqual(os.environ["KALLAH_DEVICE_TEST_ENABLED"], "true")
+                from app.modules.auth.service import require_test_mode
+                require_test_mode()
+                with patch.dict(os.environ, {"KALLAH_DEVICE_TEST_ENABLED": "false"}):
+                    from app.core.errors import ApiError
+                    with self.assertRaises(ApiError):
+                        require_test_mode()
                 self.assertEqual(app.test_client().get("/").status_code, 200)
                 self.assertEqual(
                     app.test_client().get("/", headers={"X-Kallah-Env": "dev"}).status_code,
@@ -277,6 +283,28 @@ class HostedEnvironmentTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: DB_USER"):
                     config._load_hosted_settings(root, "prd")
+
+    def test_phase2_identity_comes_from_server_not_request(self):
+        from app.core.config import hosted_environment_identity
+        from app.modules.devices import service as devices
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}):
+            app = create_app({"TESTING": True})
+            client = app.test_client()
+            expected = {"environment": "tst", "api_base_url": "https://api.kallah.in/tst"}
+            with patch.object(devices, "activate", return_value={"validated": True}) as check:
+                response = client.post("/api/v1/devices/activation-check", json={"environment": "prd"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["data"]["environment"], "tst")
+                self.assertEqual(response.get_json()["data"]["api_base_url"], expected["api_base_url"])
+                check.assert_called_once_with({"environment": "prd"}, check_only=True)
+            with patch.object(devices, "activate", return_value={"activated": True}):
+                response = client.post("/api/v1/devices/activate", json={})
+                self.assertEqual(response.get_json()["data"]["environment"], "tst")
+            self.assertEqual(client.get("/api/v1/health").get_json()["data"]["environment"], "tst")
+            self.assertEqual(client.post("/api/v1/devices/activation-check", json={},
+                headers={"X-Kallah-Env": "prd"}).status_code, 409)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(hosted_environment_identity(), {})
 
 
 if __name__ == "__main__":

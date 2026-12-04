@@ -2,6 +2,7 @@
 from flask import Blueprint, current_app, g, request
 from sqlalchemy.exc import SQLAlchemyError
 from app.core.errors import ApiError
+from app.core.config import hosted_environment_identity
 from app.core.response import success
 from app.core.security import require_authentication
 from app.modules.devices import service
@@ -15,7 +16,7 @@ def activate():
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
-    return success(service.activate(body))
+    return success({**service.activate(body), **hosted_environment_identity()})
 
 
 @blueprint.post("/devices/activation-check")
@@ -23,13 +24,13 @@ def activation_check():
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
-    return success(service.activate(body, check_only=True))
+    return success({**service.activate(body, check_only=True), **hosted_environment_identity()})
 
 
 @blueprint.get("/devices/status")
 @require_authentication
 def status():
-    return success(service.get_status(g.auth_session))
+    return success({**service.get_status(g.auth_session), **hosted_environment_identity()})
 
 
 @blueprint.get("/devices/system-sync")

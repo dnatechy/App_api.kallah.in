@@ -96,14 +96,13 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         if not valid:
             raise RuntimeError("Missing or invalid isolated Admin secret")
 
-    # Existing common test switch remains available only to DEV/TST.
-    # Production can never enable test-device activation.
+    # Legacy name: this switch gates REAL activation, login, refresh and
+    # authenticated sync. Preserve the owner's existing explicit enable/disable
+    # setting in every sector; it does not bypass credential validation.
     device_test = (values.get("KALLAH_DEVICE_TEST_ENABLED") or "false").strip().lower()
     if device_test not in ("true", "false"):
         raise RuntimeError("KALLAH_DEVICE_TEST_ENABLED must be true or false")
-    selected["KALLAH_DEVICE_TEST_ENABLED"] = (
-        device_test if sector in ("dev", "tst") else "false"
-    )
+    selected["KALLAH_DEVICE_TEST_ENABLED"] = device_test
 
     for key, default in _SHARED_DEFAULTS.items():
         selected[key] = (values.get(key) or default).strip()
@@ -186,6 +185,15 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         "KALLAH_PHASE1_QA_ENABLED": "false",
     })
     os.environ.update(selected)
+
+def hosted_environment_identity() -> dict:
+    """Public routing identity only for server-pinned API instances."""
+    sector = os.getenv("KALLAH_DEPLOY_ENV")
+    if sector not in _HOSTED_MAP:
+        return {}
+    suffix = "" if sector == "prd" else "/" + sector
+    return {"environment": sector, "api_base_url": "https://api.kallah.in" + suffix}
+
 
 def load_settings() -> dict:
     sector = _hosted_sector(_ROOT)

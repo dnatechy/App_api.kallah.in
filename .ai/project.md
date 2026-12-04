@@ -293,3 +293,23 @@ credential gate. Fix malformed newline test fixtures so negative assertions
 exercise the intended duplicate checks, not invalid env formatting. No actual
 .env, hosting, database or R2 mutation. No new repository paths. Focused CI
 required; full regression and live deployment remain unverified.
+
+
+## 2026-12-04 — Owner redirects Phase 1 to sync readiness; start Phase 2
+
+Owner instructs stop general schema repair, collation normalization and stored
+procedure work. Keep the audited differences as accepted development backlog;
+no database DDL, repair script or maintenance procedure executed. Only schema
+issues proven to block activation or actual sync should be fixed. Phase 1
+source/DB connectivity verified; live DEV/TST hosting and R2 acceptance still
+pending, PRD cutover reserved for Phase 4. Shared DB user temporary exception
+remains for DEV/TST only; no production changes.
+
+Correct prior PRD auth gate regression: KALLAH_DEVICE_TEST_ENABLED is the
+existing mandatory real activation/login/refresh/authenticated sync switch,
+not a credential bypass. Honor explicit owner setting in all pinned sectors.
+Phase 2 first increment reuses existing activate, activation-check and status
+routes, adding authoritative environment and canonical API base URL only on
+server-pinned instances. Health also reports routing identity. Legacy root
+has no new identity metadata. No gateway, client secure binding, lease trust,
+release eligibility or live multi-device sync claimed complete. No new files.
