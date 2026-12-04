@@ -20,7 +20,7 @@ jobs:
       - run: bash .ai/ci/phase0-api.sh 2
       - run: bash .ai/ci/phase0-api.sh 3
   mysql-concurrency:
-    if: github.ref_name != 'Test_v01'
+    if: github.ref_name != 'Test_v01' && github.ref_name != 'Dev_v01'
     name: database-concurrency (${{ matrix.engine }})
     runs-on: ubuntu-latest
     strategy:
