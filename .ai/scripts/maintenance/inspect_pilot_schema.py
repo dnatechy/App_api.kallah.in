@@ -67,6 +67,10 @@ def inspect(db):
 
 
 
+class SafeConfigError(Exception):
+    """A deliberately sanitized configuration or target-validation error."""
+
+
 ENV_DATABASES = {
     "DEV": "dnatechy_kallah",
     "TST": "dnatechy_kallah_tst",
@@ -131,9 +135,9 @@ def _environment_configs(values):
         db_user = (values.get(f"DB_USER_{sector}") or "").strip()
         db_password = (values.get(f"DB_PASSWORD_{sector}") or "").strip()
         if db_name != expected_db:
-            raise ValueError(f"DB_NAME_{sector} does not match the approved target")
+            raise SafeConfigError(f"DB_NAME_{sector} is missing or does not match the approved target")
         if not db_user or not db_password:
-            raise ValueError(f"Missing DB_USER_{sector} or DB_PASSWORD_{sector}")
+            raise SafeConfigError(f"DB_USER_{sector} or DB_PASSWORD_{sector} is missing")
         configs[sector] = {
             "database": db_name, "username": db_user, "password": db_password,
         }
@@ -141,22 +145,22 @@ def _environment_configs(values):
     users = [item["username"] for item in configs.values()]
     passwords = [item["password"] for item in configs.values()]
     if len(set(users)) != len(users):
-        raise ValueError("Each environment must use a separate MySQL user")
+        raise SafeConfigError("DB_USER_DEV, DB_USER_TST and DB_USER_PRD must be distinct")
     if len(set(passwords)) != len(passwords):
-        raise ValueError("Each environment must use a separate MySQL password")
+        raise SafeConfigError("DB_PASSWORD_DEV, DB_PASSWORD_TST and DB_PASSWORD_PRD must be distinct")
 
     host = (values.get("DB_HOST") or "").strip()
     if not host:
-        raise ValueError("DB_HOST is missing")
+        raise SafeConfigError("DB_HOST is missing")
     try:
         port = int(values.get("DB_PORT") or "3306")
     except ValueError as exc:
-        raise ValueError("DB_PORT is invalid") from exc
+        raise SafeConfigError("DB_PORT must be an integer from 1 to 65535") from exc
     if not 1 <= port <= 65535:
-        raise ValueError("DB_PORT is invalid")
+        raise SafeConfigError("DB_PORT must be an integer from 1 to 65535")
     charset = (values.get("DB_CHARSET") or "utf8mb4").strip()
     if not re.fullmatch(r"[A-Za-z0-9_]{1,32}", charset):
-        raise ValueError("DB_CHARSET is invalid")
+        raise SafeConfigError("DB_CHARSET contains unsupported characters")
     for item in configs.values():
         item.update(host=host, port=port, charset=charset)
     return configs
@@ -217,7 +221,7 @@ def compare_environments(env_file):
             with engine.connect() as connection:
                 actual_db = connection.execute(text("SELECT DATABASE()")).scalar_one()
                 if actual_db != cfg["database"]:
-                    raise ValueError(f"{sector} connected to an unexpected database")
+                    raise SafeConfigError(f"{sector} connection did not select its pinned database")
                 snapshot = _schema_snapshot(connection)
         finally:
             engine.dispose()
@@ -270,11 +274,15 @@ def main(argv=None):
         load_dotenv(source,override=False)
         with get_engine().connect() as db:
             report=inspect(db)
+    except SafeConfigError as exc:
+        label = 'ENVIRONMENT_SCHEMA_COMPARISON_FAILED' if args.compare_environments else 'PILOT_SCHEMA_INSPECTION_FAILED'
+        # SafeConfigError messages are authored here and never include env values.
+        print(f'{label}: {exc}. No database changes made.')
+        return 2
     except Exception as exc:
         label = 'ENVIRONMENT_SCHEMA_COMPARISON_FAILED' if args.compare_environments else 'PILOT_SCHEMA_INSPECTION_FAILED'
-        # Exception class helps distinguish configuration from DB connectivity;
-        # never print exception text because drivers may include credentials.
-        print(f'{label}: {type(exc).__name__}; configuration/connectivity/permissions/metadata UNKNOWN; no raw exception or values printed.')
+        # Never print raw driver exception text because it may contain credentials.
+        print(f'{label}: {type(exc).__name__}; database connectivity/permissions/metadata UNKNOWN; no raw exception or values printed.')
         return 2
     print(json.dumps(report,sort_keys=True,indent=2))
     return 0 if not report['columns_not_visible_or_absent'] and not report['indexes_not_visible_or_absent'] else 1

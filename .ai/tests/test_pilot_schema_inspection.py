@@ -92,6 +92,36 @@ class PilotSchemaInspectionTests(unittest.TestCase):
                 )
             # This proves dotenv_values is imported and executed. Before the
             # fix this path raised NameError before it could validate DB config.
-            self.assertIn("ENVIRONMENT_SCHEMA_COMPARISON_FAILED: ValueError", output.getvalue())
+            self.assertIn("ENVIRONMENT_SCHEMA_COMPARISON_FAILED: DB_NAME_DEV is missing or does not match the approved target", output.getvalue())
             self.assertNotIn("NameError", output.getvalue())
+            self.assertIn("No database changes made", output.getvalue())
             self.assertNotIn("password", output.getvalue().lower())
+
+
+    def test_missing_environment_database_credentials_are_named_without_values(self):
+        with self.assertRaises(tool.SafeConfigError) as caught:
+            tool._environment_configs({
+                "DB_NAME_DEV": "dnatechy_kallah",
+                "DB_NAME_TST": "dnatechy_kallah_tst",
+                "DB_NAME_PRD": "dnatechy_kallah_prd",
+            })
+        self.assertIn("DB_USER_DEV or DB_PASSWORD_DEV is missing", str(caught.exception))
+        self.assertNotIn("password-value", str(caught.exception))
+
+    def test_duplicate_database_users_have_safe_actionable_diagnostic(self):
+        values = {
+            "DB_NAME_DEV": "dnatechy_kallah",
+            "DB_NAME_TST": "dnatechy_kallah_tst",
+            "DB_NAME_PRD": "dnatechy_kallah_prd",
+            "DB_USER_DEV": "same_user", "DB_PASSWORD_DEV": "dev_password",
+            "DB_USER_TST": "same_user", "DB_PASSWORD_TST": "tst_password",
+            "DB_USER_PRD": "prd_user", "DB_PASSWORD_PRD": "prd_password",
+            "DB_HOST": "localhost", "DB_PORT": "3306", "DB_CHARSET": "utf8mb4",
+        }
+        with self.assertRaises(tool.SafeConfigError) as caught:
+            tool._environment_configs(values)
+        self.assertEqual(
+            str(caught.exception),
+            "DB_USER_DEV, DB_USER_TST and DB_USER_PRD must be distinct",
+        )
+        self.assertNotIn("same_user", str(caught.exception))

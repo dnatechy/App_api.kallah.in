@@ -243,3 +243,15 @@ reporting to show exception class only (never raw exception text, which could
 contain connection details). This is code-only; no .env, DB, R2, hosting,
 Passenger or Publish changes. After Dev_v01 CI passes, rerun the same read-only
 comparison command using the fetched candidate checkout.
+
+
+## 2026-12-04 — Safe environment validation diagnostics
+
+The live schema comparison reached config validation and returned ValueError,
+but the prior redaction hid which required setting was invalid. Added a
+SafeConfigError for authored, non-secret validation messages: pinned DB name,
+per-environment DB username/password presence, unique usernames/passwords,
+DB_HOST, DB_PORT and DB_CHARSET. The CLI prints only these controlled messages;
+raw DB-driver exceptions remain redacted to exception class. Added tests for
+missing scoped credentials and duplicate users. This is Dev_v01 code-only;
+no .env, DB, R2, hosting, Passenger or Publish changes.
