@@ -207,3 +207,27 @@ alongside DEV/TST isolation tests; no real DB or R2 credentials are used.
 
 
 PRD environment test fixture newline corrected after CI detected a malformed temporary .env fixture; application runtime code was not changed by this correction.
+
+
+## 2026-12-04 — Phase 1 schema comparison preparation
+
+Reused the existing .ai/scripts/maintenance/inspect_pilot_schema.py; no new
+file or folder created. Added an opt-in --compare-environments mode that uses
+the private env file's separate DEV/TST/PRD database usernames and passwords,
+pins each connection to the approved database name, and performs metadata-only
+SELECTs against information_schema. Compares table/view types, engines and
+collations, ordered column types/nullability/precision/charset, indexes,
+foreign keys, constraints, triggers, routine metadata and events. Reports
+per-environment base table/view counts and SHA-256 fingerprints plus bounded
+differences against DEV. It does not read business records, secrets, defaults,
+DDL, view/routine bodies or modify schema/data. It requires distinct DB users
+and passwords and fails closed if a database mapping is wrong or metadata is
+unavailable. User must create SELECT-only scoped DB users and populate private
+.env before the command can run.
+
+The same existing test module now covers fixed DB mapping, distinct users,
+and metadata difference reporting. CI now includes Dev_v01 and runs focused
+environment-isolation plus schema-tool tests on Dev_v01 and Test_v01; the
+full historical regression/MySQL matrix remains enabled for Publish and
+established feature branches / PRs to Publish. No folder structure changes,
+hosting changes, DB queries, R2 writes or production changes performed.

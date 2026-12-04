@@ -41,3 +41,40 @@ class PilotSchemaInspectionTests(unittest.TestCase):
                 self.assertEqual(tool.main(['--env-file',str(source)]),2)
             self.assertNotIn('PRIVATE_PASSWORD',output.getvalue())
             self.assertIn('UNKNOWN',output.getvalue())
+
+
+    def test_environment_database_targets_and_unique_credentials_are_required(self):
+        values = {
+            "DB_NAME_DEV": "dnatechy_kallah",
+            "DB_NAME_TST": "dnatechy_kallah_tst",
+            "DB_NAME_PRD": "dnatechy_kallah_prd",
+            "DB_USER_DEV": "dev_user", "DB_PASSWORD_DEV": "dev_password",
+            "DB_USER_TST": "tst_user", "DB_PASSWORD_TST": "tst_password",
+            "DB_USER_PRD": "prd_user", "DB_PASSWORD_PRD": "prd_password",
+            "DB_HOST": "localhost", "DB_PORT": "3306", "DB_CHARSET": "utf8mb4",
+        }
+        configs = tool._environment_configs(values)
+        self.assertEqual(configs["PRD"]["database"], "dnatechy_kallah_prd")
+        values["DB_NAME_PRD"] = "dnatechy_kallah"
+        with self.assertRaises(ValueError):
+            tool._environment_configs(values)
+        values["DB_NAME_PRD"] = "dnatechy_kallah_prd"
+        values["DB_USER_PRD"] = "dev_user"
+        with self.assertRaises(ValueError):
+            tool._environment_configs(values)
+
+    def test_schema_comparison_reports_exact_metadata_differences_only(self):
+        baseline = {
+            "tables": [{"table_name": "org_tenants", "table_type": "BASE TABLE"}],
+            "columns": [{"table_name": "org_tenants", "column_name": "branch_id", "column_type": "bigint"}],
+            "indexes": [], "foreign_keys": [], "constraints": [],
+            "triggers": [], "routines": [], "events": [],
+        }
+        candidate = {
+            **baseline,
+            "columns": [{"table_name": "org_tenants", "column_name": "branch_id", "column_type": "int"}],
+        }
+        diff = tool._schema_difference(baseline, candidate)
+        self.assertEqual(diff["columns"]["missing_from_environment_count"], 1)
+        self.assertEqual(diff["columns"]["extra_in_environment_count"], 1)
+        self.assertNotIn("org_branches", str(diff))

@@ -1,13 +1,13 @@
 name: Phase 0 API unit tests
 on:
   push:
-    branches: [phase0-sync-api, phase1-inventory-api, phase1-stock-ledger-api, phase01-device-qa-policy, Test_v01, Publish]
+    branches: [phase0-sync-api, phase1-inventory-api, phase1-stock-ledger-api, phase01-device-qa-policy, Dev_v01, Test_v01, Publish]
   pull_request:
     branches: [Publish]
   workflow_dispatch:
 jobs:
   python-tests:
-    if: github.ref_name != 'Test_v01'
+    if: github.ref_name != 'Test_v01' && github.ref_name != 'Dev_v01'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -82,7 +82,7 @@ jobs:
         run: bash .ai/ci/phase0-api.sh 12
 
   environment-isolation:
-    if: github.ref_name == 'Test_v01'
+    if: github.ref_name == 'Test_v01' || github.ref_name == 'Dev_v01'
     name: Phase 1 environment isolation checks
     runs-on: ubuntu-latest
     permissions:
@@ -100,3 +100,5 @@ jobs:
         run: bash -n .ai/scripts/hosting/*.sh Scripts/hosting/*.sh
       - name: Run isolated environment and R2 update tests (mocked providers only)
         run: PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p test_app_updates.py -v
+      - name: Run read-only schema comparison utility tests
+        run: PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p test_pilot_schema_inspection.py -v
