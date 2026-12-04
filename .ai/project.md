@@ -195,3 +195,12 @@ compile, shell syntax and mocked environment test job; full regression and
 MySQL/MariaDB matrix still run on Publish and existing feature branches and
 when a PR targets Publish. No test has been marked skipped or suppressed on
 Publish. No production or hosting operations performed.
+
+
+## 2026-12-04 — Phase 1 PRD isolation test
+
+Added mocked PRD-specific test coverage in the existing app-update test module:
+PRD must bind only dnatechy_kallah_prd + kallah, force device-test mode off even
+when the shared legacy test switch is true, accept no environment override and
+reject a DEV header. No new test file or folder created. CI will validate this
+alongside DEV/TST isolation tests; no real DB or R2 credentials are used.

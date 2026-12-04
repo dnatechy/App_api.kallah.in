@@ -230,6 +230,41 @@ class HostedEnvironmentTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     config._load_hosted_settings(root, "tst")
 
+    def test_prd_is_pinned_to_live_bucket_and_forces_device_test_off(self):
+        from app.core import config, database
+        from app.integrations.r2 import bucket_name
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {}, clear=True):
+            root = Path(folder) / "api.kallah.in" / "prd"
+            root.mkdir(parents=True)
+            values = {
+                "DB_NAME_PRD": "dnatechy_kallah_prd",
+                "DB_USER_PRD": "prd_db",
+                "DB_PASSWORD_PRD": "prd_db_password",
+                "R2_BUCKET_PRD": "kallah",
+                "R2_ACCESS_KEY_ID_PRD": "prd_r2_access",
+                "R2_SECRET_ACCESS_KEY_PRD": "prd_r2_secret",
+                "APP_SECRET_KEY_PRD": "p" * 32,
+                "KALLAH_SQLITE_KEK_HEX_PRD": "44" * 32,
+                "KALLAH_LEASE_PRIVATE_KEY_HEX_PRD": "55" * 32,
+                "KALLAH_LICENSE_KEY_KEK_HEX_PRD": "66" * 32,
+                "R2_ENDPOINT_URL": "https://test.invalid",
+                "KALLAH_DEVICE_TEST_ENABLED": "true",
+            }
+            (root.parent / ".env").write_text(
+                "".join(f"{key}={value}\\n" for key, value in values.items())
+            )
+            with patch.object(config, "_ROOT", root):
+                app = create_app({"TESTING": True})
+                self.assertEqual(database.current_db_env(), "prd")
+                self.assertEqual(database._resolve_db_name("prd"), "dnatechy_kallah_prd")
+                self.assertEqual(bucket_name(), "kallah")
+                self.assertEqual(os.environ["KALLAH_DEVICE_TEST_ENABLED"], "false")
+                self.assertEqual(app.test_client().get("/").status_code, 200)
+                self.assertEqual(
+                    app.test_client().get("/", headers={"X-Kallah-Env": "dev"}).status_code,
+                    409,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
