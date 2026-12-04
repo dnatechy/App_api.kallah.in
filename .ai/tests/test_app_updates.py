@@ -69,6 +69,30 @@ class AppUpdateTests(unittest.TestCase):
     def get(self, app="kallah-pos", platform="android"):
         return self.client.get(f"/api/v1/app-updates/latest?app={app}&platform={platform}")
 
+    def test_dev_release_requires_a_session_and_matching_platform_and_manifest(self):
+        from app.modules.auth import service as auth
+
+        path = "/api/v1/app-updates/latest?app=kallah-pos&platform=android"
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "dev"}):
+            self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(self.r2.get_keys, [])
+            headers = {"Authorization": "Bearer TEST", "X-Kallah-Env": "dev"}
+            with patch.object(auth, "authenticate_access_token",
+                              return_value={"registered_platform": "android"}):
+                self.assertEqual(self.client.get(path, headers={**headers, "X-Kallah-Env": "tst"}).status_code, 409)
+                self.assertEqual(self.client.get(path.replace("android", "windows"), headers=headers).status_code, 403)
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 503)
+                self.assertEqual(self.r2.get_keys, [])
+                with patch.object(service, "bucket_name", return_value="kallah-dev"):
+                    self.r2.manifest["environment"] = "tst"
+                    self.assertEqual(self.client.get(path, headers=headers).status_code, 503)
+                    self.assertEqual(self.r2.signed, [])
+                    self.r2.manifest["environment"] = "dev"
+                    response = self.client.get(path, headers=headers)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.get_json()["data"]["environment"], "dev")
+                    self.assertEqual(self.r2.signed[0][1]["Bucket"], "kallah-dev")
+
     def test_existing_null_template_is_unpublished_without_signing(self):
         self.r2.manifest = {"version": None, "version_code": None, "apk_key": None,
                             "sha256": None, "force_update": False, "release_notes": ""}
@@ -299,6 +323,22 @@ class HostedEnvironmentTests(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: DB_USER"):
                     config._load_hosted_settings(root, "prd")
+
+    def test_route_marked_license_is_rejected_before_database_access(self):
+        from app.core.config import license_key_prefix
+        from app.modules.devices import service as devices
+
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}):
+            self.assertEqual(license_key_prefix(), "LT")
+            with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as engine:
+                response = create_app({"TESTING": True}).test_client().post(
+                    "/api/v1/devices/activation-check",
+                    json={"email": "test@example.invalid", "password": "test-password",
+                          "platform": "android", "activation_key": "LD-ABCD-2345",
+                          "installation_key": "DA-ABCD-2345"},
+                )
+                self.assertEqual(response.status_code, 409)
+                engine.assert_not_called()
 
     def test_phase2_identity_comes_from_server_not_request(self):
         from app.core.config import hosted_environment_identity

@@ -81,8 +81,8 @@ def _manifest_installer(manifest: dict, platform: str):
     return canonical if canonical is not None else legacy
 
 
-def latest_release(app: str, platform: str) -> dict:
-    """A public, read-only query; does not depend on tenant/device activation."""
+def latest_release(app: str, platform: str, *, environment: str | None = None) -> dict:
+    """Read release metadata from this server's configured R2 bucket."""
     if not isinstance(app, str) or len(app) > 64 or not _APP_NAME.fullmatch(app):
         raise ApiError(400, "INVALID_APP", "Invalid application identifier")
     if platform not in _EXTENSIONS:
@@ -93,7 +93,11 @@ def latest_release(app: str, platform: str) -> dict:
     except Exception:
         raise ApiError(503, "UPDATE_STORAGE_UNAVAILABLE", "App update storage is unavailable") from None
 
+    if environment and bucket != f"kallah-{environment}":
+        raise ApiError(503, "UPDATE_STORAGE_UNAVAILABLE", "App update storage is unavailable")
     manifest = _read_manifest(client, bucket, f"app-updates/{app}/{platform}/latest.json")
+    if environment and manifest.get("environment") != environment:
+        raise _fail_manifest()
     if not {"version", "version_code", "sha256", "force_update", "release_notes"}.issubset(manifest):
         raise _fail_manifest()
     installer = _manifest_installer(manifest, platform)

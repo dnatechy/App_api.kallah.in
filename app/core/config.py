@@ -16,6 +16,7 @@ _HOSTED_MAP = {
     "tst": ("dnatechy_kallah_tst", "kallah-tst"),
     "prd": ("dnatechy_kallah_prd", "kallah"),
 }
+_LICENSE_PREFIXES = {"dev": "LD", "tst": "LT"}
 _SCOPED_REQUIRED = (
     "DB_NAME",
     "DB_USER",
@@ -216,6 +217,16 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         "KALLAH_PHASE1_QA_ENABLED": "false",
     })
     os.environ.update(selected)
+
+def license_key_prefix() -> str:
+    """Keep LC for production and issue route-marked licenses in DEV and TST."""
+    return _LICENSE_PREFIXES.get(os.getenv("KALLAH_DEPLOY_ENV"), "LC")
+
+
+def license_key_environment(key: str) -> str | None:
+    prefix = key.strip().upper().partition("-")[0]
+    return next((env for env, marker in _LICENSE_PREFIXES.items() if marker == prefix), None)
+
 
 def hosted_environment_identity() -> dict:
     """Public routing identity only for server-pinned API instances."""

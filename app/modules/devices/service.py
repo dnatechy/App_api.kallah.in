@@ -14,7 +14,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from werkzeug.security import check_password_hash
 
 from app.core.database import get_engine
-from app.core.config import required
+from app.core.config import hosted_environment_identity, license_key_environment, license_key_prefix, required
 from app.core.errors import ApiError
 from app.core.device_schema import has_device_replacement
 from app.core.device_crypto import (
@@ -138,7 +138,11 @@ def activate(data: dict, *, check_only=False):
     if platform == "web":
         raise ApiError(403, "NATIVE_REQUIRED", "Encrypted offline setup requires native device")
     install_digest = normalize_key(data.get("installation_key"))
-    license_digest = normalize_key(data.get("activation_key"))
+    license_key = data.get("activation_key")
+    license_digest = normalize_key(license_key)
+    marked_environment = license_key_environment(license_key)
+    if marked_environment and marked_environment != hosted_environment_identity().get("environment"):
+        raise ApiError(409, "ENVIRONMENT_MISMATCH", "License belongs to a different environment")
     instance_id = _as_uuid(data.get("installation_instance_id"), "installation_instance_id")
     request_id = _as_uuid(data.get("activation_request_id"), "activation_request_id")
     # A returning installation names its stored server device identity. This is
@@ -777,10 +781,10 @@ def _as_naive_utc(value):
     return None
 
 
-def _new_activation_key() -> tuple[str, bytes]:
+def _new_activation_key(prefix="LC") -> tuple[str, bytes]:
     symbols = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     raw = "".join(secrets.choice(symbols) for _ in range(8))
-    value = f"LC-{raw[:4]}-{raw[4:]}"
+    value = f"{prefix}-{raw[:4]}-{raw[4:]}"
     return value, hashlib.sha256(value.encode("ascii")).digest()
 
 
@@ -1350,7 +1354,7 @@ def owner_rotate_license(session: dict, body: dict) -> dict:
         if lic is None or lic_until is None or lic_until <= now:
             raise ApiError(403, "LICENSE_INACTIVE", "Active current branch license required")
 
-        new_key, key_digest = _new_activation_key()
+        new_key, key_digest = _new_activation_key(license_key_prefix())
         wrapped = None
         try:
             from app.modules.platform_admin import license_key_vault as vault

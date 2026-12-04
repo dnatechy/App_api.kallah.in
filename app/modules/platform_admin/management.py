@@ -14,6 +14,7 @@ from sqlalchemy import (MetaData, Table, Column as C, Integer, BigInteger, Strin
 from . import crypto as c, tables as a
 from . import license_key_vault as vault
 from app.core import feature_policy
+from app.core.config import license_key_prefix
 from app.core.device_schema import has_device_replacement
 
 meta = MetaData()
@@ -1165,7 +1166,7 @@ def execute(db, change):
             verify_device_key_rotation(old)
         elif old.get('status') == 'revoked':
             c.fail('RECOVERY_REQUIRED', 409, 'Revoked records cannot rotate keys')
-        one_time, key_digest = new_key('LC' if name == 'licenses' else 'DA')
+        one_time, key_digest = new_key(license_key_prefix() if name == 'licenses' else 'DA')
         field = 'activation_key_digest' if name == 'licenses' else 'install_key_digest'
         new_values = {field: key_digest, 'updated_at': stamp}
         if name == 'licenses':
@@ -1224,7 +1225,7 @@ def execute(db, change):
         bid = db.execute(insert(branches).values(**branch)).inserted_primary_key[0]
         user = db.execute(insert(users).values(tenant_id=tid, email=values['owner_email'], password_hash=owner_password_hash, status='active', created_at=stamp, updated_at=stamp)).inserted_primary_key[0]
         db.execute(insert(assignments).values(tenant_id=tid, branch_id=bid, user_id=user, role_code='owner', status='active', access_from=stamp, created_at=stamp, updated_at=stamp))
-        initial_key, key_digest = new_key('LC')
+        initial_key, key_digest = new_key(license_key_prefix())
         new_lic_id = db.execute(insert(licenses).values(
             tenant_id=tid, branch_id=bid, plan_id=values['plan_id'],
             status='draft', activation_key_digest=key_digest,
@@ -1252,7 +1253,7 @@ def execute(db, change):
                 }
             values.update(status='active', password_hash=values.pop('_password_hash'))
         if name in ('devices', 'licenses'):
-            one_time, key_digest = new_key('LC' if name == 'licenses' else 'DA')
+            one_time, key_digest = new_key(license_key_prefix() if name == 'licenses' else 'DA')
             values['install_key_digest' if name == 'devices' else 'activation_key_digest'] = key_digest
             values.setdefault('status', 'active' if name == 'devices' else 'draft')
             if name == 'devices':

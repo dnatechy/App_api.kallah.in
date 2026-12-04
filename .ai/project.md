@@ -1,3 +1,20 @@
+## 2026-12-04 — Phase 2 DEV API source
+
+DEV issues LD licenses, TST issues LT licenses, and the existing LC keys keep
+their current behavior. Admin issuance and license rotation use the server's
+pinned environment. A marked license submitted to a different environment is
+rejected before opening the activation database transaction. Device keys and
+stored license digest formats use their existing contracts.
+
+DEV/TST KALLAH POS installer requests verify the enrolled device's session
+and registered platform. The selected R2 bucket and latest.json environment
+must agree before a download can be signed. The public legacy release contract
+is preserved. Existing system notices remain in the environment's pinned DB.
+Client and release scripts must be updated before deploying the DEV/TST app
+update requirement. Preexisting DEV/TST devices may continue using valid,
+unmarked keys on their correct endpoint until reissued. No live hosting,
+database, R2 or app installer changes were made in this source patch.
+
 ## 2026-12-04 — DEV Phase 1 hosting preflight
 
 Reused the existing DEV deployment wrapper, hosting scripts, WSGI smoke test,
