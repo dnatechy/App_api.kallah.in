@@ -204,3 +204,6 @@ PRD must bind only dnatechy_kallah_prd + kallah, force device-test mode off even
 when the shared legacy test switch is true, accept no environment override and
 reject a DEV header. No new test file or folder created. CI will validate this
 alongside DEV/TST isolation tests; no real DB or R2 credentials are used.
+
+
+PRD environment test fixture newline corrected after CI detected a malformed temporary .env fixture; application runtime code was not changed by this correction.

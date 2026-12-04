@@ -251,7 +251,7 @@ class HostedEnvironmentTests(unittest.TestCase):
                 "KALLAH_DEVICE_TEST_ENABLED": "true",
             }
             (root.parent / ".env").write_text(
-                "".join(f"{key}={value}\\n" for key, value in values.items())
+                "".join(f"{key}={value}\n" for key, value in values.items())
             )
             with patch.object(config, "_ROOT", root):
                 app = create_app({"TESTING": True})
