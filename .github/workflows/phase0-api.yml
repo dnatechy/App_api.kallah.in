@@ -97,7 +97,11 @@ jobs:
       - name: Compile API and maintenance code
         run: python -m compileall -q app .ai/tests .ai/scripts/maintenance
       - name: Validate hosting shell scripts without executing them
-        run: bash -n .ai/scripts/hosting/*.sh Scripts/hosting/*.sh
+        run: |
+          for script in .ai/scripts/hosting/*.sh Scripts/hosting/*.sh; do
+            bash -n "$script" || exit
+          done
+          python -m py_compile .ai/scripts/hosting/verify_api.py
       - name: Run isolated environment and R2 update tests (mocked providers only)
         run: PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p test_app_updates.py -v
       - name: Run read-only schema comparison utility tests

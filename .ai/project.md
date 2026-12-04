@@ -1,3 +1,23 @@
+## 2026-12-04 — DEV Phase 1 hosting preflight
+
+Reused the existing DEV deployment wrapper, hosting scripts, WSGI smoke test,
+environment template and test workflow. On Dev_v01 the wrapper supports a
+read-only preflight and invokes it before a normal DEV/TST restart. It checks
+the dedicated virtualenv, pinned WSGI identity, rejection of unauthenticated
+diagnostics and the wrong environment header, the selected MySQL database and
+configured R2 bucket. The shared .env supports optional DB_NAME_ISOLATED_DEV
+and DB_NAME_ISOLATED_TST overrides. A nested DEV/TST app refuses to start on
+the legacy default database recorded in that file. Keep the existing root
+application and config intact. No SQL migration, stored procedure, collation,
+POS, app update routing or new repository path is part of this patch.
+
+Python 3.10 syntax and local mocked config, WSGI, SQL identity and R2 checks
+passed. Hosting shell execution, actual credentials, mounted endpoints and
+device sync are pending. The last hosting audit recorded DB_DEFAULT_ENV=dev
+on the live root, so confirm the active root DB and provision a separate DEV
+schema if that overlap still exists. The original Windows checkout was
+inaccessible in this session. No TST source promotion or live deployment.
+
 ## 2026-12-04 — Phase 1 isolated configuration candidate
 
 Owner confirms all current records are dummy data. Hosting read-only audit:

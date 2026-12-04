@@ -232,6 +232,22 @@ class HostedEnvironmentTests(unittest.TestCase):
                         config._load_hosted_settings(root, "tst")
                     values.pop(f"{duplicate_key}_PRD")
 
+                values["DB_NAME_ISOLATED_TST"] = "dnatechy_kallah_isolated_test"
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                config._load_hosted_settings(root, "tst")
+                self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_isolated_test")
+
+                values["DB_NAME_ISOLATED_TST"] = "dnatechy_kallah_prd"
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                with self.assertRaisesRegex(RuntimeError, "assigned to another environment"):
+                    config._load_hosted_settings(root, "tst")
+                values.pop("DB_NAME_ISOLATED_TST")
+                values["DB_DEFAULT_ENV"] = "tst"
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                with self.assertRaisesRegex(RuntimeError, "overlaps the legacy root default"):
+                    config._load_hosted_settings(root, "tst")
+                values.pop("DB_DEFAULT_ENV")
+
                 values.pop("R2_ACCESS_KEY_ID_TST")
                 path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
                 with self.assertRaises(RuntimeError):

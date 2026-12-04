@@ -35,8 +35,21 @@ confirm_environment_action() {
 }
 
 guard_environment_install() {
-  [[ -n "${KALLAH_PYTHON:-}" ]] || fail "Dependency installation is disabled until you provide this environment's dedicated Python path with KALLAH_PYTHON."
+  [[ -n "${KALLAH_PYTHON:-}" ]] || fail "Set KALLAH_PYTHON to this environment's dedicated Python executable."
   [[ -x "$KALLAH_PYTHON" ]] || fail "KALLAH_PYTHON is not an executable Python path."
+  if [[ "$DEPLOY_ENV" != PRD ]]; then
+    # venv/bin/python often links to the same base interpreter. Compare prefixes.
+    "$KALLAH_PYTHON" -B - "$HOME/virtualenv/api.kallah.in" <<'PY' || fail "Use the dedicated DEV/TST virtualenv."
+import sys
+from pathlib import Path
+
+live = Path(sys.argv[1]).resolve()
+current = Path(sys.prefix).resolve()
+if sys.prefix == sys.base_prefix or current.is_relative_to(live):
+    raise SystemExit(1)
+PY
+    return
+  fi
   local legacy_python selected_real legacy_real
   selected_real="$(readlink -f -- "$KALLAH_PYTHON")" || fail "Cannot resolve KALLAH_PYTHON."
   legacy_python="$HOME/virtualenv/api.kallah.in/3.10/bin/python"

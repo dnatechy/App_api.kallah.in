@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -64,8 +65,38 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
             raise RuntimeError(f"Missing isolated configuration: {key}_{suffix}")
         selected[key] = value
 
-    if (selected["DB_NAME"], selected["R2_BUCKET"]) != _HOSTED_MAP[sector]:
+    database_name, bucket = _HOSTED_MAP[sector]
+    # Keep legacy DB_NAME_DEV/TST intact when the live root still uses them.
+    override = (values.get(f"DB_NAME_ISOLATED_{suffix}") or "").strip()
+    if override and sector != "prd":
+        if not re.fullmatch(r"dnatechy_[A-Za-z0-9_]{1,55}", override):
+            raise RuntimeError(f"Invalid isolated configuration: DB_NAME_ISOLATED_{suffix}")
+        database_name = override
+        selected["DB_NAME"] = override
+        for other, (other_default, _) in _HOSTED_MAP.items():
+            if other == sector:
+                continue
+            other_suffix = other.upper()
+            other_override = (
+                (values.get(f"DB_NAME_ISOLATED_{other_suffix}") or "").strip()
+                if other != "prd" else ""
+            )
+            if database_name in {other_override or other_default, other_default}:
+                raise RuntimeError("Isolated database is assigned to another environment")
+    if selected["DB_NAME"] != database_name or selected["R2_BUCKET"] != bucket:
         raise RuntimeError("Isolated database or bucket mapping does not match hosting sector")
+
+    if sector != "prd":
+        active = (values.get("DB_DEFAULT_ENV") or "dev").strip().lower()
+        if active not in _HOSTED_MAP:
+            active = "dev"
+        legacy_default = values.get("DB_NAME") if active == "dev" else _HOSTED_MAP[active][0]
+        live_name = (values.get(f"DB_NAME_{active.upper()}") or "").strip()
+        live_name = live_name or (legacy_default or "").strip()
+        if not live_name or "$" in live_name:
+            raise RuntimeError("Could not determine the legacy root database from the shared .env")
+        if database_name.casefold() == live_name.casefold():
+            raise RuntimeError(f"Isolated database overlaps the legacy root default: DB_NAME_ISOLATED_{suffix}")
 
     for key in (
         "KALLAH_SQLITE_KEK_HEX",
