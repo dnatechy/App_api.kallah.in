@@ -231,3 +231,15 @@ environment-isolation plus schema-tool tests on Dev_v01 and Test_v01; the
 full historical regression/MySQL matrix remains enabled for Publish and
 established feature branches / PRs to Publish. No folder structure changes,
 hosting changes, DB queries, R2 writes or production changes performed.
+
+
+## 2026-12-04 — Fix live schema comparison launcher failure
+
+The first hosting run of --compare-environments failed before DB connectivity:
+inspect_pilot_schema.py called dotenv_values() but imported only load_dotenv,
+causing NameError. Fixed the existing import, added a regression test proving
+the comparison reaches safe env validation, and changed redacted failure
+reporting to show exception class only (never raw exception text, which could
+contain connection details). This is code-only; no .env, DB, R2, hosting,
+Passenger or Publish changes. After Dev_v01 CI passes, rerun the same read-only
+comparison command using the fetched candidate checkout.

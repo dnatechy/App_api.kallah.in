@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from app.core.database import get_engine
@@ -270,9 +270,11 @@ def main(argv=None):
         load_dotenv(source,override=False)
         with get_engine().connect() as db:
             report=inspect(db)
-    except Exception:
+    except Exception as exc:
         label = 'ENVIRONMENT_SCHEMA_COMPARISON_FAILED' if args.compare_environments else 'PILOT_SCHEMA_INSPECTION_FAILED'
-        print(label + ': configuration/connectivity/permissions/metadata UNKNOWN; no raw exception or values printed.')
+        # Exception class helps distinguish configuration from DB connectivity;
+        # never print exception text because drivers may include credentials.
+        print(f'{label}: {type(exc).__name__}; configuration/connectivity/permissions/metadata UNKNOWN; no raw exception or values printed.')
         return 2
     print(json.dumps(report,sort_keys=True,indent=2))
     return 0 if not report['columns_not_visible_or_absent'] and not report['indexes_not_visible_or_absent'] else 1

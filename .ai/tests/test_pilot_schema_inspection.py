@@ -78,3 +78,20 @@ class PilotSchemaInspectionTests(unittest.TestCase):
         self.assertEqual(diff["columns"]["missing_from_environment_count"], 1)
         self.assertEqual(diff["columns"]["extra_in_environment_count"], 1)
         self.assertNotIn("org_branches", str(diff))
+
+
+    def test_environment_comparison_loads_dotenv_values_and_redacts_error_class(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / ".env"
+            source.write_text("")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(
+                    tool.main(["--env-file", str(source), "--compare-environments"]),
+                    2,
+                )
+            # This proves dotenv_values is imported and executed. Before the
+            # fix this path raised NameError before it could validate DB config.
+            self.assertIn("ENVIRONMENT_SCHEMA_COMPARISON_FAILED: ValueError", output.getvalue())
+            self.assertNotIn("NameError", output.getvalue())
+            self.assertNotIn("password", output.getvalue().lower())
