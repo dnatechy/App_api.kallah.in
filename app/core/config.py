@@ -156,6 +156,11 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
             continue
         other_suffix = other.upper()
         for key in unique_credentials:
+            # Temporary owner-approved shared MySQL account for DEV/TST only.
+            # PRD deployment still requires independent credentials; R2 and
+            # cryptographic secrets must remain unique in every environment.
+            if sector in ("dev", "tst") and key in ("DB_USER", "DB_PASSWORD"):
+                continue
             candidate = (values.get(f"{key}_{other_suffix}") or "").strip()
             if candidate and candidate == selected.get(key, ""):
                 raise RuntimeError(f"Shared isolated credential is not allowed: {key}")

@@ -218,15 +218,22 @@ class HostedEnvironmentTests(unittest.TestCase):
                     database._resolve_db_name("prd")
                 self.assertEqual(app.test_client().get("/", headers={"X-Kallah-Env":"prd"}).status_code, 409)
                 self.assertEqual(app.test_client().get("/").status_code, 200)
-                for duplicate_key in ("DB_USER", "DB_PASSWORD", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                for other in ("DEV", "PRD"):
+                    values[f"DB_USER_{other}"] = values["DB_USER_TST"]
+                    values[f"DB_PASSWORD_{other}"] = values["DB_PASSWORD_TST"]
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                config._load_hosted_settings(root, "tst")
+                self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_tst")
+                self.assertEqual(bucket_name(), "kallah-tst")
+                for duplicate_key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
                     values[f"{duplicate_key}_PRD"] = values[f"{duplicate_key}_TST"]
-                    path.write_text("".join(f"{k}={v}\\n" for k, v in values.items()))
-                    with self.assertRaises(RuntimeError, msg=duplicate_key):
+                    path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                    with self.assertRaisesRegex(RuntimeError, f"Shared isolated credential is not allowed: {duplicate_key}"):
                         config._load_hosted_settings(root, "tst")
                     values.pop(f"{duplicate_key}_PRD")
 
                 values.pop("R2_ACCESS_KEY_ID_TST")
-                path.write_text("".join(f"{k}={v}\\n" for k, v in values.items()))
+                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
                 with self.assertRaises(RuntimeError):
                     config._load_hosted_settings(root, "tst")
 
@@ -264,6 +271,12 @@ class HostedEnvironmentTests(unittest.TestCase):
                     app.test_client().get("/", headers={"X-Kallah-Env": "dev"}).status_code,
                     409,
                 )
+                values["DB_USER_DEV"] = values["DB_USER_PRD"]
+                (root.parent / ".env").write_text(
+                    "".join(f"{key}={value}\n" for key, value in values.items())
+                )
+                with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: DB_USER"):
+                    config._load_hosted_settings(root, "prd")
 
 
 if __name__ == "__main__":

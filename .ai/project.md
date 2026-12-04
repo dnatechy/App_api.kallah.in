@@ -270,3 +270,26 @@ access on all three databases for this schema audit. This shared credential
 mode broadens the account's access blast radius; split per-environment users
 remain recommended for the later hardening pass. Dev_v01 only; no .env, DB,
 R2, hosting, Passenger or Publish changes.
+
+
+## 2026-12-04 — Phase 1 live schema audit and shared DB runtime compatibility
+
+Owner-provided live metadata report: all three databases have 84 base tables,
+1 view, 1094 columns, 822 index entries, 241 FK entries and 11 triggers.
+DEV has 451 constraint entries; TST/PRD each 407. The supplied DEV
+CHECK_CONSTRAINTS CSV contains 157 checks, of which 44 table-level checks
+across 30 tables correspond exactly to the reported missing checks. Twelve
+ tables and 49 columns differ in collation; the platform-admin SQLAlchemy
+model explicitly requires utf8mb4_bin. Routine names also differ; no procedure
+body copied or maintenance/reset routine executed. The existing 30-table QA
+staging DDL is not a complete live schema baseline. Review and test additive
+TST repair separately, with backup and owner approval; PRD remains untouched.
+
+The earlier shared MySQL account exception applied only to the audit CLI.
+Runtime config also rejected duplicate DB credentials. Extend the temporary
+owner-approved exception to DEV/TST runtime only, retaining exact DB/bucket
+pinning, missing-field rejection, all R2/crypto uniqueness and the PRD strict
+credential gate. Fix malformed newline test fixtures so negative assertions
+exercise the intended duplicate checks, not invalid env formatting. No actual
+.env, hosting, database or R2 mutation. No new repository paths. Focused CI
+required; full regression and live deployment remain unverified.
