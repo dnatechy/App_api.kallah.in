@@ -255,3 +255,18 @@ DB_HOST, DB_PORT and DB_CHARSET. The CLI prints only these controlled messages;
 raw DB-driver exceptions remain redacted to exception class. Added tests for
 missing scoped credentials and duplicate users. This is Dev_v01 code-only;
 no .env, DB, R2, hosting, Passenger or Publish changes.
+
+
+## 2026-12-04 — Temporary shared MySQL account mode
+
+Per the owner's explicit temporary approval, the schema comparison tool now
+accepts the same DB_USER and DB_PASSWORD values for DEV, TST and PRD. Removed
+only the duplicate-username/password rejection. Each connection remains pinned
+to its exact configured database name (dnatechy_kallah,
+dnatechy_kallah_tst, dnatechy_kallah_prd); wrong/missing database names and
+missing credentials still fail closed. The shared MySQL account must be
+granted the necessary read-only information_schema visibility and SELECT
+access on all three databases for this schema audit. This shared credential
+mode broadens the account's access blast radius; split per-environment users
+remain recommended for the later hardening pass. Dev_v01 only; no .env, DB,
+R2, hosting, Passenger or Publish changes.

@@ -43,23 +43,29 @@ class PilotSchemaInspectionTests(unittest.TestCase):
             self.assertIn('UNKNOWN',output.getvalue())
 
 
-    def test_environment_database_targets_and_unique_credentials_are_required(self):
+    def test_environment_database_targets_accept_shared_credentials_but_remain_pinned(self):
         values = {
             "DB_NAME_DEV": "dnatechy_kallah",
             "DB_NAME_TST": "dnatechy_kallah_tst",
             "DB_NAME_PRD": "dnatechy_kallah_prd",
-            "DB_USER_DEV": "dev_user", "DB_PASSWORD_DEV": "dev_password",
-            "DB_USER_TST": "tst_user", "DB_PASSWORD_TST": "tst_password",
-            "DB_USER_PRD": "prd_user", "DB_PASSWORD_PRD": "prd_password",
+            "DB_USER_DEV": "shared_user", "DB_PASSWORD_DEV": "shared_password",
+            "DB_USER_TST": "shared_user", "DB_PASSWORD_TST": "shared_password",
+            "DB_USER_PRD": "shared_user", "DB_PASSWORD_PRD": "shared_password",
             "DB_HOST": "localhost", "DB_PORT": "3306", "DB_CHARSET": "utf8mb4",
         }
         configs = tool._environment_configs(values)
+        self.assertEqual(configs["DEV"]["database"], "dnatechy_kallah")
+        self.assertEqual(configs["TST"]["database"], "dnatechy_kallah_tst")
         self.assertEqual(configs["PRD"]["database"], "dnatechy_kallah_prd")
+        self.assertEqual(
+            {item["username"] for item in configs.values()},
+            {"shared_user"},
+        )
+        self.assertEqual(
+            {item["password"] for item in configs.values()},
+            {"shared_password"},
+        )
         values["DB_NAME_PRD"] = "dnatechy_kallah"
-        with self.assertRaises(ValueError):
-            tool._environment_configs(values)
-        values["DB_NAME_PRD"] = "dnatechy_kallah_prd"
-        values["DB_USER_PRD"] = "dev_user"
         with self.assertRaises(ValueError):
             tool._environment_configs(values)
 
@@ -108,20 +114,3 @@ class PilotSchemaInspectionTests(unittest.TestCase):
         self.assertIn("DB_USER_DEV or DB_PASSWORD_DEV is missing", str(caught.exception))
         self.assertNotIn("password-value", str(caught.exception))
 
-    def test_duplicate_database_users_have_safe_actionable_diagnostic(self):
-        values = {
-            "DB_NAME_DEV": "dnatechy_kallah",
-            "DB_NAME_TST": "dnatechy_kallah_tst",
-            "DB_NAME_PRD": "dnatechy_kallah_prd",
-            "DB_USER_DEV": "same_user", "DB_PASSWORD_DEV": "dev_password",
-            "DB_USER_TST": "same_user", "DB_PASSWORD_TST": "tst_password",
-            "DB_USER_PRD": "prd_user", "DB_PASSWORD_PRD": "prd_password",
-            "DB_HOST": "localhost", "DB_PORT": "3306", "DB_CHARSET": "utf8mb4",
-        }
-        with self.assertRaises(tool.SafeConfigError) as caught:
-            tool._environment_configs(values)
-        self.assertEqual(
-            str(caught.exception),
-            "DB_USER_DEV, DB_USER_TST and DB_USER_PRD must be distinct",
-        )
-        self.assertNotIn("same_user", str(caught.exception))

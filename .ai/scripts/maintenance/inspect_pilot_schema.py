@@ -142,12 +142,10 @@ def _environment_configs(values):
             "database": db_name, "username": db_user, "password": db_password,
         }
 
-    users = [item["username"] for item in configs.values()]
-    passwords = [item["password"] for item in configs.values()]
-    if len(set(users)) != len(users):
-        raise SafeConfigError("DB_USER_DEV, DB_USER_TST and DB_USER_PRD must be distinct")
-    if len(set(passwords)) != len(passwords):
-        raise SafeConfigError("DB_PASSWORD_DEV, DB_PASSWORD_TST and DB_PASSWORD_PRD must be distinct")
+    # Temporary shared-account mode: the same MySQL account may be used for
+    # all three pinned database connections. The database names remain fixed
+    # and independently selected below. This account must have access to all
+    # three databases; split users can be introduced later without code changes.
 
     host = (values.get("DB_HOST") or "").strip()
     if not host:
