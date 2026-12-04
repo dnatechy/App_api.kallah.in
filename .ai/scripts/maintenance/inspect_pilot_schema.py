@@ -67,7 +67,7 @@ def inspect(db):
 
 
 
-class SafeConfigError(Exception):
+class SafeConfigError(ValueError):
     """A deliberately sanitized configuration or target-validation error."""
 
 
