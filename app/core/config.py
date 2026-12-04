@@ -37,63 +37,139 @@ def _hosted_sector(root: Path) -> str | None:
 
 
 def _load_hosted_settings(root: Path, sector: str) -> None:
-    """Load only selected credentials; no fallback to the legacy live keys."""
+    """Load only this checkout's credentials from the single private parent .env."""
+    if sector not in _HOSTED_MAP:
+        raise RuntimeError("Unknown hosting sector")
     path = root.parent / ".env"
     if not path.is_file():
         raise RuntimeError("Missing private hosting configuration")
     values = dotenv_values(path, interpolate=False)
     suffix = sector.upper()
     selected = {}
+
     for key in _SCOPED_REQUIRED:
         value = (values.get(f"{key}_{suffix}") or "").strip()
         if not value or value.lower().startswith(("replace_", "replace-", "your_")):
             raise RuntimeError(f"Missing isolated configuration: {key}_{suffix}")
         selected[key] = value
+
     if (selected["DB_NAME"], selected["R2_BUCKET"]) != _HOSTED_MAP[sector]:
         raise RuntimeError("Isolated database or bucket mapping does not match hosting sector")
-    for key in ("KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX",
-                "KALLAH_LICENSE_KEY_KEK_HEX"):
+
+    for key in (
+        "KALLAH_SQLITE_KEK_HEX",
+        "KALLAH_LEASE_PRIVATE_KEY_HEX",
+        "KALLAH_LICENSE_KEY_KEK_HEX",
+    ):
         try:
             valid = len(bytes.fromhex(selected[key])) == 32
         except ValueError:
             valid = False
         if not valid:
             raise RuntimeError(f"Invalid isolated configuration: {key}_{suffix}")
+
     if len(selected["APP_SECRET_KEY"]) < 32:
         raise RuntimeError("Isolated application secret is too short")
+
     for key, default in _SCOPED_OPTIONAL.items():
         selected[key] = (values.get(f"{key}_{suffix}") or default).strip()
+
+    if selected["KALLAH_PLATFORM_ADMIN_ENABLED"].lower() not in ("true", "false"):
+        raise RuntimeError(f"KALLAH_PLATFORM_ADMIN_ENABLED_{suffix} must be true or false")
+
     if selected["KALLAH_PLATFORM_ADMIN_ENABLED"].lower() == "true":
         try:
             valid = len(bytes.fromhex(selected["KALLAH_ADMIN_CODE_SECRET_HEX"])) == 32
         except ValueError:
             valid = False
         if not valid:
-            raise RuntimeError("Missing isolated Admin secret")
+            raise RuntimeError("Missing or invalid isolated Admin secret")
+
+    # Existing common test switch remains available only to DEV/TST.
+    # Production can never enable test-device activation.
+    device_test = (values.get("KALLAH_DEVICE_TEST_ENABLED") or "false").strip().lower()
+    if device_test not in ("true", "false"):
+        raise RuntimeError("KALLAH_DEVICE_TEST_ENABLED must be true or false")
+    selected["KALLAH_DEVICE_TEST_ENABLED"] = (
+        device_test if sector in ("dev", "tst") else "false"
+    )
+
     for key, default in _SHARED_DEFAULTS.items():
         selected[key] = (values.get(key) or default).strip()
-    if not selected["R2_ENDPOINT_URL"].startswith("https://"):
-        raise RuntimeError("Missing isolated R2 HTTPS endpoint")
-    # Refuse duplicate credentials across configured sectors. The owner must
-    # additionally grant each DB user and R2 token only its own resource.
+
+    if selected["DB_PROVIDER"].lower() != "mysql":
+        raise RuntimeError("Only the configured MySQL database provider is supported")
+    if not selected["DB_HOST"]:
+        raise RuntimeError("DB_HOST is required")
+    try:
+        db_port = int(selected["DB_PORT"])
+        pool_size = int(selected["DB_POOL_SIZE"])
+        max_overflow = int(selected["DB_MAX_OVERFLOW"])
+    except ValueError as exc:
+        raise RuntimeError("DB_PORT, DB_POOL_SIZE and DB_MAX_OVERFLOW must be integers") from exc
+    if not 1 <= db_port <= 65535 or pool_size < 1 or max_overflow < 0:
+        raise RuntimeError("Invalid database port or connection-pool limits")
+
+    endpoint = urlsplit(selected["R2_ENDPOINT_URL"])
+    if (
+        endpoint.scheme != "https"
+        or not endpoint.hostname
+        or endpoint.username
+        or endpoint.password
+        or endpoint.query
+        or endpoint.fragment
+        or endpoint.path not in ("", "/")
+    ):
+        raise RuntimeError("R2_ENDPOINT_URL must be a valid HTTPS R2 endpoint")
+
+    public_url = selected["R2_PUBLIC_BASE_URL"]
+    if public_url:
+        parsed_public_url = urlsplit(public_url)
+        if parsed_public_url.scheme != "https" or not parsed_public_url.hostname:
+            raise RuntimeError("R2_PUBLIC_BASE_URL must be HTTPS")
+
+    # Prevent credential reuse between environment buckets and databases.
+    unique_credentials = (
+        "DB_USER",
+        "DB_PASSWORD",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "APP_SECRET_KEY",
+        "KALLAH_SQLITE_KEK_HEX",
+        "KALLAH_LEASE_PRIVATE_KEY_HEX",
+        "KALLAH_LICENSE_KEY_KEK_HEX",
+        "KALLAH_ADMIN_CODE_SECRET_HEX",
+    )
     for other in _HOSTED_MAP:
         if other == sector:
             continue
-        for key in ("DB_USER", "R2_ACCESS_KEY_ID", "APP_SECRET_KEY",
-                    "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX",
-                    "KALLAH_LICENSE_KEY_KEK_HEX"):
-            candidate = (values.get(f"{key}_{other.upper()}") or "").strip()
-            if candidate and candidate == selected[key]:
+        other_suffix = other.upper()
+        for key in unique_credentials:
+            candidate = (values.get(f"{key}_{other_suffix}") or "").strip()
+            if candidate and candidate == selected.get(key, ""):
                 raise RuntimeError(f"Shared isolated credential is not allowed: {key}")
+
     previous = os.environ.get("KALLAH_DEPLOY_ENV")
     if previous and previous != sector:
         raise RuntimeError("Cannot mix hosting sectors in one process")
-    # Preserve production-grade policy for all three environments; do not
-    # import legacy pilot or test switches from the parent configuration.
-    selected.update({"APP_ENV": "production", "APP_DEBUG": "false",
-                     "DB_DEFAULT_ENV": sector, "KALLAH_DEPLOY_ENV": sector})
-    os.environ.update(selected)
 
+    # Keep all hosted environments production-hardened. Feature pilots stay OFF
+    # until separately approved and explicitly configured in a later phase.
+    selected.update({
+        "APP_ENV": "production",
+        "APP_DEBUG": "false",
+        "DB_DEFAULT_ENV": sector,
+        "KALLAH_DEPLOY_ENV": sector,
+        "KALLAH_PHASE01_PILOT_ENABLED": "false",
+        "KALLAH_PHASE01_PILOT_POLICY_FILE": "",
+        "KALLAH_PHASE01_PILOT_POLICY_SHA256": "",
+        "KALLAH_SYNC_PHASE0_ENABLED": "false",
+        "KALLAH_PHASE1_INVENTORY_READ_ENABLED": "false",
+        "KALLAH_PHASE1_STOCK_ENABLED": "false",
+        "KALLAH_PHASE1_SUPPLIER_ENABLED": "false",
+        "KALLAH_PHASE1_QA_ENABLED": "false",
+    })
+    os.environ.update(selected)
 
 def load_settings() -> dict:
     sector = _hosted_sector(_ROOT)

@@ -35,7 +35,15 @@ confirm_environment_action() {
 }
 
 guard_environment_install() {
-  [[ "$DEPLOY_ENV" == PRD ]] || fail "DEV/TST dependency installation blocked until isolated Python runtime is verified. Use --skip-install only after runtime readiness."
+  [[ -n "${KALLAH_PYTHON:-}" ]] || fail "Dependency installation is disabled until you provide this environment's dedicated Python path with KALLAH_PYTHON."
+  [[ -x "$KALLAH_PYTHON" ]] || fail "KALLAH_PYTHON is not an executable Python path."
+  local selected_python legacy_python selected_real legacy_real
+  selected_real="$(readlink -f -- "$KALLAH_PYTHON")" || fail "Cannot resolve KALLAH_PYTHON."
+  legacy_python="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
+  if [[ -x "$legacy_python" ]]; then
+    legacy_real="$(readlink -f -- "$legacy_python")" || fail "Cannot resolve the existing live Python environment."
+    [[ "$selected_real" != "$legacy_real" ]] || fail "Refusing to install into the existing live API virtualenv."
+  fi
 }
 
 guard_staged_secrets() {
@@ -47,7 +55,7 @@ guard_staged_secrets() {
       .env.*)
         [[ "$file" == ".env.example" ]] || fail "Sensitive file is tracked: $path"
         ;;
-      *.pem|*.key|*.p12|*.pfx|*.sql|*.sql.gz)
+      *.pem|*.key|*.p12|*.pfx|*.sql.gz|*.sql.zip|*.dump|*.bak|*.sqlite|*.db|*backup*.sql|*dump*.sql)
         fail "Possible secret/backup is tracked: $path"
         ;;
     esac

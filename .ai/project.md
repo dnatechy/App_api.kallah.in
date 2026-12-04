@@ -154,3 +154,26 @@ worktrees and all original data, activation and encryption material intact.
 Reorganization evidence: [checkpoint](docs/checkpoints/Folder_Reorganization_Checkpoint.md).
 288 tests run, OK, 8 existing integration skips. User now authorized restructure
 commit/push; no hosting deployment.
+
+
+## 2026-12-04 — Phase 1 continuation: configuration and deployment guard hardening
+
+Continued only on Test_v01; Publish and hosting root untouched. Hardened the
+existing nested-environment loader: validates DB/R2 endpoints and pool values,
+rejects reuse of DB usernames/passwords, R2 access/secret keys, app/encryption
+keys across environments, and keeps the existing device-test switch available
+only to DEV/TST while forcing it off in PRD. New hosted checkouts keep pilot and
+phase feature flags off by default. Added assertions for matching/mismatched
+headers, environment-pinned DB/R2, test-device flag, duplicate credentials and
+missing R2 key in the existing app-update test module.
+
+Fixed hosting install guard so dependency installation cannot silently select
+or mutate the existing live API virtualenv; it now requires an explicit
+KALLAH_PYTHON path and rejects the current live venv. Updated staged-secret
+protection to allow legitimate source SQL migrations while still blocking SQL
+backup/dump files. Added Test_v01 to the existing API CI workflow so branch
+pushes execute the existing Python and disposable MySQL/MariaDB regression jobs.
+No new repository files/folders created. User is adding the .env.example fields;
+this continuation does not edit that file. No hosting folders, Passenger config,
+root .env, database, R2 objects/tokens, or PRD code changed. CI run and actual
+hosting/runtime validation pending; no deployment performed.

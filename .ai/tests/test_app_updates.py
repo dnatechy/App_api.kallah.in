@@ -200,6 +200,7 @@ class HostedEnvironmentTests(unittest.TestCase):
                 "KALLAH_LEASE_PRIVATE_KEY_HEX_TST": "22" * 32,
                 "KALLAH_LICENSE_KEY_KEK_HEX_TST": "33" * 32,
                 "R2_ENDPOINT_URL": "https://test.invalid",
+                "KALLAH_DEVICE_TEST_ENABLED": "true",
                 "R2_BUCKET": "kallah", "DB_NAME": "legacy_live",
                 "DB_USER": "legacy_user", "R2_ACCESS_KEY_ID": "legacy_r2",
             }
@@ -211,17 +212,21 @@ class HostedEnvironmentTests(unittest.TestCase):
                 self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_tst")
                 self.assertEqual(bucket_name(), "kallah-tst")
                 self.assertEqual(os.environ["DB_USER"], "test_db")
+                self.assertEqual(os.environ["KALLAH_DEVICE_TEST_ENABLED"], "true")
+                self.assertEqual(app.test_client().get("/", headers={"X-Kallah-Env":"TST"}).status_code, 200)
                 with self.assertRaises(RuntimeError):
                     database._resolve_db_name("prd")
                 self.assertEqual(app.test_client().get("/", headers={"X-Kallah-Env":"prd"}).status_code, 409)
                 self.assertEqual(app.test_client().get("/").status_code, 200)
-                values["DB_USER_PRD"] = "test_db"
-                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
-                with self.assertRaises(RuntimeError):
-                    config._load_hosted_settings(root, "tst")
-                values.pop("DB_USER_PRD")
+                for duplicate_key in ("DB_USER", "DB_PASSWORD", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+                    values[f"{duplicate_key}_PRD"] = values[f"{duplicate_key}_TST"]
+                    path.write_text("".join(f"{k}={v}\\n" for k, v in values.items()))
+                    with self.assertRaises(RuntimeError, msg=duplicate_key):
+                        config._load_hosted_settings(root, "tst")
+                    values.pop(f"{duplicate_key}_PRD")
+
                 values.pop("R2_ACCESS_KEY_ID_TST")
-                path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+                path.write_text("".join(f"{k}={v}\\n" for k, v in values.items()))
                 with self.assertRaises(RuntimeError):
                     config._load_hosted_settings(root, "tst")
 
