@@ -1,3 +1,15 @@
+## 2026-12-04 — Phase 3 monitoring source
+
+The optional HTTPS /check portal is authenticated by the shared .env username
+and password hash. It uses an independent shared secret for short-lived
+environment-specific monitoring requests to the fixed sibling API URLs.
+Each API reports only its own DB, table/view metadata, R2 connectivity,
+release versions and sync readiness. The portal can show an environment as
+unavailable without failing the other environment rows. Readiness does not
+indicate an observed device sync. Reports do not return tenant records or
+signed download links. Enable and verify hosted routes later, and obtain
+separate approval before the live root gains /check.
+
 ## 2026-12-04 — Phase 2 DEV API source
 
 DEV issues LD licenses, TST issues LT licenses, and the existing LC keys keep

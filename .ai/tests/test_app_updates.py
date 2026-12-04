@@ -207,6 +207,50 @@ class AppUpdateTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("PRIVATE_R2_CREDENTIAL_CANARY", response.get_data(as_text=True))
 
+class MonitoringDashboardTests(unittest.TestCase):
+    def test_credentials_and_https_are_required_before_any_provider_access(self):
+        from werkzeug.security import generate_password_hash
+        from app.modules.diagnostics import routes
+
+        env = {"KALLAH_DEPLOY_ENV": "dev", "CHECK_USERNAME": "diagnostic",
+               "CHECK_PASSWORD_HASH": generate_password_hash("test-password"),
+               "CHECK_SESSION_SECRET": "s" * 32}
+        local_report = {"environment": "dev", "api": "ok"}
+        with patch.dict(os.environ, env), \
+                patch.object(routes, "_environment_snapshot", return_value=local_report) as local, \
+                patch.object(routes, "_remote_snapshot", side_effect=lambda env, secret: {
+                    "environment": env, "api": "unavailable",
+                }) as remote:
+            client = create_app({"TESTING": True}).test_client()
+            secure = "https://api.kallah.in"
+            self.assertEqual(client.get("/check").status_code, 403)
+            response = client.get("/check", base_url=secure)
+            self.assertEqual(response.status_code, 401)
+            self.assertIn("Basic", response.headers["WWW-Authenticate"])
+            self.assertEqual(client.get("/api/v1/diagnostics/environment", base_url=secure).status_code, 401)
+            self.assertEqual(client.get("/check", base_url=secure, auth=("diagnostic", "wrong")).status_code, 401)
+            local.assert_not_called()
+            remote.assert_not_called()
+            response = client.get("/check", base_url=secure, auth=("diagnostic", "test-password"))
+            self.assertEqual(response.status_code, 200)
+            for sector in ("DEV", "TST", "PRD"):
+                self.assertIn(sector, response.get_data(as_text=True))
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            local.assert_called_once_with("dev")
+            self.assertEqual(remote.call_count, 2)
+
+            with patch.object(routes, "time", return_value=600):
+                token = routes._probe_token("tst", env["CHECK_SESSION_SECRET"].encode(), 10)
+                path = "/api/v1/diagnostics/environment"
+                self.assertEqual(client.get(path, base_url=secure, headers={
+                    "Authorization": "Bearer " + token,
+                }).status_code, 401)
+                token = routes._probe_token("dev", env["CHECK_SESSION_SECRET"].encode(), 10)
+                self.assertEqual(client.get(path, base_url=secure, headers={
+                    "Authorization": "Bearer " + token,
+                }).status_code, 200)
+
+
 class HostedEnvironmentTests(unittest.TestCase):
     def test_scoped_config_and_header_cannot_select_other_db(self):
         from app.core import config, database

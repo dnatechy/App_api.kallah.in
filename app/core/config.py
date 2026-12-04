@@ -34,6 +34,7 @@ _SCOPED_OPTIONAL = {
     "KALLAH_PLATFORM_ADMIN_ENABLED": "false",
     "KALLAH_ADMIN_CODE_SECRET_HEX": "",
 }
+_CHECK_SETTINGS = ("CHECK_USERNAME", "CHECK_PASSWORD_HASH", "CHECK_SESSION_SECRET")
 _SHARED_DEFAULTS = {
     "DB_PROVIDER": "mysql", "DB_HOST": "localhost", "DB_PORT": "3306",
     "DB_CHARSET": "utf8mb4", "DB_TIMEZONE": "+00:00", "DB_POOL_SIZE": "2",
@@ -216,6 +217,8 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         "KALLAH_PHASE1_SUPPLIER_ENABLED": "false",
         "KALLAH_PHASE1_QA_ENABLED": "false",
     })
+    for key in _CHECK_SETTINGS:
+        selected[key] = (values.get(key) or "").strip()
     os.environ.update(selected)
 
 def license_key_prefix() -> str:
