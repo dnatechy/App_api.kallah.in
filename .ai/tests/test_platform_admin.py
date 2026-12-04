@@ -111,6 +111,62 @@ class AdminSecurityTests(unittest.TestCase):
         challenge = self.data(self.call('/approvals/'+aid+'/challenge', body, phone=True))
         return self.call('/approvals/'+aid+'/decide', {**body, **self.signed(challenge)}, phone=True)
 
+    def test_mobile_step_up_is_fixed_session_bound_and_otp_requires_fresh_key(self):
+        temporary = ec.generate_private_key(ec.SECP256R1())
+        key = base64.b64encode(temporary.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
+        request = {'installation_id': self.phone_id, 'step_up_public_key': key}
+        challenge = self.data(self.call('/mobile/challenge', request, phone=True))
+        logged = self.data(self.call('/mobile/session', {**request, **self.signed(challenge)}, phone=True))
+        self.auth = {'Authorization': 'Bearer ' + logged['token']}
+        grant = logged['step_up_grant']
+        self.assertEqual(grant['expires_at'], c.now() + 60)
+
+        def delegated(challenge, current=grant):
+            return {'challenge_id': challenge['challenge_id'], 'step_up_grant': current,
+                    'signature': base64.b64encode(temporary.sign(
+                        challenge['signing_payload'].encode(), ec.ECDSA(hashes.SHA256()))).decode()}
+
+        def staged(name):
+            row = self.stage(phone=True, changes={'plan_name': name})
+            aid = row['approval_id']
+            data = {'decision': 'approve', 'reason': 'Reviewed exact diff'}
+            path = '/approvals/' + aid
+            challenge = self.data(self.call(path + '/challenge', data, phone=True))
+            return path, data, challenge
+
+        path, data, challenge = staged('First')
+        signed = {**data, **delegated(challenge)}
+        tampered = {**grant, 'mac': '0' * 64}
+        self.assertEqual(self.call(path + '/decide', {**data, **delegated(challenge, tampered)}, phone=True).status_code, 403)
+        self.data(self.call(path + '/decide', signed, phone=True))
+        self.assertEqual(self.call(path + '/decide', signed, phone=True).status_code, 409)
+        self.now.return_value += 30
+        path, data, challenge = staged('Second')
+        self.data(self.call(path + '/decide', {**data, **delegated(challenge)}, phone=True))
+        self.assertEqual(grant['expires_at'], c.now() + 30)
+
+        # Browser OTP cannot be issued by the temporary key, even within window.
+        start = self.data(self.call('/browser-login/start', {}))
+        lid = start['login_id']
+        login = self.data(self.call('/browser-login/' + lid + '/challenge', {'decision': 'confirm'}, phone=True))
+        self.assertEqual(self.call('/browser-login/' + lid + '/confirm', delegated(login), phone=True).status_code, 403)
+        self.data(self.call('/browser-login/' + lid + '/confirm', self.signed(login), phone=True))
+
+        self.now.return_value += 30
+        path, data, challenge = staged('Third')
+        self.assertEqual(self.call(path + '/decide', {**data, **delegated(challenge)}, phone=True).status_code, 403)
+        refresh = self.data(self.call('/mobile/step-up/challenge', {'step_up_public_key': key}, phone=True))
+        self.assertEqual(self.call('/mobile/step-up', {'step_up_public_key': key, **delegated(refresh)}, phone=True).status_code, 403)
+        renewed = self.data(self.call('/mobile/step-up', {'step_up_public_key': key, **self.signed(refresh)}, phone=True))['step_up_grant']
+        self.assertEqual(renewed['expires_at'], c.now() + 60)
+        self.data(self.call(path + '/decide', {**data, **delegated(challenge, renewed)}, phone=True))
+
+        # Same enrolled phone but a different login cannot use the old grant.
+        self.mobile()
+        path, data, challenge = staged('Fourth')
+        self.assertEqual(self.call(path + '/decide', {**data, **delegated(challenge, renewed)}, phone=True).status_code, 403)
+
     def test_01_default_off_missing_schema_and_pos_routes(self):
         self.app.config['PLATFORM_ADMIN_ENABLED'] = False
         self.assertEqual(self.call('/dashboard', method='GET').status_code, 503)

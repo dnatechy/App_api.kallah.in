@@ -1,3 +1,21 @@
+## 2026-12-04 — Opt-in 60-second mobile management proof
+
+User approved common 60-second fingerprint reuse for normal Admin actions, with
+fresh biometric/OTP for OTP flows. API adds optional temporary P-256 public key
+to existing mobile login challenge and signed session, and authenticated
+/mobile/step-up/challenge + /mobile/step-up for renewal. The registered
+per-use biometric key is unchanged. Server MAC binds temporary key, device,
+session, scope and fixed 60-second expiry. Every mutation still verifies
+an individual signature, consumes its exact immutable challenge and retains audit
+and revision checks. No sliding expiry or bearer-only approval. Only same-session
+mobile change decisions, direct owner-device-policy and session revocation allow
+delegation; browser approval/login and POS OTP, license secret reveal, login
+and grant renewal require the enrolled per-use biometric key. No schema migration.
+Older clients remain compatible. Tests added in existing test_platform_admin.py
+for expiry, refresh, replay, tampering, cross-session denial and browser OTP.
+Source review only; CI, hosting and physical Android validation not yet confirmed.
+Deploy API before installing corresponding Admin build.
+
 ## 2026-11-17 — Sales offline edit: confirmed-but-unpaid UPI status compatibility
 
 Companion to App_Kallah Dev_v01 offline Sales local preview beginning at

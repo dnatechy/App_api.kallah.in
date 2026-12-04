@@ -114,6 +114,18 @@ def mobile_session():
     return reply(result)
 
 
+@blueprint.post('/mobile/step-up/challenge')
+@authenticated(mobile=True)
+def mobile_step_up_challenge(db, actor):
+    return s.step_up_challenge(db, actor, body())
+
+
+@blueprint.post('/mobile/step-up')
+@authenticated(mobile=True)
+def mobile_step_up(db, actor):
+    return s.refresh_step_up(db, actor, body())
+
+
 @blueprint.get('/me')
 @authenticated()
 def me(db, actor):
@@ -240,7 +252,7 @@ def revoke_challenge(db, actor, sid):
 @blueprint.post('/sessions/<sid>/revoke')
 @authenticated(mobile=True)
 def revoke(db, actor, sid):
-    s.proof(db, body(), actor['installation_id'], actor['session_id'], 'session.revoke', sid, {'session_id': sid})
+    s.proof(db, body(), actor['installation_id'], actor['session_id'], 'session.revoke', sid, {'session_id': sid}, allow_step_up=True)
     db.execute(update(t.sessions).where(t.sessions.c.session_id == sid).values(revoked_at=c.now()))
     s.audit(db, 'session.revoke', sid, actor=actor)
     return {'status': 'revoked'}
@@ -499,7 +511,7 @@ def update_branch_owner_device_policy(db, actor, branch_id):
     }
     s.proof(
         db, payload, actor['installation_id'], actor['session_id'],
-        'owner-device-policy.update', str(branch_id), binding,
+        'owner-device-policy.update', str(branch_id), binding, allow_step_up=True,
     )
     result = m.execute_owner_device_policy(
         db, prepared, actor_label=f"platform_admin:{actor['installation_id']}",

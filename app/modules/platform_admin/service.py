@@ -1,4 +1,5 @@
 """Transactional platform identity, browser codes and immutable approvals."""
+import base64
 import json
 import hmac
 from uuid import UUID
@@ -134,7 +135,55 @@ def challenge(db, phone_id, sid, action, target, binding, path):
     return {'challenge_id': cid, 'signing_payload': payload, 'expires_at': expires}
 
 
-def proof(db, body, phone_id, sid, action, target, binding):
+# An opt-in, short-lived delegation to a process-local P-256 key. The
+# enrolled, biometric-per-use key remains the only authority to issue a grant.
+# Neither a bearer session nor a client assertion of biometric success suffices.
+STEP_UP_SECONDS = 60
+
+
+def step_up_key(body):
+    value = body.get('step_up_public_key')
+    if not isinstance(value, str) or not 1 <= len(value) <= 256:
+        c.fail('INVALID_PUBLIC_KEY', 400, 'A temporary P-256 public key is required')
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        c.fail('INVALID_PUBLIC_KEY', 400, 'Invalid temporary public key')
+    c.public_key(raw)
+    return base64.b64encode(raw).decode('ascii')
+
+
+def grant_binding(phone_id, sid, key, expiry):
+    return c.canonical({'phone': phone_id, 'session': sid, 'key': key,
+                        'expires_at': expiry, 'scope': 'mobile-management-v1'})
+
+
+def issue_step_up(phone_id, sid, key):
+    expiry = c.now() + STEP_UP_SECONDS
+    return {'public_key': key, 'expires_at': expiry,
+            'mac': c.mac(secret(), 'admin-step-up-v1',
+                         grant_binding(phone_id, sid, key, expiry), '')}
+
+
+def verify_step_up(phone_id, sid, grant, payload, signature):
+    if not isinstance(grant, dict) or not sid:
+        c.fail('STEP_UP_REQUIRED', 403, 'Fresh fingerprint confirmation required')
+    expiry, key, mac = (grant.get('expires_at'), grant.get('public_key'),
+                        grant.get('mac'))
+    now = c.now()
+    if (type(expiry) is not int or not now < expiry <= now + STEP_UP_SECONDS
+            or not isinstance(key, str) or not 1 <= len(key) <= 256
+            or not isinstance(mac, str) or len(mac) != 64):
+        c.fail('STEP_UP_REQUIRED', 403, 'Fingerprint confirmation expired; review and retry')
+    expected = c.mac(secret(), 'admin-step-up-v1',
+                     grant_binding(phone_id, sid, key, expiry), '')
+    if not hmac.compare_digest(mac, expected):
+        c.fail('STEP_UP_REQUIRED', 403, 'Fingerprint confirmation does not belong to this session')
+    raw = base64.b64decode(step_up_key({'step_up_public_key': key}), validate=True)
+    c.verify(raw, payload, signature)
+
+
+def proof(db, body, phone_id, sid, action, target, binding, *, allow_step_up=False):
     cid = c.uuid(body.get('challenge_id'))
     row = one(db, t.challenges, t.challenges.c.challenge_id == cid)
     if (row['consumed_at'] or row['expires_at'] <= c.now() or row['installation_id'] != phone_id
@@ -142,21 +191,46 @@ def proof(db, body, phone_id, sid, action, target, binding):
             or json.loads(row['payload'])['binding'] != binding):
         c.fail('CHALLENGE_INVALID', 409, 'Challenge expired, consumed or does not match this action')
     enrolled = device(db, phone_id)
-    c.verify(enrolled['public_key'], row['payload'], body.get('signature'))
+    if 'step_up_grant' in body:
+        if not allow_step_up:
+            c.fail('FRESH_BIOMETRIC_REQUIRED', 403, 'This action requires a fresh fingerprint')
+        verify_step_up(phone_id, sid, body['step_up_grant'], row['payload'],
+                       body.get('signature'))
+        audit(db, 'step_up.used', target, actor={'installation_id': phone_id, 'session_id': sid})
+    else:
+        c.verify(enrolled['public_key'], row['payload'], body.get('signature'))
     db.execute(update(t.challenges).where(t.challenges.c.challenge_id == cid).values(consumed_at=c.now()))
 
 
 def mobile_challenge(db, body):
     phone = c.uuid(body.get('installation_id'))
-    return challenge(db, phone, None, 'mobile.session', phone, {}, '/mobile/session')
+    binding = {'step_up_public_key': step_up_key(body)} if 'step_up_public_key' in body else {}
+    return challenge(db, phone, None, 'mobile.session', phone, binding, '/mobile/session')
 
 
 def mobile_session(db, body):
     phone = c.uuid(body.get('installation_id'))
-    proof(db, body, phone, None, 'mobile.session', phone, {})
+    binding = {'step_up_public_key': step_up_key(body)} if 'step_up_public_key' in body else {}
+    proof(db, body, phone, None, 'mobile.session', phone, binding)
     result = new_session(db, 'mobile', phone, 'Enrolled Android Admin')
+    if binding:
+        result['step_up_grant'] = issue_step_up(phone, result['session_id'], binding['step_up_public_key'])
     audit(db, 'mobile.session', phone, actor={'installation_id': phone})
     return result
+
+
+def step_up_challenge(db, actor, body):
+    sid = actor['session_id']
+    return challenge(db, actor['installation_id'], sid, 'mobile.step-up', sid,
+                     {'step_up_public_key': step_up_key(body)}, '/mobile/step-up')
+
+
+def refresh_step_up(db, actor, body):
+    sid, phone = actor['session_id'], actor['installation_id']
+    key = step_up_key(body)
+    proof(db, body, phone, sid, 'mobile.step-up', sid, {'step_up_public_key': key})
+    audit(db, 'step_up.issued', sid, actor=actor)
+    return {'step_up_grant': issue_step_up(phone, sid, key)}
 
 
 def start_login(db, metadata):
@@ -508,8 +582,11 @@ def execute_change(db, row, actor):
 def decide(db, actor, aid, body):
     row = pending_approval(db, aid)
     decision, reason = decision_values(body)
+    # Only a change initiated by this same mobile session can use delegation.
+    # Browser requests always require fresh enrolled-key proof, including OTPs.
     proof(db, body, actor['installation_id'], actor['session_id'], 'change.' + decision,
-          aid, approval_binding(row, decision, reason))
+          aid, approval_binding(row, decision, reason),
+          allow_step_up=row['session_id'] == actor['session_id'] and actor['kind'] == 'mobile')
     if decision == 'reject':
         db.execute(update(t.approvals).where(t.approvals.c.approval_id == aid).values(
             status='rejected', phone_id=actor['installation_id'], result=c.canonical({'reason': reason})))
