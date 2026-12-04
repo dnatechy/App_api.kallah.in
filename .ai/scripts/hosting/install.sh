@@ -2,7 +2,9 @@
 # Install into cPanel's EXISTING virtualenv, never system Python.
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-cd "$PROJECT_ROOT"
+require_environment_repo
+guard_environment_install
+confirm_environment_action install
 option="${1:-}"
 [[ -z "$option" || "$option" == "--supabase" ]] || fail "Use: bash .ai/scripts/hosting/install.sh [--supabase]"
 if [[ -n "${KALLAH_PYTHON:-}" ]]; then

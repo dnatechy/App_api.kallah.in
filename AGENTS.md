@@ -12,3 +12,31 @@ After implementing a requested change:
 4. Report the commit, branch, push result and meaningful verification in the response. Distinguish source push, hosting deployment, device installation and actual device acceptance.
 
 Preserve unrelated local edits and exclude them from the task's commit.
+
+## 2026-12-04 — Environment separation, phase 1
+
+Owner-approved API environments: DEV = Dev_v01, TST = Test_v01, PRD = Publish.
+Never edit/push/deploy/restart PRD, change PRD routing, credentials, data, R2 or
+schema without explicit operation-specific owner approval. TST pull/push and
+deployment mutations require explicit interactive yes; default is no. DEV
+ordinary pull/push need no extra prompt. Structural changes and database
+migrations still require prior approval in all environments. Reuse existing
+files first; explain proposed new paths, purpose and dependencies before creation.
+Do not bypass gates using raw Git, Passenger, cPanel, or environment variables.
+
+Current live root stays untouched until phase 4. Test_v01 is a candidate, not
+a deployed environment. Do not deploy the historical Dev_v01 scaffold or merge
+it wholesale; reconcile with latest verified working API while preserving unique
+work. Never copy production secrets or customer records into DEV/TST.
+
+Use one private root .env by owner request, with isolated environment-specific
+credentials; runtime mapping must fail closed and be verified before hosting
+deployment. Never accept an arbitrary client header as authorization to choose a
+database. Current DB defaults must be audited; do not assume the current live DB
+is the one named PRD. Preserve existing production device/API contracts.
+
+Maintain three APK/EXE release channels in R2. Promote selected features from DEV
+to TST, then only tested releases to PRD with owner approval. Activation binds
+the device to its verified environment; update notifications, artifacts, DB and
+R2 retrieval must match that environment. Never publish a DEV/TST artifact or
+notification to PRD. Actual activation/update routing is later-phase work.

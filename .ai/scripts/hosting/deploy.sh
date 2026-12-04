@@ -15,6 +15,11 @@ done
 if (( install == 0 && supabase == 1 )); then
   fail "--skip-install cannot be combined with --with-supabase."
 fi
+require_environment_repo
+if (( install == 1 )); then
+  guard_environment_install
+fi
+# pull, install and restart each enforce their own environment gate.
 bash "$HOSTING_SCRIPT_DIR/pull.sh"
 if (( install == 1 )); then
   if (( supabase == 1 )); then

@@ -1,3 +1,25 @@
+## 2026-12-04 — Phase 1 environment preparation (TST source candidate)
+
+Test_v01 created from Publish a09799b8fe816b0b78300be5e778986fea91538d.
+Existing hosting scripts adapted on Test_v01 only: path/branch checks for
+dev/Dev_v01, tst/Test_v01, prd/Publish; explicit interactive yes on TST/PRD
+pull, push, restart and permitted install; no prompt on DEV ordinary Git
+operations; fast-forward pull; push stages nothing automatically. Dependency
+install on DEV/TST blocked pending runtime isolation verification, to avoid
+mutating the existing production virtualenv. Legacy hosting root excluded
+from the candidate. Existing wrapper Scripts/hosting/deploy.sh preserved.
+AGENTS.md records strict PRD protections and three release channels.
+These are procedural guardrails, not filesystem or GitHub access controls.
+
+Observed Publish .env.example and app/core/database.py already implement
+X-Kallah-Env routing with default dev; app/integrations/r2.py uses one bucket.
+Actual production DB mapping, shared root .env loading, safe authentication-bound
+routing, separate R2 resources, Passenger apps, and branch protection not verified
+or changed. No runtime API changes. Dev_v01 is an older scaffold; baseline
+reconciliation remains pending. No hosting deployment, SQL, backup, R2 creation,
+or PRD modification performed. Source preparation only; shell/runtime tests
+and deployment acceptance still required.
+
 ## 2026-12-04 — Opt-in 60-second mobile management proof
 
 User approved common 60-second fingerprint reuse for normal Admin actions, with
