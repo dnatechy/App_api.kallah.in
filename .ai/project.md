@@ -17,8 +17,12 @@ Actual production DB mapping, shared root .env loading, safe authentication-boun
 routing, separate R2 resources, Passenger apps, and branch protection not verified
 or changed. No runtime API changes. Dev_v01 is an older scaffold; baseline
 reconciliation remains pending. No hosting deployment, SQL, backup, R2 creation,
-or PRD modification performed. Source preparation only; shell/runtime tests
-and deployment acceptance still required.
+or PRD modification performed. Source preparation only. Local disposable Git
+checkout smoke tests on copies of common/pull/push/restart scripts passed:
+Bash syntax, DEV no-prompt restart, TST/PRD noninteractive and no rejection,
+interactive yes success, wrong branch rejection, dirty pull rejection, and
+staged .env rejection. No real Git remote push/pull, package install, Passenger,
+full API regression or hosting acceptance tested.
 
 ## 2026-12-04 — Opt-in 60-second mobile management proof
 
