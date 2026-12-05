@@ -994,7 +994,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
             'reason': 'Should fail plan ceiling',
         }, headers=self.base.headers)
         self.assertEqual(perm_blocked.status_code, 403, perm_blocked.json)
-        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_DENIED')
+        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_ENTITLEMENT_REQUIRED')
 
         # 8. Branch settings direct PUT + GET + Business Sync v2 capabilities/commands/changes/conflict/snapshot!
         reject_printer = self.client.put('/api/v1/devices/branch-settings', json={
