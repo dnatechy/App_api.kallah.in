@@ -13,3 +13,7 @@ Local Python synthetic fixture tests: legacy compatibility, LD/LT/LP common acti
 ## 2026-12-05 — Legacy DEV binding
 
 Owner confirmed original keys are DEV keys. DEV commit 1f311e3f allows only exact existing DEV overlap with matching legacy crypto. Gateway validates legacy effective DEV database, bucket and key identity; legacy TST/PRD header requests now dispatch to scoped workers, not the frozen DEV application. Old cross-environment sessions may need reauthentication; no existing key or data changed. Source review and remote ref verification only. Actual R2 legacy bucket mapping, TST encrypted license compatibility, client signing public keys and hosting preflight remain cutover gates.
+
+## 2026-12-05 — Temporary shared DB account
+
+Owner explicitly chose to keep the same current MySQL user/password for all three databases until separate accounts are needed. Removed only the cross-sector duplicate check for DB_USER and DB_PASSWORD on the three child branches and advanced their gitlinks. Fixed database and bucket mapping, unique R2 and crypto secrets, and DEV legacy binding remain unchanged. No new environment setting, live DB user, data mutation, or Publish change. Source review only; preflight pending. TST wrapped license and legacy R2 media mapping remain unresolved.
