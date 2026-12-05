@@ -924,7 +924,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         self.assertEqual(enrolled.status_code, 200, enrolled.json)
         ed = enrolled.json['data']
         new_device_id = ed['device_id']
-        self.assertRegex(ed['one_time_install_key'], r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}
+        self.assertRegex(ed['one_time_install_key'], r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\Z')
         self.assertEqual(ed['quota'], {'used': 3, 'limit': 3})
 
         # 3. 4th device enrollment MUST fail dynamically with DEVICE_LIMIT_REACHED.
@@ -967,7 +967,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         }, headers=self.base.headers)
         self.assertEqual(rotated.status_code, 200, rotated.json)
         self.assertRegex(rotated.json['data']['one_time_activation_key'],
-                         r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}
+                         r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\Z')
 
         # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
         perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
