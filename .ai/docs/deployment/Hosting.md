@@ -63,3 +63,17 @@ Complete acceptance with disposable devices, dedicated test data, activation ide
 ## DEV/TST-only cutover (2026-12-05)
 
 Owner requested DEV and TST completion before PRD acceptance. Root pins the updated test-only DEV/TST revisions. PRD code/gitlink remains unchanged. Gateway returns 503 PRD_RELEASE_PENDING for PRD business routes until a separate PRD release; only health/index and protected monitoring are reachable. The verifier checks this hold. Retained DEV copies in the old kallah bucket are not authorized PRD builds; any separate website/public bucket links are outside this gateway hold and require later cleanup. Run the isolated app-update unit suite in both DEV and TST before switching the root. No nested restart. Source changes committed; actual hosting tests/cutover not yet confirmed.
+
+## Routine deployment and root cleanup
+
+Run from ~/api.kallah.in on Hosting_v01:
+
+- bash Scripts/hosting/deploy.sh --dev : fetch only Dev_v01, require fast-forward, stage private candidate tests and read-only resource smoke, merge DEV, verify public gateway without nested restart.
+- bash Scripts/hosting/deploy.sh --tst : same for Test_v01 after review.
+- bash Scripts/hosting/deploy.sh --common : fast-forward only Hosting_v01 without recursively pulling children; reject incompatible requirements, use root preflight and restart. Use a maintenance window; preflight failure after merge requires review/rollback.
+- bash Scripts/hosting/deploy.sh --prd --approve-prd : explicitly approved PRD source update only; test failures stop deployment. Does not lift PRD business route hold.
+- bash Scripts/hosting/deploy.sh --all --approve-prd : sequential DEV/TST/PRD/common updates, not atomic; stops on first failure. No implicit promotion or PRD enablement.
+- bash Scripts/hosting/deploy.sh --cleanup : quarantine exact redundant frozen Publish blobs not tracked by the current gateway, plus untracked root Python bytecode; remove empty old source directories only. Private backup under ~/.kallah-private. Unknown files, child repos, legacy sibling, .env, .htaccess, logs and runtime data are retained. Do not use git clean -fdx.
+- bash Scripts/hosting/deploy.sh --check : public gateway verification only.
+
+Each environment gitlink in the root is a reviewed snapshot, not an automatic pin enforcement during routine independent pulls. Record promoted revisions in GitHub; never commit/push from cPanel. Keep the legacy sibling until the new POS/Admin integration and compatibility retirement are separately accepted.

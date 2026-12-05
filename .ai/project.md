@@ -21,3 +21,9 @@ Owner explicitly chose to keep the same current MySQL user/password for all thre
 ## 2026-12-05 — DEV R2 full copy and gateway binding
 
 Owner terminal reported all three scoped API local preflights PASS, TST license re-encryption PASS with original digest preserved, and full R2 copy from kallah to kallah-dev: 71 objects, 263.72 MiB, 71 SHA-256 matches, identical object keys and metadata, zero source deletions. The legacy gateway now pins scoped DEV R2 credentials before loading the frozen Publish app while leaving unscoped settings unchanged for rollback. Verify actual local gateway process dispatch and legacy bucket binding before public cutover. The retained old source objects are DEV data, not authorized PRD releases; cleanup remains pending. POS and Admin client signing/configuration and device acceptance explicitly deferred. No Publish branch changes.
+
+## 2026-12-05 — DEV/TST deployment and routine maintenance
+
+Owner terminal confirmed DEV and TST app-update suites 18/18 each; all three local resource smoke checks, common/direct gateway routes and PRD hold passed after root Passenger restart. Initial static source path HTTP 200 caused successful rollback; owner applied a local cPanel .htaccess allowlist and re-deployed successfully, with 11 private paths blocked. First post-restart health probe failed; retry passed. Root Hosting_v01 0063dc0, DEV f94f221, TST d39014b, PRD 30f3b90. Publish a09799b preserved. Real activation/sync acceptance and retained PRD source R2 cleanup remain pending.
+
+Owner approved routine deployment flags and safe root cleanup. Existing deploy script now supports independent candidate validation and fast-forward updates, explicit PRD approval, common root restart, and quarantine of redundant exact Publish blobs/bytecode. No change to gateway routing, child source, Publish, DB, R2 or secrets. Actual new commands require hosting verification; unknown files and active legacy sibling are deliberately retained.
