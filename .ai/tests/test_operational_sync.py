@@ -1509,6 +1509,64 @@ class InventorySyncV2Tests(unittest.TestCase):
             }],
         }, headers=headers)
 
+    def test_import_updates_snapshot_only_catalog_and_device_b_receives_it(self):
+        with self.engine.begin() as db:
+            db.execute(text("""
+                INSERT INTO mst_units (unit_id,unit_code,unit_name,unit_symbol)
+                VALUES (101,'PC','Piece','pc')
+            """))
+            db.execute(text("""
+                INSERT INTO mst_categories (category_id,category_code,category_name)
+                VALUES (102,'BAK','Bakery')
+            """))
+            db.execute(text("""
+                INSERT INTO mst_products (product_id,product_code,product_name,category_id,unit_id)
+                VALUES (103,'BUN','Bun',102,101), (104,'OTHER','Other branch item',102,101)
+            """))
+            db.execute(text("""
+                INSERT INTO mst_branch_products
+                (branch_id,tenant_id,product_id,selling_price,record_version)
+                VALUES (11,7,103,'10.00',7), (99,8,104,'99.00',1)
+            """))
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
+        scope = dict(installation_uid=self.inst_a, tenant_uid='7', branch_uid='11',
+                     device_uid='21', epoch=caps.json['data']['epoch'])
+        updates = [
+            ('inv_unit', 'host:unit:101', 1, 'inventory.categories_units.list_units',
+             dict(unit_code='PC', unit_name='Pieces')),
+            ('inv_category', 'host:cat:102', 1, 'inventory.categories_units.list_categories',
+             dict(category_code='BAK', name='Fresh Bakery')),
+            ('inv_product', 'host:item:103', 1, 'inventory.products.create_product',
+             dict(item_code='BUN', item_name='Butter Bun', unit_uid='host:unit:101',
+                  unit_code='PC', category_uid='host:cat:102', category_code='BAK')),
+            ('inv_branch_item', 'host:bi:11:103', 7, 'inventory.products.selling_price',
+             dict(item_uid='host:item:103', item_code='BUN', selling_price_paise=1200)),
+        ]
+        for seq, (kind, uid, revision, fn, fields) in enumerate(updates, 1):
+            op = str(uuid4())
+            for _ in range(2):  # Retry after losing the first response.
+                response = self._push(scope, self.headers_a, seq, kind, uid, fn,
+                                      dict(action='upsert', fields=fields), revision, op_uid=op)
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        denied = self._push(
+            scope, self.headers_a, 5, 'inv_branch_item', 'new-branch-item',
+            'inventory.products.selling_price',
+            dict(action='upsert', fields=dict(item_code='OTHER', selling_price_paise=100)),
+        )
+        self.assertEqual(denied.json['data']['receipts'][0]['status'], 'REJECTED')
+        scope_b = {**scope, 'device_uid': '22', 'installation_uid': self.inst_b}
+        changes = self.client.get('/api/v1/sync/v2/changes', headers=self.headers_b,
+                                  query_string={**scope_b, 'stream': 'page:inventory',
+                                                'filter_version': 1, 'after': 0})
+        self.assertEqual(changes.status_code, 200, changes.json)
+        rows = changes.json['data']['changes']
+        self.assertEqual([(r['aggregate_uid'], r['base_revision']) for r in rows],
+                         [(uid, rev) for _, uid, rev, _, _ in updates])
+        self.assertEqual(rows[2]['aggregate']['item_name'], 'Butter Bun')
+        self.assertEqual(rows[3]['aggregate']['selling_price_paise'], 1200)
+
     def test_bidirectional_inventory_sync_all_8_domains_conflicts_and_auth(self):
         from app.core.device_crypto import verify_signed_envelope
 

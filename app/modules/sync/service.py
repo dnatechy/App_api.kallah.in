@@ -1055,6 +1055,25 @@ def _v2_get_identity(db, branch_id: int, kind: str, uid: str):
     """), {"bid": branch_id, "kind": kind, "uid": uid}).mappings().first()
 
 
+def _v2_inventory_revision(db, scope, kind, uid, identity, host_key,
+                           snapshot_uid, snapshot_revision):
+    if identity is not None:
+        return int(identity["server_revision"])
+    if host_key is None:
+        return None if uid.startswith("host:") else 0
+    claimed = db.execute(text("""
+        SELECT 1 FROM syn_replica_identity
+        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND host_key=:key
+    """), {**scope, "kind": kind, "key": str(host_key)}).first()
+    if claimed is not None:
+        return None
+    # The snapshot projects older canonical rows before an identity exists.
+    # Their server-derived UID must accept the revision sent in that snapshot.
+    if uid.startswith("host:"):
+        return snapshot_revision if uid == snapshot_uid else None
+    return 0
+
+
 def _v2_upsert_identity(db, scope: dict, kind: str, uid: str, host_key: str, new_rev: int, now_ms: int, existing):
     from uuid import uuid4
     if existing is None:
@@ -1131,9 +1150,6 @@ def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_unit", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     code = str(fields.get("unit_code") or "").strip()[:20]
     name = str(fields.get("unit_name") or "").strip()[:60]
@@ -1161,6 +1177,13 @@ def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms
         if by_code is not None:
             uid_int = int(by_code["unit_id"])
             before_img = dict(by_code)
+
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_unit", aggregate_uid, identity, uid_int,
+        f"host:unit:{uid_int}", 1,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
 
     status_str = "active" if is_active == 1 else "inactive"
     if uid_int is None:
@@ -1212,9 +1235,6 @@ def _v2_apply_inv_category(db, scope, aggregate_uid, body_obj, base_revision, no
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_category", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     code = str(fields.get("category_code") or "").strip()[:40]
     name = str(fields.get("name") or "").strip()[:120]
@@ -1245,6 +1265,13 @@ def _v2_apply_inv_category(db, scope, aggregate_uid, body_obj, base_revision, no
         if by_code is not None:
             cid = int(by_code["category_id"])
             before_img = dict(by_code)
+
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_category", aggregate_uid, identity, cid,
+        f"host:cat:{cid}", 1,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
 
     parent_id = None
     if parent_uid or parent_code:
@@ -1324,15 +1351,17 @@ def _v2_resolve_unit_id(db, branch_id: int, unit_uid: str | None, unit_code: str
     return None
 
 
-def _v2_resolve_product_id(db, branch_id: int, item_uid: str | None, item_code: str | None) -> int | None:
+def _v2_resolve_product_id(db, scope: dict, item_uid: str | None, item_code: str | None) -> int | None:
     if item_uid:
-        ident = _v2_get_identity(db, branch_id, "inv_product", item_uid)
+        ident = _v2_get_identity(db, scope["bid"], "inv_product", item_uid)
         if ident and str(ident["host_key"] or "").isdigit():
             return int(ident["host_key"])
     if item_code:
-        row = db.execute(text(
-            "SELECT product_id FROM mst_products WHERE product_code=:code LIMIT 1"
-        ), {"code": item_code}).first()
+        row = db.execute(text("""
+            SELECT p.product_id FROM mst_products p
+            JOIN mst_branch_products bp ON bp.product_id=p.product_id
+            WHERE bp.tenant_id=:tid AND bp.branch_id=:bid AND p.product_code=:code
+        """), {**scope, "code": item_code}).first()
         if row is not None:
             return int(row[0])
     return None
@@ -1342,9 +1371,6 @@ def _v2_apply_inv_product(db, scope, aggregate_uid, body_obj, base_revision, now
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_product", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     item_code = str(fields.get("item_code") or "").strip()[:50]
     item_name = str(fields.get("item_name") or "").strip()[:180]
@@ -1385,8 +1411,22 @@ def _v2_apply_inv_product(db, scope, aggregate_uid, body_obj, base_revision, now
             "category_id, unit_id, track_stock, status FROM mst_products WHERE product_code=:code"
         ), {"code": item_code}).mappings().first()
         if by_code is not None:
-            pid = int(by_code["product_id"])
+            candidate = int(by_code["product_id"])
+            branch_link = db.execute(text("""
+                SELECT 1 FROM mst_branch_products
+                WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid
+            """), {**scope, "pid": candidate}).first()
+            if branch_link is None:
+                return "CONFLICT", None, None, None
+            pid = candidate
             before_img = dict(by_code)
+
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_product", aggregate_uid, identity, pid,
+        f"host:item:{pid}", 1,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
 
     if barcode is not None:
         bc_dup = db.execute(text(
@@ -1447,9 +1487,6 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_branch_item", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     item_uid = str(fields.get("item_uid") or "").strip() or None
     item_code = str(fields.get("item_code") or "").strip() or None
@@ -1463,7 +1500,7 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
             or type(reorder_milli) is not int or reorder_milli < 0):
         return "REJECTED", None, None, None
 
-    pid = _v2_resolve_product_id(db, scope["bid"], item_uid, item_code)
+    pid = _v2_resolve_product_id(db, scope, item_uid, item_code)
     if pid is None:
         return "REJECTED", None, None, None
 
@@ -1473,6 +1510,16 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
         "SELECT branch_id, product_id, selling_price, is_available, record_version "
         "FROM mst_branch_products WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"
     ), {**scope, "pid": pid}).mappings().first()
+    host_key = f"{scope['bid']}:{pid}"
+    if identity is not None and identity["host_key"] != host_key:
+        return "CONFLICT", None, None, None
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_branch_item", aggregate_uid, identity,
+        host_key if existing is not None else None, f"host:bi:{host_key}",
+        int(existing["record_version"] or 1) if existing is not None else 0,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     sell_str = _v2_paise_to_decimal_str(sell_paise)
 
@@ -1524,7 +1571,6 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
             """), {**scope, "pid": pid})
 
     new_rev = known_rev + 1
-    host_key = f"{scope['bid']}:{pid}"
     _v2_upsert_identity(db, scope, "inv_branch_item", aggregate_uid, host_key, new_rev, now_ms, identity)
     aggregate = {
         "branch_item_uid": aggregate_uid,
@@ -1566,7 +1612,7 @@ def _v2_apply_inv_stock_movement(db, scope, aggregate_uid, body_obj, base_revisi
     if reason in ("SALE", "PURCHASE_RETURN", "TRANSFER_OUT") and delta >= 0:
         return "REJECTED", None, None, None
 
-    pid = _v2_resolve_product_id(db, scope["bid"], item_uid, item_code)
+    pid = _v2_resolve_product_id(db, scope, item_uid, item_code)
     if pid is None:
         return "REJECTED", None, None, None
     prod = db.execute(text("""

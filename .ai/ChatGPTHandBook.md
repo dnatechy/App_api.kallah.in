@@ -569,3 +569,20 @@ POS handoff that treated missing row caps as a blocking policy prerequisite.
 - POS native build and actual emulator save acceptance are recorded separately
   in App_Kallah_POS/.ai/PROJECT_CONTEXT.md; source/tests are not proof of sync
   acceptance or completed historical conflict reconciliation.
+
+### 2026-12-05 — DEV inventory import replication
+
+- `app/modules/sync/service.py` accepts the revision advertised for an older
+  unit, category, product or branch price first delivered by a v2 snapshot.
+  Once the row has a replica identity, commands use its stored revision.
+  Product and price code lookups require the authenticated branch catalog.
+- `.ai/tests/test_operational_sync.py` covers writes from Device A, idempotent
+  retries, Device B changes and another branch's catalog boundary. Operational
+  Sync, Phase 0 and System Sync passed 56 tests with disposable databases.
+- The POS import and sync tests used the actual 121-product workbook. The
+  local Flask API accepted 263 commands and the second POS SQLite database
+  applied all 121 products and branch prices. A legacy import also replicated
+  its opening stock and settled the source queue after the API receipts.
+- No schema migration is required. Live DEV hosting and physical-device
+  acceptance are pending. The 15 broader module graph domains still require
+  complete canonical writers and projections before they can be negotiated.
