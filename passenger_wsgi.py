@@ -36,6 +36,28 @@ def error(start, status, code):
 def legacy_application():
     if not (LEGACY / "app/__init__.py").is_file() or not (LEGACY / ".env").is_file():
         raise RuntimeError("Legacy checkout unavailable")
+    # Read the same private file as the scoped workers. The original
+    # unscoped R2 settings remain untouched for Publish rollback.
+    from dotenv import dotenv_values
+    env_file = ROOT / ".env"
+    if not (LEGACY / ".env").samefile(env_file):
+        raise RuntimeError("Legacy must use the same private configuration")
+    values = dotenv_values(env_file, interpolate=False)
+    dev_r2 = {}
+    for key in ("R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        value = (values.get(key + "_DEV") or "").strip()
+        if not value or value.lower().startswith(("replace_", "replace-", "your_")):
+            raise RuntimeError("Missing DEV R2 configuration: " + key)
+        dev_r2[key] = value
+    if dev_r2["R2_BUCKET"] != "kallah-dev":
+        raise RuntimeError("Unexpected DEV bucket")
+    dev_r2["R2_PUBLIC_BASE_URL"] = (values.get("R2_PUBLIC_BASE_URL_DEV") or "").strip()
+    for key, default in (("R2_ENDPOINT_URL", ""), ("R2_REGION", "auto"),
+                         ("R2_ACCOUNT_ID", ""), ("R2_PRESIGNED_URL_TTL_SECONDS", "300")):
+        dev_r2[key] = (values.get(key) or default).strip()
+    # Bind before import and before any cached provider is created. BASE_ENV
+    # was captured above, so isolated worker startup never inherits this overlay.
+    os.environ.update(dev_r2)
     sys.path.insert(0, str(LEGACY))
     import app
     if Path(app.__file__).resolve() != LEGACY / "app/__init__.py":
@@ -43,8 +65,6 @@ def legacy_application():
     api = app.create_app()
     # The preserved root is a DEV compatibility endpoint, not a way to use
     # legacy DEV credentials with the isolated TST or PRD databases.
-    from dotenv import dotenv_values
-    values = dotenv_values(ROOT / ".env", interpolate=False)
     if os.getenv("DB_DEFAULT_ENV", "dev").strip().lower() != "dev":
         raise RuntimeError("Legacy default must remain DEV")
     db = (os.getenv("DB_NAME_DEV") or os.getenv("DB_NAME") or "").strip()
