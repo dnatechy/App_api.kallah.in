@@ -33,6 +33,16 @@ class OperationalSyncTests(unittest.TestCase):
         self.client, self.engine = self.base.client, self.base.engine
         with self.engine.begin() as db:
             db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
+            tenant_columns = {
+                row[1] for row in db.execute(text('PRAGMA table_info(org_tenants)')).all()
+            }
+            if 'tenant_code' not in tenant_columns:
+                db.execute(text('ALTER TABLE org_tenants ADD COLUMN tenant_code TEXT'))
+            if 'branch_code' not in tenant_columns:
+                db.execute(text('ALTER TABLE org_tenants ADD COLUMN branch_code TEXT'))
+            db.execute(text(
+                "UPDATE org_tenants SET tenant_code='T-7', branch_code='B-11'"
+            ))
             db.execute(text("UPDATE org_devices SET installation_instance_id='11111111-1111-4111-8111-111111111111'"))
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
         env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
@@ -43,16 +53,6 @@ class OperationalSyncTests(unittest.TestCase):
         ss_engine.start(); self.addCleanup(ss_engine.stop)
         sync_engine = patch('app.modules.sync.service.get_engine', return_value=self.engine)
         sync_engine.start(); self.addCleanup(sync_engine.stop)
-        from app.core import business_access
-        original_policy_loader = business_access._load_policy
-        def diagnose_policy_loader(db, scope, sid):
-            try:
-                return original_policy_loader(db, scope, sid)
-            except Exception as exc:
-                print('SYNC_POLICY_FIXTURE_DIAGNOSTIC', type(exc).__name__, str(exc)[:600])
-                raise
-        policy_debug = patch.object(business_access, '_load_policy', side_effect=diagnose_policy_loader)
-        policy_debug.start(); self.addCleanup(policy_debug.stop)
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
