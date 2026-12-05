@@ -106,3 +106,16 @@ jobs:
         run: PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p test_app_updates.py -v
       - name: Run read-only schema comparison utility tests
         run: PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p test_pilot_schema_inspection.py -v
+
+      - name: Run DEV system and business sync regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pattern in \
+            test_device_system_sync.py \
+            test_operational_sync.py \
+            test_dashboard_source_sync.py \
+            test_phase0_sync.py; do
+            echo "Running $pattern"
+            PYTHONPATH=.:.ai/scripts python -m unittest discover -s .ai/tests -p "$pattern" -v
+          done
