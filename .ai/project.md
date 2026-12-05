@@ -217,3 +217,10 @@ alongside DEV/TST isolation tests; no real DB or R2 credentials are used.
 
 
 PRD environment test fixture newline corrected after CI detected a malformed temporary .env fixture; application runtime code was not changed by this correction.
+
+
+## 2026-12-05 — Customer business sync in TST
+
+Promoted the two reviewed Python files from DEV commit 76e50992b93a. Customer field normalization and transactional writes live in `app/modules/sync/business/customers.py`. The dispatcher in `app/modules/sync/service.py` imports the existing callable names, including the normalizer shared by supplier writes. The wire contract, transaction boundary and branch checks stay with their existing callers.
+
+Compared Test_v01 at d39014bb111b with the candidate using disposable SQLite fixtures. All 19 tests from SyncV2AndDeviceCommandTests and test_phase0_sync passed on both revisions. Across the broader 40-test selection (customer workflow, operational sync and phase 0 sync), the same 20 tests failed before and after the extraction. Hosting deployment and mobile end-to-end acceptance are separate steps.
