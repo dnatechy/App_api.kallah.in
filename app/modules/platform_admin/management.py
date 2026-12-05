@@ -194,13 +194,16 @@ def snapshot(db, name, target):
     return rows
 
 
-def revision(db, name, target, rows):
-    key = name + ':' + str(target)
-    version = db.execute(select(a.versions.c.revision).where(a.versions.c.resource_key == key)).scalar_one_or_none() or 0
+def revision(db, name, target, rows, *, version=None):
+    # A paginated read may supply the version from its batched lookup.
+    # Signed write/snapshot paths keep the existing authoritative lookup.
+    if version is None:
+        key = name + ':' + str(target)
+        version = db.execute(select(a.versions.c.revision).where(a.versions.c.resource_key == key)).scalar_one_or_none() or 0
     return c.digest(c.canonical({'version': version, 'rows': [{k: wire(v) for k, v in r.items()} for r in rows]}))
 
 
-def project(db, name, row, rows=None):
+def project(db, name, row, rows=None, *, version=None):
     target = target_id(name, row)
     if name == 'plans' and rows is None:
         rows = snapshot(db, name, target)
@@ -224,7 +227,7 @@ def project(db, name, row, rows=None):
                         assignments.c.access_until > now_at))
             .order_by(users.c.user_id).limit(1)).scalar_one_or_none()
     result['id'] = target
-    result['revision'] = revision(db, name, target, rows or [row])
+    result['revision'] = revision(db, name, target, rows or [row], version=version)
     if name in ('licenses', 'devices'):
         result['key_present'] = True
     return result
@@ -314,7 +317,20 @@ def listing(db, name, params):
         rows = db.execute(select(*columns).where(*clauses).order_by(
             sort_col, *(tbl.c[k] for k in ((pk,) if isinstance(pk, str) else pk))
         ).limit(size).offset((page - 1) * size)).mappings()
-        items = [project(db, name, dict(row)) for row in rows]
+        # Only simple permission-related directory records use this path.
+        # Plans/tenants have multi-row snapshots and retain their old projection.
+        if name in ('features', 'entitlements', 'branch-features', 'modules',
+                    'branch-modules', 'permissions', 'role-defaults', 'licenses'):
+            records = [dict(row) for row in rows]
+            keys = [name + ':' + target_id(name, row) for row in records]
+            versions = dict(db.execute(
+                select(a.versions.c.resource_key, a.versions.c.revision)
+                .where(a.versions.c.resource_key.in_(keys))
+            ).tuples().all()) if keys else {}
+            items = [project(db, name, row, version=versions.get(key, 0))
+                     for key, row in zip(keys, records)]
+        else:
+            items = [project(db, name, dict(row)) for row in rows]
     return {'items': items, 'page': page, 'page_size': size, 'total': count, 'fetched_at': utc().replace(tzinfo=timezone.utc).isoformat()}
 
 
