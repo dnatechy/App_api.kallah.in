@@ -56,6 +56,20 @@ def r2_error(code):
 
 class AppUpdateTests(unittest.TestCase):
     def setUp(self):
+        # Isolate unit tests from whichever hosted mount happens to run them.
+        from app.core import config
+
+        self.test_root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.test_root.cleanup)
+        isolated_root = Path(self.test_root.name) / "app-root"
+        isolated_root.mkdir()
+        self.root_patch = patch.object(config, "_ROOT", isolated_root)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+        self.environment_patch = patch.dict(os.environ, {}, clear=True)
+        self.environment_patch.start()
+        self.addCleanup(self.environment_patch.stop)
+
         self.r2 = FakeR2()
         self.client_patch = patch.object(service, "get_r2_client", return_value=self.r2)
         self.bucket_patch = patch.object(service, "bucket_name", return_value="kallah")
@@ -228,11 +242,15 @@ class MonitoringDashboardTests(unittest.TestCase):
         from werkzeug.security import generate_password_hash
         from app.modules.diagnostics import routes
 
+        from app.core import config
+
         env = {"KALLAH_DEPLOY_ENV": "dev", "CHECK_USERNAME": "diagnostic",
                "CHECK_PASSWORD_HASH": generate_password_hash("test-password"),
                "CHECK_SESSION_SECRET": "s" * 32}
         local_report = {"environment": "dev", "api": "ok"}
-        with patch.dict(os.environ, env), \
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, env, clear=True), \
                 patch.object(routes, "_environment_snapshot", return_value=local_report) as local, \
                 patch.object(routes, "_remote_snapshot", side_effect=lambda env, secret: {
                     "environment": env, "api": "unavailable",
@@ -308,7 +326,7 @@ class HostedEnvironmentTests(unittest.TestCase):
                 config._load_hosted_settings(root, "tst")
                 self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_tst")
                 self.assertEqual(bucket_name(), "kallah-tst")
-                for duplicate_key in ("DB_USER", "DB_PASSWORD", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
+                for duplicate_key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
                     values[f"{duplicate_key}_PRD"] = values[f"{duplicate_key}_TST"]
                     path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
                     with self.assertRaisesRegex(RuntimeError, f"Shared isolated credential is not allowed: {duplicate_key}"):
@@ -376,18 +394,23 @@ class HostedEnvironmentTests(unittest.TestCase):
                     app.test_client().get("/", headers={"X-Kallah-Env": "dev"}).status_code,
                     409,
                 )
-                values["DB_USER_DEV"] = values["DB_USER_PRD"]
+                # MySQL DB username/password sharing is an explicitly approved
+                # temporary hosting arrangement; R2 credentials must remain isolated.
+                values["R2_ACCESS_KEY_ID_DEV"] = values["R2_ACCESS_KEY_ID_PRD"]
                 (root.parent / ".env").write_text(
                     "".join(f"{key}={value}\n" for key, value in values.items())
                 )
-                with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: DB_USER"):
+                with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: R2_ACCESS_KEY_ID"):
                     config._load_hosted_settings(root, "prd")
 
     def test_route_marked_license_is_rejected_before_database_access(self):
         from app.core.config import license_key_prefix
         from app.modules.devices import service as devices
 
-        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}):
+        from app.core import config
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}, clear=True):
             self.assertEqual(license_key_prefix(), "LT")
             with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as engine:
                 response = create_app({"TESTING": True}).test_client().post(
@@ -400,29 +423,41 @@ class HostedEnvironmentTests(unittest.TestCase):
                 engine.assert_not_called()
 
     def test_all_marked_licenses_match_only_their_own_mount(self):
+        from app.core import config
         from app.core.config import hosted_environment_identity, license_key_environment, license_key_prefix
         from app.modules.devices import service as devices
-        for sector, prefix in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
-            with self.subTest(sector=sector), patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": sector}):
-                self.assertEqual(license_key_prefix(), prefix)
-                self.assertEqual(license_key_environment(prefix + "-ABCD-2345"), sector)
-                self.assertIsNone(license_key_environment("LC-ABCD-2345"))
-                self.assertEqual(hosted_environment_identity()["api_base_url"], "https://api.kallah.in/" + sector)
-                client = create_app({"TESTING": True}).test_client()
-                for other in {"LD", "LT", "LP"} - {prefix}:
-                    with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as db:
-                        response = client.post("/api/v1/devices/activation-check", json={
-                            "email": "test@example.invalid", "password": "test-password",
-                            "platform": "android", "activation_key": other + "-ABCD-2345",
-                            "installation_key": "DA-ABCD-2345",
-                        })
-                        self.assertEqual(response.status_code, 409)
-                        db.assert_not_called()
+
+        # Exercise the server-pinned identity without inheriting the actual DEV
+        # Passenger root or its credentials from the machine running this suite.
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            config, "_ROOT", Path(folder) / "app-root"
+        ):
+            for sector, prefix in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
+                with self.subTest(sector=sector), patch.dict(
+                    os.environ, {"KALLAH_DEPLOY_ENV": sector}, clear=True
+                ):
+                    self.assertEqual(license_key_prefix(), prefix)
+                    self.assertEqual(license_key_environment(prefix + "-ABCD-2345"), sector)
+                    self.assertIsNone(license_key_environment("LC-ABCD-2345"))
+                    self.assertEqual(hosted_environment_identity()["api_base_url"], "https://api.kallah.in/" + sector)
+                    client = create_app({"TESTING": True}).test_client()
+                    for other in {"LD", "LT", "LP"} - {prefix}:
+                        with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as db:
+                            response = client.post("/api/v1/devices/activation-check", json={
+                                "email": "test@example.invalid", "password": "test-password",
+                                "platform": "android", "activation_key": other + "-ABCD-2345",
+                                "installation_key": "DA-ABCD-2345",
+                            })
+                            self.assertEqual(response.status_code, 409)
+                            db.assert_not_called()
 
     def test_phase2_identity_comes_from_server_not_request(self):
+        from app.core import config
         from app.core.config import hosted_environment_identity
         from app.modules.devices import service as devices
-        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}, clear=True):
             app = create_app({"TESTING": True})
             client = app.test_client()
             expected = {"environment": "tst", "api_base_url": "https://api.kallah.in/tst"}
