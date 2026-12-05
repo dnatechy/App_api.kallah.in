@@ -1,3 +1,17 @@
+## 2026-12-05 — Admin permissions catalog read performance
+
+Owner approved DEV/TST correction after physical Admin showed prolonged loading.
+Permission-related directory listings batch record versions per page (maximum
+50 rows) instead of issuing one version SELECT for each row. Canonical revision
+hashes, zero-version defaults, scope filters, page size, hidden columns,
+signed mutation snapshots, plan/tenant multi-row projections and schema are
+unchanged. Existing management regression test covers 51 features across two
+pages, explicit and missing versions, exactly two version SELECTs, and equality
+with the old single-record projection. Source reviewed; targeted runtime test
+and live hosting latency are not yet verified. Existing environment CI runs
+compilation and isolation tests, not this management regression. No hosting,
+Publish, PRD, database migration, key rotation or credential change performed.
+
 ## 2026-12-05 — Owner-approved temporary shared MySQL account
 
 All three hosted sectors may temporarily use the same MySQL username/password. DB selection remains pinned by server checkout and the three database names remain distinct. The existing suffixed DB_USER/DB_PASSWORD settings still support separate accounts later without code changes. Do not add a new environment file or flag. R2 credentials and application/encryption/signing keys must remain distinct across sectors. A shared DB account is not a database-grant security boundary; separate scoped accounts are recommended when the owner is ready. Source review only; live preflight and real-device tests pending.
