@@ -1,3 +1,7 @@
+## 2026-12-05 — Owner-approved temporary shared MySQL account
+
+All three hosted sectors may temporarily use the same MySQL username/password. DB selection remains pinned by server checkout and the three database names remain distinct. The existing suffixed DB_USER/DB_PASSWORD settings still support separate accounts later without code changes. Do not add a new environment file or flag. R2 credentials and application/encryption/signing keys must remain distinct across sectors. A shared DB account is not a database-grant security boundary; separate scoped accounts are recommended when the owner is ready. Source review only; live preflight and real-device tests pending.
+
 ## 2026-12-05 — Environment API mounting
 
 Hosting_v01 routes marked activation to Dev_v01 (/dev, LD), Test_v01 (/tst, LT) or prd_v01 (/prd, LP). The process selects its DB and bucket from the private parent .env. Legacy root clients retain their previous bindings via a frozen Publish checkout. Public PRD releases accept the production bucket and legacy unmarked manifests. Environment preflight checks database identity, bucket, API identity and conflicting headers. The updated v2 test fixture includes the tenant code, branch code and registered platform read by session validation.

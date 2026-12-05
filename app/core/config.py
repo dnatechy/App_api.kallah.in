@@ -171,10 +171,10 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         if parsed_public_url.scheme != "https" or not parsed_public_url.hostname:
             raise RuntimeError("R2_PUBLIC_BASE_URL must be HTTPS")
 
-    # Prevent credential reuse between environment buckets and databases.
+    # Owner-approved temporary shared MySQL account across all three sectors.
+    # DB selection is still pinned; distinct DB grants require separate users.
+    # Only R2 and cryptographic credentials must be unique across sectors.
     unique_credentials = (
-        "DB_USER",
-        "DB_PASSWORD",
         "R2_ACCESS_KEY_ID",
         "R2_SECRET_ACCESS_KEY",
         "APP_SECRET_KEY",
@@ -188,11 +188,6 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
             continue
         other_suffix = other.upper()
         for key in unique_credentials:
-            # Temporary owner-approved shared MySQL account for DEV/TST only.
-            # PRD deployment still requires independent credentials; R2 and
-            # cryptographic secrets must remain unique in every environment.
-            if {sector, other} == {"dev", "tst"} and key in ("DB_USER", "DB_PASSWORD"):
-                continue
             candidate = (values.get(f"{key}_{other_suffix}") or "").strip()
             if candidate and candidate == selected.get(key, ""):
                 raise RuntimeError(f"Shared isolated credential is not allowed: {key}")
