@@ -404,7 +404,7 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
 
 V2_CONTRACT_VERSION = 2
 V2_SCHEMA_MIN = 7
-V2_SCHEMA_MAX = 9
+V2_SCHEMA_MAX = 10
 V2_FILTER_VERSION = 1
 V2_MAX_COMMANDS = 20
 V2_MAX_CHANGES = 50
@@ -438,7 +438,11 @@ V2_MODULE_DOMAINS = frozenset({
     "asset_ops",
     "report_def",
 })
-V2_ENABLED_DOMAINS = frozenset({"customer", "branch_settings", "work_items"}) | V2_INVENTORY_DOMAINS | V2_MODULE_DOMAINS
+V2_ENABLED_DOMAINS = frozenset({"customer", "branch_settings", "work_items"}) | V2_INVENTORY_DOMAINS
+# V2_MODULE_DOMAINS remain registered for the reviewed local codecs, but are
+# intentionally not negotiated until each API-side canonical writer and
+# snapshot projection is complete. Advertising them would let the client send
+# graphs that the server must reject with SYNC_V2_CANONICAL_PROJECTION_REQUIRED.
 V2_PAGE_DOMAINS = {
     "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
     "people": frozenset({"customer", "supplier", "staff_hr"}),
@@ -507,13 +511,44 @@ def _v2_now_ms() -> int:
 
 
 def _v2_has_schema(db) -> bool:
+    """Return true only when the complete core v2 transport contract exists.
+
+    Table-name-only checks let a partially applied/manual migration advertise
+    business writes and then fail later inside commands, changes or ACKs.
+    Keep this check limited to shared transport tables; domain tables are
+    negotiated separately by _v2_enabled_domains_for_policy.
+    """
     from sqlalchemy import inspect as sa_inspect
     insp = sa_inspect(db)
-    for table in ("ops_replica_log", "syn_replica_identity", "syn_replica_checkpoints"):
+    required = {
+        "ops_replica_log": {
+            "tenant_id", "branch_id", "record_uid", "installation_uid",
+            "local_seq", "aggregate_kind", "aggregate_uid", "actor_uid",
+            "policy_revision", "base_revision", "result_revision",
+            "result_code", "request_hash", "change_seq", "event_body",
+            "processed_ms", "record_version", "modified_at_ms",
+        },
+        "syn_replica_identity": {
+            "tenant_id", "branch_id", "record_uid", "entity_kind",
+            "entity_uid", "host_key", "server_revision", "record_version",
+            "modified_at_ms",
+        },
+        "syn_replica_checkpoints": {
+            "tenant_id", "branch_id", "record_uid", "installation_uid",
+            "stream_key", "filter_version", "epoch", "applied_seq",
+            "snapshot_uid", "confirmed_ms", "record_version", "modified_at_ms",
+        },
+    }
+    for table, expected in required.items():
         if not insp.has_table(table):
             return False
-    cols = {c["name"] for c in insp.get_columns("org_tenants")}
-    return {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(cols)
+        actual = {column["name"] for column in insp.get_columns(table)}
+        if not expected.issubset(actual):
+            return False
+    if not insp.has_table("org_tenants"):
+        return False
+    tenant_columns = {column["name"] for column in insp.get_columns("org_tenants")}
+    return {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(tenant_columns)
 
 
 def _v2_has_device_commands_table(db) -> bool:
@@ -736,7 +771,6 @@ def v2_capabilities(session: dict) -> dict:
             "filter_version": V2_FILTER_VERSION,
             "domains": domains,
             "business_writes": bool(domains and has_signing_key),
-            "canonical_graph_version": 1,
             "device_commands": bool(has_cmd and has_signing_key),
         }
 
