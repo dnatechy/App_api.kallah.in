@@ -61,7 +61,7 @@ CREATE TABLE ops_sync_operations (
 CREATE TABLE ops_sync_changes (
  tenant_id INTEGER, branch_id INTEGER, change_seq INTEGER,
  entity_type TEXT, entity_key TEXT, record_version INTEGER,
- change_kind TEXT, origin_operation_id TEXT,
+ change_kind TEXT, origin_operation_id TEXT, changed_at TEXT,
  PRIMARY KEY(branch_id, change_seq)
 );
 """
