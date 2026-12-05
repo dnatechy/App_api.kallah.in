@@ -917,7 +917,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         self.assertEqual(enrolled.status_code, 200, enrolled.json)
         ed = enrolled.json['data']
         new_device_id = ed['device_id']
-        self.assertRegex(ed['one_time_install_key'], r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertRegex(ed['one_time_install_key'], r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4})
         self.assertEqual(ed['quota'], {'used': 3, 'limit': 3})
 
         # 3. 4th device enrollment MUST fail dynamically with DEVICE_LIMIT_REACHED.
@@ -961,6 +961,1559 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         self.assertEqual(rotated.status_code, 200, rotated.json)
         self.assertRegex(rotated.json['data']['one_time_activation_key'],
                          r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+
+        # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
+        perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
+            'target_role': 'manager',
+            'target_user_id': 0,
+            'grants': {'sales.view': True},
+            'reason': 'Enable sales view for branch managers',
+        }, headers=self.base.headers)
+        self.assertEqual(perm_ok.status_code, 200, perm_ok.json)
+        self.assertEqual(perm_ok.json['data']['updated_count'], 1)
+
+        perm_list = self.client.get(
+            '/api/v1/devices/owner/permissions?role_code=manager&user_id=0',
+            headers=self.base.headers,
+        )
+        self.assertEqual(perm_list.status_code, 200, perm_list.json)
+        sales_entry = next(f for f in perm_list.json['data']['features'] if f['feature_code'] == 'sales.view')
+        self.assertTrue(sales_entry['allowed'])
+
+        perm_blocked = self.client.post('/api/v1/devices/owner/permissions', json={
+            'target_role': 'manager',
+            'grants': {'reports.diamond_only': True},
+            'reason': 'Should fail plan ceiling',
+        }, headers=self.base.headers)
+        self.assertEqual(perm_blocked.status_code, 403, perm_blocked.json)
+        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_DENIED')
+
+        # 8. Branch settings direct PUT + GET + Business Sync v2 capabilities/commands/changes/conflict/snapshot!
+        reject_printer = self.client.put('/api/v1/devices/branch-settings', json={
+            'setting_code': 'device.printer.bill',
+            'value': {'name': 'Local USB Printer'},
+        }, headers=self.base.headers)
+        self.assertEqual(reject_printer.status_code, 400, reject_printer.json)
+
+        saved_bset = self.client.put('/api/v1/devices/branch-settings', json={
+            'setting_code': 'admin.business.invoice_numbering',
+            'value': {'prefix': 'KLP', 'separator': '-', 'pad_width': 5, 'reset_yearly': True},
+        }, headers=self.base.headers)
+        self.assertEqual(saved_bset.status_code, 200, saved_bset.json)
+
+        staff_reads = self.client.get('/api/v1/devices/branch-settings', headers=self.staff_headers)
+        self.assertEqual(staff_reads.status_code, 200, staff_reads.json)
+        self.assertEqual(
+            staff_reads.json['data']['settings']['admin.business.invoice_numbering']['prefix'],
+            'KLP',
+        )
+
+        # Business Sync v2 advertises customer + branch_settings + work_items!
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.base.headers)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        self.assertIn('branch_settings', cd['domains'])
+        self.assertIn('work_items', cd['domains'])
+        epoch = cd['epoch']
+
+        scope = {
+            'installation_uid': self.inst,
+            'tenant_uid': '7',
+            'branch_uid': '11',
+            'device_uid': '21',
+            'epoch': epoch,
+        }
+        # Push a v2 branch_settings command and verify stale base_revision returns CONFLICT!
+        agg_uid = 'bset:11:admin.business.tax_defaults'
+        op1 = str(uuid4())
+        body1 = json.dumps({
+            'action': 'upsert',
+            'setting_code': 'admin.business.tax_defaults',
+            'value': {'gst_mode': 'GST_EXCLUSIVE', 'default_gst_percent': 12},
+        }, sort_keys=True, separators=(',', ':'))
+        r1 = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op1,
+                'installation_sequence': 1,
+                'aggregate_kind': 'branch_settings',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'admin.manage',
+                'policy_revision': 'rev1',
+                'command_body': body1,
+                'request_hash': hashlib.sha256(body1.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(r1.status_code, 200, r1.json)
+        self.assertEqual(r1.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        # Stale base_revision=0 on same aggregate_uid returns CONFLICT!
+        op2 = str(uuid4())
+        r2 = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op2,
+                'installation_sequence': 2,
+                'aggregate_kind': 'branch_settings',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'admin.manage',
+                'policy_revision': 'rev1',
+                'command_body': body1,
+                'request_hash': hashlib.sha256(body1.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(r2.status_code, 200, r2.json)
+        self.assertEqual(r2.json['data']['receipts'][0]['status'], 'CONFLICT')
+
+        # Staff device pulls v2 changes and sees BOTH direct & v2 branch_settings changes!
+        changes = self.client.get(
+            f'/api/v1/sync/v2/changes?installation_uid={self.staff_inst}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=general&filter_version=1&after=0&limit=50',
+            headers=self.staff_headers,
+        )
+        self.assertEqual(changes.status_code, 200, changes.json)
+        codes = [c['aggregate']['setting_code'] for c in changes.json['data']['changes'] if c['aggregate_kind'] == 'branch_settings']
+        self.assertIn('admin.business.invoice_numbering', codes)
+        self.assertIn('admin.business.tax_defaults', codes)
+
+        # Signed v2 snapshot includes branch_settings and verifies Ed25519 manifest!
+        snap = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst}&tenant_uid=7&branch_uid=11&device_uid=21&epoch={epoch}&stream=page:administration&filter_version=1',
+            headers=self.base.headers,
+        )
+        self.assertEqual(snap.status_code, 200, snap.json)
+        sd = snap.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        snap_kinds = {i['aggregate_kind'] for i in sd['items']}
+        self.assertIn('branch_settings', snap_kinds)
+        self.assertIn('work_items', snap_kinds)
+
+    def test_single_and_multiple_owner_device_policy(self):
+        from datetime import timedelta
+        from app.modules.platform_admin import management as pm
+        from app.modules.platform_admin import tables as pt
+        from app.core.errors import ApiError
+
+        # Provision a second active claimed Owner device #23 (simulating Windows Owner device #2019).
+        # Revoke fixture secondary-owner session on device 22 so device 22 is strictly Senior Employee.
+        owner2_inst = str(uuid4())
+        with self.engine.begin() as db:
+            pt.metadata.create_all(db)
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS org_modules (
+                    module_id INTEGER PRIMARY KEY, module_code TEXT NOT NULL,
+                    module_key TEXT NOT NULL, module_title TEXT NOT NULL,
+                    feature_group TEXT, group_key TEXT, icon_key TEXT,
+                    display_order INTEGER DEFAULT 1, status TEXT DEFAULT 'active'
+                )
+            """))
+            fcols = {r[1] for r in db.execute(text("PRAGMA table_info(org_features)")).all()}
+            if 'module_id' not in fcols:
+                db.execute(text("ALTER TABLE org_features ADD COLUMN module_id INTEGER"))
+            db.execute(text("""
+                INSERT OR IGNORE INTO org_modules
+                (module_id, module_code, module_key, module_title, feature_group, group_key, icon_key, display_order, status)
+                VALUES (1, 'admin', 'administration', 'Administration', 'Admin', 'BUSINESS MANAGEMENT', 'admin_panel_settings', 14, 'active')
+            """))
+            db.execute(text("UPDATE org_features SET module_id=1, feature_group='Admin'"))
+            db.execute(text("UPDATE org_plans SET status='active'"))
+            tcols = {r[1] for r in db.execute(text("PRAGMA table_info(org_tenants)")).all()}
+            for col_name, col_def in (
+                ('tenant_code', "TEXT DEFAULT 'T007'"),
+                ('business_type', "TEXT DEFAULT 'retail'"),
+                ('branch_code', "TEXT DEFAULT 'BR11'"),
+                ('branch_name', "TEXT DEFAULT 'Main Branch'"),
+                ('timezone_name', "TEXT DEFAULT 'Asia/Kolkata'"),
+                ('created_at', "TEXT DEFAULT '2020-01-01'"),
+                ('updated_at', "TEXT DEFAULT '2020-01-01'"),
+                ('sync_revision', "INTEGER DEFAULT 0"),
+            ):
+                if col_name not in tcols:
+                    db.execute(text(f"ALTER TABLE org_tenants ADD COLUMN {col_name} {col_def}"))
+            lic_id = db.execute(text("SELECT license_id FROM org_licenses WHERE branch_id=11 LIMIT 1")).scalar_one()
+            db.execute(text("UPDATE org_auth_sessions SET revoked_at='2020-01-02' WHERE session_id='sess-sec-owner'"))
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01 00:00:00' WHERE branch_id=11"))
+            db.execute(text("""
+                INSERT INTO org_devices
+                (device_id, tenant_id, branch_id, license_id, platform, device_label,
+                 status, activation_claimed_at, installation_instance_id)
+                VALUES (23, 7, 11, :lid, 'windows', 'Owner Windows PC',
+                        'active', '2020-01-01', :inst)
+            """), {"lid": lic_id, "inst": owner2_inst})
+            db.execute(text("""
+                INSERT INTO org_auth_sessions
+                (session_id, tenant_id, branch_id, user_id, device_id,
+                 revoked_at, refresh_expires_at, session_expires_at)
+                VALUES ('owner-sess-2', 7, 11, 31, 23, NULL, '2099-01-01', '2099-01-01')
+            """))
+
+        owner2_headers = {'Authorization': 'Bearer owner-2'}
+
+        orig_utc = __import__('app.modules.devices.system_sync', fromlist=['_utc'])._utc
+        def _sqlite_utc(v):
+            if isinstance(v, str):
+                return datetime.fromisoformat(v.replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+            return orig_utc(v)
+        utc_patch = patch('app.modules.devices.system_sync._utc', side_effect=_sqlite_utc)
+        utc_patch.start(); self.addCleanup(utc_patch.stop)
+
+        # 1. Default Single mode: #21 is Primary Owner; #23 is DENIED Owner actions!
+        sync2_single = self.client.get('/api/v1/devices/system-sync?app_version=1.0.0', headers=owner2_headers)
+        self.assertEqual(sync2_single.status_code, 200, sync2_single.json)
+        self.assertFalse(sync2_single.json['data']['is_owner_device'])
+        self.assertEqual(sync2_single.json['data']['owner_device_policy']['mode'], 'single')
+        self.assertEqual(sync2_single.json['data']['owner_device_policy']['authorized_owner_device_ids'], [21])
+        rev_single = sync2_single.json['data']['catalog_revision']
+
+        denied_single = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Secondary owner should fail in single mode',
+        }, headers=owner2_headers)
+        self.assertEqual(denied_single.status_code, 403, denied_single.json)
+        self.assertEqual(denied_single.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+        # 2. Platform Admin rejects adding non-Owner staff device #22 to additional_owner_device_ids!
+        with self.engine.begin() as db:
+            pol = pm.get_owner_device_policy(db, 11)
+            self.assertEqual(pol['mode'], 'single')
+            self.assertEqual(pol['primary_owner_device_id'], 21)
+            rev = pol['revision']
+            with self.assertRaises(ApiError) as cm:
+                pm.prepare_owner_device_policy(db, {
+                    'resource': 'owner-device-policy', 'operation': 'update',
+                    'target_id': '11', 'expected_revision': rev,
+                    'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [22]},
+                    'reason': 'Try authorizing non-owner staff device',
+                })
+            self.assertEqual(cm.exception.code, 'NON_OWNER_DEVICE_DENIED')
+
+            # Reject stale revision
+            with self.assertRaises(ApiError) as cm_stale:
+                pm.prepare_owner_device_policy(db, {
+                    'resource': 'owner-device-policy', 'operation': 'update',
+                    'target_id': '11', 'expected_revision': 'stale-rev',
+                    'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [23]},
+                    'reason': 'Stale revision check',
+                })
+            self.assertEqual(cm_stale.exception.code, 'STALE_REVISION')
+
+            # 3. Platform Admin switches branch to Multiple mode approving #23 alongside #21!
+            prepared = pm.prepare_owner_device_policy(db, {
+                'resource': 'owner-device-policy', 'operation': 'update',
+                'target_id': '11', 'expected_revision': rev,
+                'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [23]},
+                'reason': 'Approve Windows Owner PC #23',
+            })
+            applied = pm.execute_owner_device_policy(db, prepared, actor_label='platform_admin:test')
+            self.assertEqual(applied['record']['mode'], 'multiple')
+            self.assertEqual(applied['record']['authorized_owner_device_ids'], [21, 23])
+
+        # 4. System Sync revision advances and #23 is now authorized!
+        sync2_multi = self.client.get('/api/v1/devices/system-sync?app_version=1.0.0', headers=owner2_headers)
+        self.assertEqual(sync2_multi.status_code, 200, sync2_multi.json)
+        self.assertTrue(sync2_multi.json['data']['is_owner_device'])
+        self.assertEqual(sync2_multi.json['data']['owner_device_policy']['mode'], 'multiple')
+        self.assertEqual(sync2_multi.json['data']['owner_device_policy']['authorized_owner_device_ids'], [21, 23])
+        self.assertNotEqual(sync2_multi.json['data']['catalog_revision'], rev_single)
+
+        allowed_multi = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Approved additional owner device works',
+        }, headers=owner2_headers)
+        self.assertEqual(allowed_multi.status_code, 200, allowed_multi.json)
+
+        # 5. Platform Admin switches back to Single mode -> #23 immediately loses Owner authority!
+        with self.engine.begin() as db:
+            pol2 = pm.get_owner_device_policy(db, 11)
+            prep_back = pm.prepare_owner_device_policy(db, {
+                'resource': 'owner-device-policy', 'operation': 'update',
+                'target_id': '11', 'expected_revision': pol2['revision'],
+                'changes': {'mode': 'single', 'primary_owner_device_id': 21, 'additional_owner_device_ids': []},
+                'reason': 'Revert to single owner mode',
+            })
+            pm.execute_owner_device_policy(db, prep_back, actor_label='platform_admin:test')
+
+        denied_again = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Should be denied after removal',
+        }, headers=owner2_headers)
+        self.assertEqual(denied_again.status_code, 403, denied_again.json)
+        self.assertEqual(denied_again.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+
+class InventorySyncV2Tests(unittest.TestCase):
+    """End-to-end bi-directional Inventory Sync v2 tests (Device A -> API -> MariaDB -> Device B)."""
+
+    def setUp(self):
+        from sqlalchemy import inspect
+        self.base = fixture.CustomerWorkflowTests()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.client = self.base.client
+        self.engine = self.base.engine
+        self.inst_a = str(uuid4())
+        self.inst_b = str(uuid4())
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
+            cols = {c['name'] for c in inspect(db).get_columns('org_tenants')}
+            if 'replica_epoch' not in cols:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_epoch TEXT"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_floor_seq INTEGER DEFAULT 0"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_head_seq INTEGER DEFAULT 0"))
+            dcols = {c['name'] for c in inspect(db).get_columns('org_devices')}
+            for col, ddl in [
+                ('installation_instance_id', 'TEXT'),
+                ('platform', "TEXT DEFAULT 'android'"),
+                ('device_label', "TEXT DEFAULT 'POS Device'"),
+            ]:
+                if col not in dcols:
+                    db.execute(text(f"ALTER TABLE org_devices ADD COLUMN {col} {ddl}"))
+            lic_row = db.execute(text(
+                "SELECT license_id, plan_id FROM org_licenses WHERE branch_id=11 LIMIT 1"
+            )).mappings().one()
+            lid, pid = int(lic_row['license_id']), int(lic_row['plan_id'])
+            db.execute(text(
+                "UPDATE org_devices SET installation_instance_id=:inst, device_label='Device A' WHERE device_id=21"
+            ), {'inst': self.inst_a})
+            # Device B (staff/manager in same branch)
+            db.execute(text(
+                "INSERT OR IGNORE INTO org_users(user_id,tenant_id,email,status,locked_until) "
+                "VALUES(32,7,'staff32@test.local','active',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_user_branches(tenant_id,branch_id,user_id,role_code,status,access_from,access_until) "
+                "VALUES(7,11,32,'employee','active','2020-01-01',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform,device_label,status,activation_claimed_at,installation_instance_id) "
+                "VALUES(22,7,11,:lid,'android','Device B','active','2020-01-01',:inst)"
+            ), {'lid': lid, 'inst': self.inst_b})
+            db.execute(text(
+                "INSERT INTO org_auth_sessions(session_id,tenant_id,branch_id,user_id,device_id,revoked_at,refresh_expires_at,session_expires_at) "
+                "VALUES('sess-inv-b',7,11,32,22,NULL,'2099-01-01','2099-01-01')"
+            ))
+            # Seed canonical 3-part Inventory features for Owner (plus read grant for Employee)
+            inv_features = [
+                (8001, 'inventory.overview.open'),
+                (8002, 'inventory.products.list_products'),
+                (8003, 'inventory.products.create_product'),
+                (8004, 'inventory.products.selling_price'),
+                (8005, 'inventory.products.cost_price'),
+                (8006, 'inventory.products.product_lifecycle'),
+                (8007, 'inventory.categories_units.list_categories'),
+                (8008, 'inventory.categories_units.list_units'),
+                (8009, 'inventory.categories_units.unit_conversion'),
+                (8010, 'inventory.stock_balance.open'),
+                (8011, 'inventory.stock_balance.reserved_available_quantity'),
+                (8012, 'inventory.count_adjust.post_adjustment'),
+                (8013, 'inventory.count_adjust.concurrency_and_permission_review'),
+                (8014, 'inventory.stock_ledger.recent_movements'),
+                (8015, 'inventory.stock_ledger.record_purchase_receipt'),
+                (8016, 'inventory.stock_ledger.idempotent_posting'),
+                (8017, 'inventory.reorder_alerts.low_stock_summary'),
+            ]
+            for fid, fcode in inv_features:
+                db.execute(text(
+                    "INSERT OR IGNORE INTO org_features(feature_id,feature_code,feature_group,status,min_plan_level,is_system_owner_only) "
+                    "VALUES(:fid,:code,'Inventory','active',1,0)"
+                ), {'fid': fid, 'code': fcode})
+                db.execute(text(
+                    "INSERT OR IGNORE INTO org_plan_entitlements(plan_id,feature_id,is_enabled) VALUES(:pid,:fid,1)"
+                ), {'pid': pid, 'fid': fid})
+            # Grant Device B employee read-only inventory.overview.open (no write grants!)
+            db.execute(text(
+                "INSERT INTO org_tenant_role_permissions VALUES(7,11,32,'employee',8001,1)"
+            ))
+            # Create Hosting v2 + Inventory tables matching live MariaDB schema
+            for tbl in (
+                'inv_stock_cost_entries', 'inv_stock_reservations', 'mst_unit_conversions',
+                'inv_stock_balances', 'inv_stock_movements', 'ops_document_items',
+                'ops_documents', 'mst_branch_products', 'mst_products',
+                'mst_categories', 'mst_units',
+            ):
+                db.execute(text(f"DROP TABLE IF EXISTS {tbl}"))
+            for ddl in [
+                """CREATE TABLE IF NOT EXISTS syn_replica_identity (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, entity_kind TEXT NOT NULL,
+                    entity_uid TEXT NOT NULL, host_key TEXT,
+                    server_revision INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS syn_replica_checkpoints (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    stream_key TEXT NOT NULL, filter_version INTEGER NOT NULL,
+                    epoch TEXT NOT NULL, applied_seq INTEGER NOT NULL,
+                    snapshot_uid TEXT, confirmed_ms INTEGER,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_replica_log (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    local_seq INTEGER NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, actor_uid TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL, base_revision INTEGER NOT NULL,
+                    result_revision INTEGER, result_code TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, change_seq INTEGER,
+                    event_body TEXT, processed_ms INTEGER NOT NULL,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_revision_audit (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, rev_no INTEGER NOT NULL,
+                    actor_uid TEXT NOT NULL, device_ref TEXT NOT NULL,
+                    operation_uid TEXT NOT NULL, event_ms INTEGER NOT NULL,
+                    before_patch TEXT, after_patch TEXT,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_work_items (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, source_kind TEXT NOT NULL,
+                    source_uid TEXT NOT NULL, action_code TEXT NOT NULL,
+                    state TEXT NOT NULL, requested_by TEXT NOT NULL,
+                    assignee_uid TEXT, peer_branch_ref TEXT, previous_uid TEXT,
+                    reason TEXT, due_at_ms INTEGER, decided_by TEXT,
+                    decided_at_ms INTEGER, amount_paise INTEGER,
+                    request_key TEXT NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS mst_units (
+                    unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    unit_code TEXT NOT NULL UNIQUE, unit_name TEXT NOT NULL,
+                    unit_symbol TEXT NOT NULL, quantity_decimals INTEGER NOT NULL DEFAULT 3,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_categories (
+                    category_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category_code TEXT NOT NULL UNIQUE, category_name TEXT NOT NULL,
+                    parent_category_id INTEGER, sort_order INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_products (
+                    product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_code TEXT NOT NULL UNIQUE, barcode TEXT UNIQUE,
+                    product_name TEXT NOT NULL, description TEXT,
+                    category_id INTEGER NOT NULL, unit_id INTEGER NOT NULL,
+                    product_type TEXT NOT NULL DEFAULT 'goods',
+                    track_stock INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_branch_products (
+                    branch_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, selling_price TEXT NOT NULL DEFAULT '0.00',
+                    cost_price_paise INTEGER NOT NULL DEFAULT 0,
+                    reorder_level_milli INTEGER NOT NULL DEFAULT 0,
+                    is_available INTEGER NOT NULL DEFAULT 1,
+                    is_visible_online INTEGER NOT NULL DEFAULT 0,
+                    record_version INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (branch_id, product_id))""",
+                """CREATE TABLE IF NOT EXISTS ops_documents (
+                    document_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    doc_type TEXT NOT NULL, doc_number TEXT NOT NULL,
+                    request_key TEXT NOT NULL, doc_status TEXT NOT NULL DEFAULT 'posted',
+                    created_by_user_id INTEGER NOT NULL, document_note TEXT,
+                    posted_at TEXT, client_created_ms INTEGER)""",
+                """CREATE TABLE IF NOT EXISTS ops_document_items (
+                    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL, line_number INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, product_name_snapshot TEXT NOT NULL,
+                    unit_symbol_snapshot TEXT NOT NULL, quantity TEXT NOT NULL)""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_movements (
+                    movement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL, document_line_id INTEGER NOT NULL,
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, movement_type TEXT NOT NULL,
+                    quantity_change TEXT NOT NULL, client_note TEXT)""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_balances (
+                    branch_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, on_hand_qty TEXT NOT NULL DEFAULT '0.000',
+                    balance_version INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (branch_id, product_id))""",
+                """CREATE TABLE IF NOT EXISTS mst_unit_conversions (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    from_unit_uid TEXT NOT NULL, to_unit_uid TEXT NOT NULL,
+                    numerator INTEGER NOT NULL, denominator INTEGER NOT NULL,
+                    effective_ms INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_reservations (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    source_line_uid TEXT NOT NULL, bucket TEXT NOT NULL,
+                    qty_milli INTEGER NOT NULL, state TEXT NOT NULL,
+                    expires_ms INTEGER, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_cost_entries (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, movement_uid TEXT NOT NULL,
+                    layer_ref TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    qty_delta_milli INTEGER NOT NULL, value_delta_paise INTEGER NOT NULL,
+                    event_ms INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+            ]:
+                db.execute(text(ddl))
+
+        env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
+        env.start(); self.addCleanup(env.stop)
+        dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
+        dev_engine.start(); self.addCleanup(dev_engine.stop)
+        ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
+        ss_engine.start(); self.addCleanup(ss_engine.stop)
+        orig_auth = __import__('app.modules.auth.service', fromlist=['authenticate_access_token']).authenticate_access_token
+
+        def _fake_auth(token):
+            if token == 'inv-device-b':
+                return {
+                    'session_id': 'sess-inv-b', 'tenant_id': 7, 'branch_id': 11,
+                    'user_id': 32, 'device_id': 22, 'role_code': 'employee',
+                }
+            return orig_auth(token)
+
+        auth_patch = patch('app.modules.auth.service.authenticate_access_token', side_effect=_fake_auth)
+        auth_patch.start(); self.addCleanup(auth_patch.stop)
+        self.headers_a = self.base.headers
+        self.headers_b = {'Authorization': 'Bearer inv-device-b'}
+
+    def _push(self, scope, headers, seq, kind, uid, fn_key, body_dict, base_rev=0, actor='31', op_uid=None):
+        import hashlib
+        cmd_body = json.dumps(body_dict, sort_keys=True, separators=(',', ':'))
+        return self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op_uid or str(uuid4()),
+                'installation_sequence': seq,
+                'aggregate_kind': kind,
+                'aggregate_uid': uid,
+                'base_revision': base_rev,
+                'actor_uid': actor,
+                'function_key': fn_key,
+                'policy_revision': 'rev-inv-1',
+                'command_body': cmd_body,
+                'request_hash': hashlib.sha256(cmd_body.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=headers)
+
+    def test_bidirectional_inventory_sync_all_8_domains_conflicts_and_auth(self):
+        from app.core.device_crypto import verify_signed_envelope
+
+        # 1. Capabilities advertises all 8 inv_* domains + work_items
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        self.assertEqual(cd['schema_min'], 7)
+        self.assertEqual(cd['schema_max'], 10)
+        self.assertNotIn('canonical_graph_version', cd)
+        self.assertFalse({
+            'supplier', 'supplier_catalog', 'crm_group', 'crm_engagement',
+            'sales_document', 'order_document', 'purchase_document',
+            'return_document', 'cash_register', 'credit_obligation',
+            'expense_entry', 'staff_hr', 'branch_ops', 'asset_ops', 'report_def',
+        }.intersection(cd['domains']))
+        for dom in (
+            'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
+            'inv_stock_movement', 'inv_unit_conversion',
+            'inv_stock_reservation', 'inv_stock_cost', 'work_items',
+        ):
+            self.assertIn(dom, cd['domains'], f'Missing domain {dom}')
+        epoch = cd['epoch']
+        scope_a = {
+            'installation_uid': self.inst_a, 'tenant_uid': '7',
+            'branch_uid': '11', 'device_uid': '21', 'epoch': epoch,
+        }
+        scope_b = {
+            'installation_uid': self.inst_b, 'tenant_uid': '7',
+            'branch_uid': '11', 'device_uid': '22', 'epoch': epoch,
+        }
+
+        # 2. Device A pushes Unit (PCS & BOX), Category (Parent + Child + Cycle Rejected), Product, Branch Item
+        u_pcs, u_box = 'unit-pcs-1', 'unit-box-1'
+        c_bev, c_tea = 'cat-bev-1', 'cat-tea-1'
+        p_tea, bi_tea = 'item-tea-1', 'bi-tea-1'
+        r = self._push(scope_a, self.headers_a, 1, 'inv_unit', u_pcs,
+                       'inventory.categories_units.list_units',
+                       {'action': 'upsert', 'fields': {'unit_code': 'PCS', 'unit_name': 'Pieces', 'unit_symbol': 'pcs', 'decimal_precision': 0}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        r = self._push(scope_a, self.headers_a, 2, 'inv_unit', u_box,
+                       'inventory.categories_units.list_units',
+                       {'action': 'upsert', 'fields': {'unit_code': 'BOX', 'unit_name': 'Box', 'unit_symbol': 'box', 'decimal_precision': 0}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 3, 'inv_category', c_bev,
+                       'inventory.categories_units.list_categories',
+                       {'action': 'upsert', 'fields': {'category_code': 'BEV', 'name': 'Beverages', 'sort_order': 1}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        r = self._push(scope_a, self.headers_a, 4, 'inv_category', c_tea,
+                       'inventory.categories_units.list_categories',
+                       {'action': 'upsert', 'fields': {'category_code': 'TEA', 'name': 'Tea', 'parent_category_uid': c_bev, 'parent_category_code': 'BEV', 'sort_order': 2}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Cycle attempt: making c_bev child of c_tea MUST be REJECTED!
+        r_cyc = self._push(scope_a, self.headers_a, 5, 'inv_category', c_bev,
+                           'inventory.categories_units.list_categories',
+                           {'action': 'upsert', 'fields': {'category_code': 'BEV', 'name': 'Beverages', 'parent_category_uid': c_tea, 'sort_order': 1}},
+                           base_rev=1)
+        self.assertEqual(r_cyc.json['data']['receipts'][0]['status'], 'REJECTED', r_cyc.json)
+
+        # Product + Branch Item
+        r = self._push(scope_a, self.headers_a, 6, 'inv_product', p_tea,
+                       'inventory.products.create_product',
+                       {'action': 'upsert', 'fields': {
+                           'item_code': 'MASALA-TEA', 'item_name': 'Masala Tea',
+                           'item_type': 'PRODUCT', 'unit_uid': u_pcs, 'unit_code': 'PCS',
+                           'category_uid': c_tea, 'category_code': 'TEA', 'barcode': '8901234567890',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Duplicate barcode on another product MUST return CONFLICT
+        r_bc = self._push(scope_a, self.headers_a, 7, 'inv_product', 'item-dup-bc',
+                          'inventory.products.create_product',
+                          {'action': 'upsert', 'fields': {
+                              'item_code': 'DUP-TEA', 'item_name': 'Dup Tea',
+                              'item_type': 'PRODUCT', 'unit_uid': u_pcs, 'unit_code': 'PCS',
+                              'barcode': '8901234567890',
+                          }})
+        self.assertEqual(r_bc.json['data']['receipts'][0]['status'], 'CONFLICT', r_bc.json)
+
+        r = self._push(scope_a, self.headers_a, 8, 'inv_branch_item', bi_tea,
+                       'inventory.products.selling_price',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                           'selling_price_paise': 2550, 'cost_price_paise': 1200,
+                           'reorder_level_milli': 5000, 'is_available': 1,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        # 3. Stock Movements: OPENING (one-time), duplicate OPENING -> CONFLICT, ADJUSTMENT with expected_balance_milli
+        mv_open = 'mv-open-1'
+        r = self._push(scope_a, self.headers_a, 9, 'inv_stock_movement', mv_open,
+                       'inventory.count_adjust.post_adjustment',
+                       {'action': 'post', 'fields': {
+                           'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                           'reason': 'OPENING', 'qty_delta_milli': 10000,
+                           'movement_at_ms': 1700000001000, 'notes': 'Initial stock',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Second OPENING on same product -> CONFLICT
+        r_dup_open = self._push(scope_a, self.headers_a, 10, 'inv_stock_movement', 'mv-open-2',
+                                'inventory.count_adjust.post_adjustment',
+                                {'action': 'post', 'fields': {
+                                    'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                                    'reason': 'OPENING', 'qty_delta_milli': 5000,
+                                    'movement_at_ms': 1700000002000,
+                                }})
+        self.assertEqual(r_dup_open.json['data']['receipts'][0]['status'], 'CONFLICT', r_dup_open.json)
+        # Stale expected_balance_milli (expects 5000 when actual is 10000) -> CONFLICT
+        r_stale = self._push(scope_a, self.headers_a, 11, 'inv_stock_movement', 'mv-adj-stale',
+                             'inventory.count_adjust.post_adjustment',
+                             {'action': 'post', 'fields': {
+                                 'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                                 'reason': 'ADJUSTMENT', 'qty_delta_milli': -2000,
+                                 'expected_balance_milli': 5000,
+                                 'movement_at_ms': 1700000003000, 'notes': 'Stale count',
+                             }})
+        self.assertEqual(r_stale.json['data']['receipts'][0]['status'], 'CONFLICT', r_stale.json)
+        # Valid expected_balance_milli (10000 -> 8000) -> APPLIED
+        r_adj = self._push(scope_a, self.headers_a, 12, 'inv_stock_movement', 'mv-adj-ok',
+                           'inventory.count_adjust.post_adjustment',
+                           {'action': 'post', 'fields': {
+                               'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                               'reason': 'ADJUSTMENT', 'qty_delta_milli': -2000,
+                               'expected_balance_milli': 10000,
+                               'movement_at_ms': 1700000004000, 'notes': 'Damaged 2 pcs',
+                           }})
+        self.assertEqual(r_adj.json['data']['receipts'][0]['status'], 'APPLIED', r_adj.json)
+
+        # 4. Unit Conversion, Stock Reservation, Stock Cost Entry
+        r = self._push(scope_a, self.headers_a, 13, 'inv_unit_conversion', 'conv-box-pcs',
+                       'inventory.categories_units.unit_conversion',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'from_unit_uid': u_box, 'to_unit_uid': u_pcs,
+                           'numerator': 12, 'denominator': 1, 'effective_ms': 1700000005000,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 14, 'inv_stock_reservation', 'res-hold-1',
+                       'inventory.stock_balance.reserved_available_quantity',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'source_line_uid': 'order-line-1',
+                           'bucket': 'ORDER_HOLD', 'qty_milli': 3000, 'state': 'ACTIVE',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 15, 'inv_stock_cost', 'cost-open-1',
+                       'inventory.products.cost_price',
+                       {'action': 'post', 'fields': {
+                           'movement_uid': mv_open, 'layer_ref': 'OPEN:1',
+                           'item_uid': p_tea, 'qty_delta_milli': 10000,
+                           'value_delta_paise': 12000, 'event_ms': 1700000001000,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        # Verify Hosting inv_stock_balances updated to 8.000
+        with self.engine.begin() as db:
+            bal = db.execute(text(
+                "SELECT on_hand_qty FROM inv_stock_balances WHERE branch_id=11"
+            )).scalar_one()
+            self.assertEqual(str(bal), '8.000')
+
+        # 5. Unauthorized staff write on Device B MUST be REJECTED!
+        r_denied = self._push(scope_b, self.headers_b, 1, 'inv_product', 'item-unauth',
+                              'inventory.products.create_product',
+                              {'action': 'upsert', 'fields': {
+                                  'item_code': 'UNAUTH', 'item_name': 'Unauth',
+                                  'unit_uid': u_pcs, 'unit_code': 'PCS',
+                              }}, actor='32')
+        self.assertEqual(r_denied.status_code, 200, r_denied.json)
+        self.assertEqual(r_denied.json['data']['receipts'][0]['status'], 'REJECTED', r_denied.json)
+
+        # 6. Device B pulls ordered page:inventory stream and sees all 8 Inventory domains
+        qs_b = f"installation_uid={self.inst_b}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=page:inventory&filter_version=1&after=0&limit=50"
+        ch_b = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
+        self.assertEqual(ch_b.status_code, 200, ch_b.json)
+        ch_list = ch_b.json['data']['changes']
+        kinds_seen = [c['aggregate_kind'] for c in ch_list]
+        for expected_kind in (
+            'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
+            'inv_stock_movement', 'inv_unit_conversion',
+            'inv_stock_reservation', 'inv_stock_cost',
+        ):
+            self.assertIn(expected_kind, kinds_seen)
+        last_seq = ch_list[-1]['sequence']
+
+        # Device B acknowledges checkpoint
+        ack_b = self.client.post('/api/v1/sync/v2/checkpoints', json={
+            **scope_b, 'stream': 'page:inventory', 'filter_version': 1, 'applied_seq': last_seq,
+        }, headers=self.headers_b)
+        self.assertEqual(ack_b.status_code, 200, ack_b.json)
+
+        # 7. Device B downloads signed v2 snapshot in topological order and verifies Ed25519 signature
+        snap_b = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst_b}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=page:inventory&filter_version=1',
+            headers=self.headers_b,
+        )
+        self.assertEqual(snap_b.status_code, 200, snap_b.json)
+        sd = snap_b.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        snap_kinds = [i['aggregate_kind'] for i in sd['items']]
+        self.assertLess(snap_kinds.index('inv_unit'), snap_kinds.index('inv_product'))
+        self.assertLess(snap_kinds.index('inv_category'), snap_kinds.index('inv_product'))
+        self.assertLess(snap_kinds.index('inv_product'), snap_kinds.index('inv_branch_item'))
+        self.assertLess(snap_kinds.index('inv_branch_item'), snap_kinds.index('inv_stock_movement'))
+        mv_snap = next(i for i in sd['items'] if i['aggregate_uid'] == mv_open)
+        self.assertEqual(mv_snap['aggregate']['movement_at_ms'], 1700000001000)
+
+        # 8. Locking/revoking Device B immediately blocks sync with 403!
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_devices SET status='disabled' WHERE device_id=22"))
+        locked_resp = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
+        self.assertEqual(locked_resp.status_code, 403, locked_resp.json)
+
+)
+        self.assertEqual(ed['quota'], {'used': 3, 'limit': 3})
+
+        # 3. 4th device enrollment MUST fail dynamically with DEVICE_LIMIT_REACHED.
+        overflow = self.client.post('/api/v1/devices/owner/enroll', json={
+            'device_label': 'Counter 4 Overflow',
+            'platform': 'android',
+            'staff_user_id': 32,
+            'role_code': 'employee',
+            'reason': 'Exceeds plan limit',
+        }, headers=self.base.headers)
+        self.assertEqual(overflow.status_code, 403, overflow.json)
+        self.assertEqual(overflow.json['error']['code'], 'DEVICE_LIMIT_REACHED')
+
+        # 4. Reassign newly enrolled device; protect primary Owner device (21).
+        reassigned = self.client.post(f'/api/v1/devices/owner/{new_device_id}/assign', json={
+            'staff_user_id': 32,
+            'role_code': 'manager',
+            'device_label': 'Counter 3 Manager Tablet',
+            'reason': 'Promoted to manager',
+        }, headers=self.base.headers)
+        self.assertEqual(reassigned.status_code, 200, reassigned.json)
+        self.assertEqual(reassigned.json['data']['role_code'], 'manager')
+
+        protect_owner = self.client.post('/api/v1/devices/owner/21/revoke', json={
+            'reason': 'Cannot revoke primary owner device',
+        }, headers=self.base.headers)
+        self.assertEqual(protect_owner.status_code, 409, protect_owner.json)
+        self.assertEqual(protect_owner.json['error']['code'], 'OWNER_DEVICE_PROTECTED')
+
+        # 5. Revoke test device (new_device_id) cleanly (leaving active emulators/devices untouched).
+        revoked = self.client.post(f'/api/v1/devices/owner/{new_device_id}/revoke', json={
+            'reason': 'Test device decommissioned',
+        }, headers=self.base.headers)
+        self.assertEqual(revoked.status_code, 200, revoked.json)
+        self.assertEqual(revoked.json['data']['status'], 'revoked')
+
+        # 6. License key rotation returns one-time key.
+        rotated = self.client.post('/api/v1/devices/owner/license-rotate', json={
+            'reason': 'Scheduled quarterly rotation',
+        }, headers=self.base.headers)
+        self.assertEqual(rotated.status_code, 200, rotated.json)
+        self.assertRegex(rotated.json['data']['one_time_activation_key'],
+                         r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4})
+
+        # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
+        perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
+            'target_role': 'manager',
+            'target_user_id': 0,
+            'grants': {'sales.view': True},
+            'reason': 'Enable sales view for branch managers',
+        }, headers=self.base.headers)
+        self.assertEqual(perm_ok.status_code, 200, perm_ok.json)
+        self.assertEqual(perm_ok.json['data']['updated_count'], 1)
+
+        perm_list = self.client.get(
+            '/api/v1/devices/owner/permissions?role_code=manager&user_id=0',
+            headers=self.base.headers,
+        )
+        self.assertEqual(perm_list.status_code, 200, perm_list.json)
+        sales_entry = next(f for f in perm_list.json['data']['features'] if f['feature_code'] == 'sales.view')
+        self.assertTrue(sales_entry['allowed'])
+
+        perm_blocked = self.client.post('/api/v1/devices/owner/permissions', json={
+            'target_role': 'manager',
+            'grants': {'reports.diamond_only': True},
+            'reason': 'Should fail plan ceiling',
+        }, headers=self.base.headers)
+        self.assertEqual(perm_blocked.status_code, 403, perm_blocked.json)
+        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_DENIED')
+
+        # 8. Branch settings direct PUT + GET + Business Sync v2 capabilities/commands/changes/conflict/snapshot!
+        reject_printer = self.client.put('/api/v1/devices/branch-settings', json={
+            'setting_code': 'device.printer.bill',
+            'value': {'name': 'Local USB Printer'},
+        }, headers=self.base.headers)
+        self.assertEqual(reject_printer.status_code, 400, reject_printer.json)
+
+        saved_bset = self.client.put('/api/v1/devices/branch-settings', json={
+            'setting_code': 'admin.business.invoice_numbering',
+            'value': {'prefix': 'KLP', 'separator': '-', 'pad_width': 5, 'reset_yearly': True},
+        }, headers=self.base.headers)
+        self.assertEqual(saved_bset.status_code, 200, saved_bset.json)
+
+        staff_reads = self.client.get('/api/v1/devices/branch-settings', headers=self.staff_headers)
+        self.assertEqual(staff_reads.status_code, 200, staff_reads.json)
+        self.assertEqual(
+            staff_reads.json['data']['settings']['admin.business.invoice_numbering']['prefix'],
+            'KLP',
+        )
+
+        # Business Sync v2 advertises customer + branch_settings + work_items!
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.base.headers)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        self.assertIn('branch_settings', cd['domains'])
+        self.assertIn('work_items', cd['domains'])
+        epoch = cd['epoch']
+
+        scope = {
+            'installation_uid': self.inst,
+            'tenant_uid': '7',
+            'branch_uid': '11',
+            'device_uid': '21',
+            'epoch': epoch,
+        }
+        # Push a v2 branch_settings command and verify stale base_revision returns CONFLICT!
+        agg_uid = 'bset:11:admin.business.tax_defaults'
+        op1 = str(uuid4())
+        body1 = json.dumps({
+            'action': 'upsert',
+            'setting_code': 'admin.business.tax_defaults',
+            'value': {'gst_mode': 'GST_EXCLUSIVE', 'default_gst_percent': 12},
+        }, sort_keys=True, separators=(',', ':'))
+        r1 = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op1,
+                'installation_sequence': 1,
+                'aggregate_kind': 'branch_settings',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'admin.manage',
+                'policy_revision': 'rev1',
+                'command_body': body1,
+                'request_hash': hashlib.sha256(body1.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(r1.status_code, 200, r1.json)
+        self.assertEqual(r1.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        # Stale base_revision=0 on same aggregate_uid returns CONFLICT!
+        op2 = str(uuid4())
+        r2 = self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op2,
+                'installation_sequence': 2,
+                'aggregate_kind': 'branch_settings',
+                'aggregate_uid': agg_uid,
+                'base_revision': 0,
+                'actor_uid': '31',
+                'function_key': 'admin.manage',
+                'policy_revision': 'rev1',
+                'command_body': body1,
+                'request_hash': hashlib.sha256(body1.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=self.base.headers)
+        self.assertEqual(r2.status_code, 200, r2.json)
+        self.assertEqual(r2.json['data']['receipts'][0]['status'], 'CONFLICT')
+
+        # Staff device pulls v2 changes and sees BOTH direct & v2 branch_settings changes!
+        changes = self.client.get(
+            f'/api/v1/sync/v2/changes?installation_uid={self.staff_inst}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=general&filter_version=1&after=0&limit=50',
+            headers=self.staff_headers,
+        )
+        self.assertEqual(changes.status_code, 200, changes.json)
+        codes = [c['aggregate']['setting_code'] for c in changes.json['data']['changes'] if c['aggregate_kind'] == 'branch_settings']
+        self.assertIn('admin.business.invoice_numbering', codes)
+        self.assertIn('admin.business.tax_defaults', codes)
+
+        # Signed v2 snapshot includes branch_settings and verifies Ed25519 manifest!
+        snap = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst}&tenant_uid=7&branch_uid=11&device_uid=21&epoch={epoch}&stream=page:administration&filter_version=1',
+            headers=self.base.headers,
+        )
+        self.assertEqual(snap.status_code, 200, snap.json)
+        sd = snap.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        snap_kinds = {i['aggregate_kind'] for i in sd['items']}
+        self.assertIn('branch_settings', snap_kinds)
+        self.assertIn('work_items', snap_kinds)
+
+    def test_single_and_multiple_owner_device_policy(self):
+        from datetime import timedelta
+        from app.modules.platform_admin import management as pm
+        from app.modules.platform_admin import tables as pt
+        from app.core.errors import ApiError
+
+        # Provision a second active claimed Owner device #23 (simulating Windows Owner device #2019).
+        # Revoke fixture secondary-owner session on device 22 so device 22 is strictly Senior Employee.
+        owner2_inst = str(uuid4())
+        with self.engine.begin() as db:
+            pt.metadata.create_all(db)
+            db.execute(text("""
+                CREATE TABLE IF NOT EXISTS org_modules (
+                    module_id INTEGER PRIMARY KEY, module_code TEXT NOT NULL,
+                    module_key TEXT NOT NULL, module_title TEXT NOT NULL,
+                    feature_group TEXT, group_key TEXT, icon_key TEXT,
+                    display_order INTEGER DEFAULT 1, status TEXT DEFAULT 'active'
+                )
+            """))
+            fcols = {r[1] for r in db.execute(text("PRAGMA table_info(org_features)")).all()}
+            if 'module_id' not in fcols:
+                db.execute(text("ALTER TABLE org_features ADD COLUMN module_id INTEGER"))
+            db.execute(text("""
+                INSERT OR IGNORE INTO org_modules
+                (module_id, module_code, module_key, module_title, feature_group, group_key, icon_key, display_order, status)
+                VALUES (1, 'admin', 'administration', 'Administration', 'Admin', 'BUSINESS MANAGEMENT', 'admin_panel_settings', 14, 'active')
+            """))
+            db.execute(text("UPDATE org_features SET module_id=1, feature_group='Admin'"))
+            db.execute(text("UPDATE org_plans SET status='active'"))
+            tcols = {r[1] for r in db.execute(text("PRAGMA table_info(org_tenants)")).all()}
+            for col_name, col_def in (
+                ('tenant_code', "TEXT DEFAULT 'T007'"),
+                ('business_type', "TEXT DEFAULT 'retail'"),
+                ('branch_code', "TEXT DEFAULT 'BR11'"),
+                ('branch_name', "TEXT DEFAULT 'Main Branch'"),
+                ('timezone_name', "TEXT DEFAULT 'Asia/Kolkata'"),
+                ('created_at', "TEXT DEFAULT '2020-01-01'"),
+                ('updated_at', "TEXT DEFAULT '2020-01-01'"),
+                ('sync_revision', "INTEGER DEFAULT 0"),
+            ):
+                if col_name not in tcols:
+                    db.execute(text(f"ALTER TABLE org_tenants ADD COLUMN {col_name} {col_def}"))
+            lic_id = db.execute(text("SELECT license_id FROM org_licenses WHERE branch_id=11 LIMIT 1")).scalar_one()
+            db.execute(text("UPDATE org_auth_sessions SET revoked_at='2020-01-02' WHERE session_id='sess-sec-owner'"))
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01 00:00:00' WHERE branch_id=11"))
+            db.execute(text("""
+                INSERT INTO org_devices
+                (device_id, tenant_id, branch_id, license_id, platform, device_label,
+                 status, activation_claimed_at, installation_instance_id)
+                VALUES (23, 7, 11, :lid, 'windows', 'Owner Windows PC',
+                        'active', '2020-01-01', :inst)
+            """), {"lid": lic_id, "inst": owner2_inst})
+            db.execute(text("""
+                INSERT INTO org_auth_sessions
+                (session_id, tenant_id, branch_id, user_id, device_id,
+                 revoked_at, refresh_expires_at, session_expires_at)
+                VALUES ('owner-sess-2', 7, 11, 31, 23, NULL, '2099-01-01', '2099-01-01')
+            """))
+
+        owner2_headers = {'Authorization': 'Bearer owner-2'}
+
+        orig_utc = __import__('app.modules.devices.system_sync', fromlist=['_utc'])._utc
+        def _sqlite_utc(v):
+            if isinstance(v, str):
+                return datetime.fromisoformat(v.replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+            return orig_utc(v)
+        utc_patch = patch('app.modules.devices.system_sync._utc', side_effect=_sqlite_utc)
+        utc_patch.start(); self.addCleanup(utc_patch.stop)
+
+        # 1. Default Single mode: #21 is Primary Owner; #23 is DENIED Owner actions!
+        sync2_single = self.client.get('/api/v1/devices/system-sync?app_version=1.0.0', headers=owner2_headers)
+        self.assertEqual(sync2_single.status_code, 200, sync2_single.json)
+        self.assertFalse(sync2_single.json['data']['is_owner_device'])
+        self.assertEqual(sync2_single.json['data']['owner_device_policy']['mode'], 'single')
+        self.assertEqual(sync2_single.json['data']['owner_device_policy']['authorized_owner_device_ids'], [21])
+        rev_single = sync2_single.json['data']['catalog_revision']
+
+        denied_single = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Secondary owner should fail in single mode',
+        }, headers=owner2_headers)
+        self.assertEqual(denied_single.status_code, 403, denied_single.json)
+        self.assertEqual(denied_single.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+        # 2. Platform Admin rejects adding non-Owner staff device #22 to additional_owner_device_ids!
+        with self.engine.begin() as db:
+            pol = pm.get_owner_device_policy(db, 11)
+            self.assertEqual(pol['mode'], 'single')
+            self.assertEqual(pol['primary_owner_device_id'], 21)
+            rev = pol['revision']
+            with self.assertRaises(ApiError) as cm:
+                pm.prepare_owner_device_policy(db, {
+                    'resource': 'owner-device-policy', 'operation': 'update',
+                    'target_id': '11', 'expected_revision': rev,
+                    'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [22]},
+                    'reason': 'Try authorizing non-owner staff device',
+                })
+            self.assertEqual(cm.exception.code, 'NON_OWNER_DEVICE_DENIED')
+
+            # Reject stale revision
+            with self.assertRaises(ApiError) as cm_stale:
+                pm.prepare_owner_device_policy(db, {
+                    'resource': 'owner-device-policy', 'operation': 'update',
+                    'target_id': '11', 'expected_revision': 'stale-rev',
+                    'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [23]},
+                    'reason': 'Stale revision check',
+                })
+            self.assertEqual(cm_stale.exception.code, 'STALE_REVISION')
+
+            # 3. Platform Admin switches branch to Multiple mode approving #23 alongside #21!
+            prepared = pm.prepare_owner_device_policy(db, {
+                'resource': 'owner-device-policy', 'operation': 'update',
+                'target_id': '11', 'expected_revision': rev,
+                'changes': {'mode': 'multiple', 'primary_owner_device_id': 21, 'additional_owner_device_ids': [23]},
+                'reason': 'Approve Windows Owner PC #23',
+            })
+            applied = pm.execute_owner_device_policy(db, prepared, actor_label='platform_admin:test')
+            self.assertEqual(applied['record']['mode'], 'multiple')
+            self.assertEqual(applied['record']['authorized_owner_device_ids'], [21, 23])
+
+        # 4. System Sync revision advances and #23 is now authorized!
+        sync2_multi = self.client.get('/api/v1/devices/system-sync?app_version=1.0.0', headers=owner2_headers)
+        self.assertEqual(sync2_multi.status_code, 200, sync2_multi.json)
+        self.assertTrue(sync2_multi.json['data']['is_owner_device'])
+        self.assertEqual(sync2_multi.json['data']['owner_device_policy']['mode'], 'multiple')
+        self.assertEqual(sync2_multi.json['data']['owner_device_policy']['authorized_owner_device_ids'], [21, 23])
+        self.assertNotEqual(sync2_multi.json['data']['catalog_revision'], rev_single)
+
+        allowed_multi = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Approved additional owner device works',
+        }, headers=owner2_headers)
+        self.assertEqual(allowed_multi.status_code, 200, allowed_multi.json)
+
+        # 5. Platform Admin switches back to Single mode -> #23 immediately loses Owner authority!
+        with self.engine.begin() as db:
+            pol2 = pm.get_owner_device_policy(db, 11)
+            prep_back = pm.prepare_owner_device_policy(db, {
+                'resource': 'owner-device-policy', 'operation': 'update',
+                'target_id': '11', 'expected_revision': pol2['revision'],
+                'changes': {'mode': 'single', 'primary_owner_device_id': 21, 'additional_owner_device_ids': []},
+                'reason': 'Revert to single owner mode',
+            })
+            pm.execute_owner_device_policy(db, prep_back, actor_label='platform_admin:test')
+
+        denied_again = self.client.post('/api/v1/devices/owner/work-items', json={
+            'source_kind': 'CATALOG_CHANGE', 'source_uid': 'reports.view',
+            'action_code': 'REQUEST_CATALOG_CHANGE', 'reason': 'Should be denied after removal',
+        }, headers=owner2_headers)
+        self.assertEqual(denied_again.status_code, 403, denied_again.json)
+        self.assertEqual(denied_again.json['error']['code'], 'OWNER_DEVICE_REQUIRED')
+
+
+class InventorySyncV2Tests(unittest.TestCase):
+    """End-to-end bi-directional Inventory Sync v2 tests (Device A -> API -> MariaDB -> Device B)."""
+
+    def setUp(self):
+        from sqlalchemy import inspect
+        self.base = fixture.CustomerWorkflowTests()
+        self.base.setUp()
+        self.addCleanup(self.base.tearDown)
+        self.client = self.base.client
+        self.engine = self.base.engine
+        self.inst_a = str(uuid4())
+        self.inst_b = str(uuid4())
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
+            cols = {c['name'] for c in inspect(db).get_columns('org_tenants')}
+            if 'replica_epoch' not in cols:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_epoch TEXT"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_floor_seq INTEGER DEFAULT 0"))
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_head_seq INTEGER DEFAULT 0"))
+            dcols = {c['name'] for c in inspect(db).get_columns('org_devices')}
+            for col, ddl in [
+                ('installation_instance_id', 'TEXT'),
+                ('platform', "TEXT DEFAULT 'android'"),
+                ('device_label', "TEXT DEFAULT 'POS Device'"),
+            ]:
+                if col not in dcols:
+                    db.execute(text(f"ALTER TABLE org_devices ADD COLUMN {col} {ddl}"))
+            lic_row = db.execute(text(
+                "SELECT license_id, plan_id FROM org_licenses WHERE branch_id=11 LIMIT 1"
+            )).mappings().one()
+            lid, pid = int(lic_row['license_id']), int(lic_row['plan_id'])
+            db.execute(text(
+                "UPDATE org_devices SET installation_instance_id=:inst, device_label='Device A' WHERE device_id=21"
+            ), {'inst': self.inst_a})
+            # Device B (staff/manager in same branch)
+            db.execute(text(
+                "INSERT OR IGNORE INTO org_users(user_id,tenant_id,email,status,locked_until) "
+                "VALUES(32,7,'staff32@test.local','active',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_user_branches(tenant_id,branch_id,user_id,role_code,status,access_from,access_until) "
+                "VALUES(7,11,32,'employee','active','2020-01-01',NULL)"
+            ))
+            db.execute(text(
+                "INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform,device_label,status,activation_claimed_at,installation_instance_id) "
+                "VALUES(22,7,11,:lid,'android','Device B','active','2020-01-01',:inst)"
+            ), {'lid': lid, 'inst': self.inst_b})
+            db.execute(text(
+                "INSERT INTO org_auth_sessions(session_id,tenant_id,branch_id,user_id,device_id,revoked_at,refresh_expires_at,session_expires_at) "
+                "VALUES('sess-inv-b',7,11,32,22,NULL,'2099-01-01','2099-01-01')"
+            ))
+            # Seed canonical 3-part Inventory features for Owner (plus read grant for Employee)
+            inv_features = [
+                (8001, 'inventory.overview.open'),
+                (8002, 'inventory.products.list_products'),
+                (8003, 'inventory.products.create_product'),
+                (8004, 'inventory.products.selling_price'),
+                (8005, 'inventory.products.cost_price'),
+                (8006, 'inventory.products.product_lifecycle'),
+                (8007, 'inventory.categories_units.list_categories'),
+                (8008, 'inventory.categories_units.list_units'),
+                (8009, 'inventory.categories_units.unit_conversion'),
+                (8010, 'inventory.stock_balance.open'),
+                (8011, 'inventory.stock_balance.reserved_available_quantity'),
+                (8012, 'inventory.count_adjust.post_adjustment'),
+                (8013, 'inventory.count_adjust.concurrency_and_permission_review'),
+                (8014, 'inventory.stock_ledger.recent_movements'),
+                (8015, 'inventory.stock_ledger.record_purchase_receipt'),
+                (8016, 'inventory.stock_ledger.idempotent_posting'),
+                (8017, 'inventory.reorder_alerts.low_stock_summary'),
+            ]
+            for fid, fcode in inv_features:
+                db.execute(text(
+                    "INSERT OR IGNORE INTO org_features(feature_id,feature_code,feature_group,status,min_plan_level,is_system_owner_only) "
+                    "VALUES(:fid,:code,'Inventory','active',1,0)"
+                ), {'fid': fid, 'code': fcode})
+                db.execute(text(
+                    "INSERT OR IGNORE INTO org_plan_entitlements(plan_id,feature_id,is_enabled) VALUES(:pid,:fid,1)"
+                ), {'pid': pid, 'fid': fid})
+            # Grant Device B employee read-only inventory.overview.open (no write grants!)
+            db.execute(text(
+                "INSERT INTO org_tenant_role_permissions VALUES(7,11,32,'employee',8001,1)"
+            ))
+            # Create Hosting v2 + Inventory tables matching live MariaDB schema
+            for tbl in (
+                'inv_stock_cost_entries', 'inv_stock_reservations', 'mst_unit_conversions',
+                'inv_stock_balances', 'inv_stock_movements', 'ops_document_items',
+                'ops_documents', 'mst_branch_products', 'mst_products',
+                'mst_categories', 'mst_units',
+            ):
+                db.execute(text(f"DROP TABLE IF EXISTS {tbl}"))
+            for ddl in [
+                """CREATE TABLE IF NOT EXISTS syn_replica_identity (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, entity_kind TEXT NOT NULL,
+                    entity_uid TEXT NOT NULL, host_key TEXT,
+                    server_revision INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS syn_replica_checkpoints (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    stream_key TEXT NOT NULL, filter_version INTEGER NOT NULL,
+                    epoch TEXT NOT NULL, applied_seq INTEGER NOT NULL,
+                    snapshot_uid TEXT, confirmed_ms INTEGER,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_replica_log (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, installation_uid TEXT NOT NULL,
+                    local_seq INTEGER NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, actor_uid TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL, base_revision INTEGER NOT NULL,
+                    result_revision INTEGER, result_code TEXT NOT NULL,
+                    request_hash TEXT NOT NULL, change_seq INTEGER,
+                    event_body TEXT, processed_ms INTEGER NOT NULL,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    deleted_at_ms INTEGER, PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_revision_audit (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, aggregate_kind TEXT NOT NULL,
+                    aggregate_uid TEXT NOT NULL, rev_no INTEGER NOT NULL,
+                    actor_uid TEXT NOT NULL, device_ref TEXT NOT NULL,
+                    operation_uid TEXT NOT NULL, event_ms INTEGER NOT NULL,
+                    before_patch TEXT, after_patch TEXT,
+                    record_version INTEGER DEFAULT 1, modified_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS ops_work_items (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, source_kind TEXT NOT NULL,
+                    source_uid TEXT NOT NULL, action_code TEXT NOT NULL,
+                    state TEXT NOT NULL, requested_by TEXT NOT NULL,
+                    assignee_uid TEXT, peer_branch_ref TEXT, previous_uid TEXT,
+                    reason TEXT, due_at_ms INTEGER, decided_by TEXT,
+                    decided_at_ms INTEGER, amount_paise INTEGER,
+                    request_key TEXT NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS mst_units (
+                    unit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    unit_code TEXT NOT NULL UNIQUE, unit_name TEXT NOT NULL,
+                    unit_symbol TEXT NOT NULL, quantity_decimals INTEGER NOT NULL DEFAULT 3,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_categories (
+                    category_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    category_code TEXT NOT NULL UNIQUE, category_name TEXT NOT NULL,
+                    parent_category_id INTEGER, sort_order INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_products (
+                    product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    product_code TEXT NOT NULL UNIQUE, barcode TEXT UNIQUE,
+                    product_name TEXT NOT NULL, description TEXT,
+                    category_id INTEGER NOT NULL, unit_id INTEGER NOT NULL,
+                    product_type TEXT NOT NULL DEFAULT 'goods',
+                    track_stock INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active')""",
+                """CREATE TABLE IF NOT EXISTS mst_branch_products (
+                    branch_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, selling_price TEXT NOT NULL DEFAULT '0.00',
+                    cost_price_paise INTEGER NOT NULL DEFAULT 0,
+                    reorder_level_milli INTEGER NOT NULL DEFAULT 0,
+                    is_available INTEGER NOT NULL DEFAULT 1,
+                    is_visible_online INTEGER NOT NULL DEFAULT 0,
+                    record_version INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (branch_id, product_id))""",
+                """CREATE TABLE IF NOT EXISTS ops_documents (
+                    document_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    doc_type TEXT NOT NULL, doc_number TEXT NOT NULL,
+                    request_key TEXT NOT NULL, doc_status TEXT NOT NULL DEFAULT 'posted',
+                    created_by_user_id INTEGER NOT NULL, document_note TEXT,
+                    posted_at TEXT, client_created_ms INTEGER)""",
+                """CREATE TABLE IF NOT EXISTS ops_document_items (
+                    line_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL, line_number INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, product_name_snapshot TEXT NOT NULL,
+                    unit_symbol_snapshot TEXT NOT NULL, quantity TEXT NOT NULL)""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_movements (
+                    movement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL, document_line_id INTEGER NOT NULL,
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, movement_type TEXT NOT NULL,
+                    quantity_change TEXT NOT NULL, client_note TEXT)""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_balances (
+                    branch_id INTEGER NOT NULL, tenant_id INTEGER NOT NULL,
+                    product_id INTEGER NOT NULL, on_hand_qty TEXT NOT NULL DEFAULT '0.000',
+                    balance_version INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (branch_id, product_id))""",
+                """CREATE TABLE IF NOT EXISTS mst_unit_conversions (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    from_unit_uid TEXT NOT NULL, to_unit_uid TEXT NOT NULL,
+                    numerator INTEGER NOT NULL, denominator INTEGER NOT NULL,
+                    effective_ms INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_reservations (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    source_line_uid TEXT NOT NULL, bucket TEXT NOT NULL,
+                    qty_milli INTEGER NOT NULL, state TEXT NOT NULL,
+                    expires_ms INTEGER, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+                """CREATE TABLE IF NOT EXISTS inv_stock_cost_entries (
+                    tenant_id INTEGER NOT NULL, branch_id INTEGER NOT NULL,
+                    record_uid TEXT NOT NULL, movement_uid TEXT NOT NULL,
+                    layer_ref TEXT NOT NULL, item_uid TEXT NOT NULL,
+                    qty_delta_milli INTEGER NOT NULL, value_delta_paise INTEGER NOT NULL,
+                    event_ms INTEGER NOT NULL, record_version INTEGER DEFAULT 1,
+                    modified_at_ms INTEGER NOT NULL, deleted_at_ms INTEGER,
+                    PRIMARY KEY (branch_id, record_uid))""",
+            ]:
+                db.execute(text(ddl))
+
+        env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
+        env.start(); self.addCleanup(env.stop)
+        dev_engine = patch('app.modules.devices.service.get_engine', return_value=self.engine)
+        dev_engine.start(); self.addCleanup(dev_engine.stop)
+        ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
+        ss_engine.start(); self.addCleanup(ss_engine.stop)
+        orig_auth = __import__('app.modules.auth.service', fromlist=['authenticate_access_token']).authenticate_access_token
+
+        def _fake_auth(token):
+            if token == 'inv-device-b':
+                return {
+                    'session_id': 'sess-inv-b', 'tenant_id': 7, 'branch_id': 11,
+                    'user_id': 32, 'device_id': 22, 'role_code': 'employee',
+                }
+            return orig_auth(token)
+
+        auth_patch = patch('app.modules.auth.service.authenticate_access_token', side_effect=_fake_auth)
+        auth_patch.start(); self.addCleanup(auth_patch.stop)
+        self.headers_a = self.base.headers
+        self.headers_b = {'Authorization': 'Bearer inv-device-b'}
+
+    def _push(self, scope, headers, seq, kind, uid, fn_key, body_dict, base_rev=0, actor='31', op_uid=None):
+        import hashlib
+        cmd_body = json.dumps(body_dict, sort_keys=True, separators=(',', ':'))
+        return self.client.post('/api/v1/sync/v2/commands', json={
+            **scope,
+            'commands': [{
+                'operation_uid': op_uid or str(uuid4()),
+                'installation_sequence': seq,
+                'aggregate_kind': kind,
+                'aggregate_uid': uid,
+                'base_revision': base_rev,
+                'actor_uid': actor,
+                'function_key': fn_key,
+                'policy_revision': 'rev-inv-1',
+                'command_body': cmd_body,
+                'request_hash': hashlib.sha256(cmd_body.encode('utf-8')).hexdigest(),
+            }],
+        }, headers=headers)
+
+    def test_bidirectional_inventory_sync_all_8_domains_conflicts_and_auth(self):
+        from app.core.device_crypto import verify_signed_envelope
+
+        # 1. Capabilities advertises all 8 inv_* domains + work_items
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        cd = caps.json['data']
+        self.assertEqual(cd['schema_min'], 7)
+        self.assertEqual(cd['schema_max'], 10)
+        self.assertNotIn('canonical_graph_version', cd)
+        self.assertFalse({
+            'supplier', 'supplier_catalog', 'crm_group', 'crm_engagement',
+            'sales_document', 'order_document', 'purchase_document',
+            'return_document', 'cash_register', 'credit_obligation',
+            'expense_entry', 'staff_hr', 'branch_ops', 'asset_ops', 'report_def',
+        }.intersection(cd['domains']))
+        for dom in (
+            'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
+            'inv_stock_movement', 'inv_unit_conversion',
+            'inv_stock_reservation', 'inv_stock_cost', 'work_items',
+        ):
+            self.assertIn(dom, cd['domains'], f'Missing domain {dom}')
+        epoch = cd['epoch']
+        scope_a = {
+            'installation_uid': self.inst_a, 'tenant_uid': '7',
+            'branch_uid': '11', 'device_uid': '21', 'epoch': epoch,
+        }
+        scope_b = {
+            'installation_uid': self.inst_b, 'tenant_uid': '7',
+            'branch_uid': '11', 'device_uid': '22', 'epoch': epoch,
+        }
+
+        # 2. Device A pushes Unit (PCS & BOX), Category (Parent + Child + Cycle Rejected), Product, Branch Item
+        u_pcs, u_box = 'unit-pcs-1', 'unit-box-1'
+        c_bev, c_tea = 'cat-bev-1', 'cat-tea-1'
+        p_tea, bi_tea = 'item-tea-1', 'bi-tea-1'
+        r = self._push(scope_a, self.headers_a, 1, 'inv_unit', u_pcs,
+                       'inventory.categories_units.list_units',
+                       {'action': 'upsert', 'fields': {'unit_code': 'PCS', 'unit_name': 'Pieces', 'unit_symbol': 'pcs', 'decimal_precision': 0}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        r = self._push(scope_a, self.headers_a, 2, 'inv_unit', u_box,
+                       'inventory.categories_units.list_units',
+                       {'action': 'upsert', 'fields': {'unit_code': 'BOX', 'unit_name': 'Box', 'unit_symbol': 'box', 'decimal_precision': 0}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 3, 'inv_category', c_bev,
+                       'inventory.categories_units.list_categories',
+                       {'action': 'upsert', 'fields': {'category_code': 'BEV', 'name': 'Beverages', 'sort_order': 1}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        r = self._push(scope_a, self.headers_a, 4, 'inv_category', c_tea,
+                       'inventory.categories_units.list_categories',
+                       {'action': 'upsert', 'fields': {'category_code': 'TEA', 'name': 'Tea', 'parent_category_uid': c_bev, 'parent_category_code': 'BEV', 'sort_order': 2}})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Cycle attempt: making c_bev child of c_tea MUST be REJECTED!
+        r_cyc = self._push(scope_a, self.headers_a, 5, 'inv_category', c_bev,
+                           'inventory.categories_units.list_categories',
+                           {'action': 'upsert', 'fields': {'category_code': 'BEV', 'name': 'Beverages', 'parent_category_uid': c_tea, 'sort_order': 1}},
+                           base_rev=1)
+        self.assertEqual(r_cyc.json['data']['receipts'][0]['status'], 'REJECTED', r_cyc.json)
+
+        # Product + Branch Item
+        r = self._push(scope_a, self.headers_a, 6, 'inv_product', p_tea,
+                       'inventory.products.create_product',
+                       {'action': 'upsert', 'fields': {
+                           'item_code': 'MASALA-TEA', 'item_name': 'Masala Tea',
+                           'item_type': 'PRODUCT', 'unit_uid': u_pcs, 'unit_code': 'PCS',
+                           'category_uid': c_tea, 'category_code': 'TEA', 'barcode': '8901234567890',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Duplicate barcode on another product MUST return CONFLICT
+        r_bc = self._push(scope_a, self.headers_a, 7, 'inv_product', 'item-dup-bc',
+                          'inventory.products.create_product',
+                          {'action': 'upsert', 'fields': {
+                              'item_code': 'DUP-TEA', 'item_name': 'Dup Tea',
+                              'item_type': 'PRODUCT', 'unit_uid': u_pcs, 'unit_code': 'PCS',
+                              'barcode': '8901234567890',
+                          }})
+        self.assertEqual(r_bc.json['data']['receipts'][0]['status'], 'CONFLICT', r_bc.json)
+
+        r = self._push(scope_a, self.headers_a, 8, 'inv_branch_item', bi_tea,
+                       'inventory.products.selling_price',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                           'selling_price_paise': 2550, 'cost_price_paise': 1200,
+                           'reorder_level_milli': 5000, 'is_available': 1,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        # 3. Stock Movements: OPENING (one-time), duplicate OPENING -> CONFLICT, ADJUSTMENT with expected_balance_milli
+        mv_open = 'mv-open-1'
+        r = self._push(scope_a, self.headers_a, 9, 'inv_stock_movement', mv_open,
+                       'inventory.count_adjust.post_adjustment',
+                       {'action': 'post', 'fields': {
+                           'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                           'reason': 'OPENING', 'qty_delta_milli': 10000,
+                           'movement_at_ms': 1700000001000, 'notes': 'Initial stock',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+        # Second OPENING on same product -> CONFLICT
+        r_dup_open = self._push(scope_a, self.headers_a, 10, 'inv_stock_movement', 'mv-open-2',
+                                'inventory.count_adjust.post_adjustment',
+                                {'action': 'post', 'fields': {
+                                    'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                                    'reason': 'OPENING', 'qty_delta_milli': 5000,
+                                    'movement_at_ms': 1700000002000,
+                                }})
+        self.assertEqual(r_dup_open.json['data']['receipts'][0]['status'], 'CONFLICT', r_dup_open.json)
+        # Stale expected_balance_milli (expects 5000 when actual is 10000) -> CONFLICT
+        r_stale = self._push(scope_a, self.headers_a, 11, 'inv_stock_movement', 'mv-adj-stale',
+                             'inventory.count_adjust.post_adjustment',
+                             {'action': 'post', 'fields': {
+                                 'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                                 'reason': 'ADJUSTMENT', 'qty_delta_milli': -2000,
+                                 'expected_balance_milli': 5000,
+                                 'movement_at_ms': 1700000003000, 'notes': 'Stale count',
+                             }})
+        self.assertEqual(r_stale.json['data']['receipts'][0]['status'], 'CONFLICT', r_stale.json)
+        # Valid expected_balance_milli (10000 -> 8000) -> APPLIED
+        r_adj = self._push(scope_a, self.headers_a, 12, 'inv_stock_movement', 'mv-adj-ok',
+                           'inventory.count_adjust.post_adjustment',
+                           {'action': 'post', 'fields': {
+                               'item_uid': p_tea, 'item_code': 'MASALA-TEA',
+                               'reason': 'ADJUSTMENT', 'qty_delta_milli': -2000,
+                               'expected_balance_milli': 10000,
+                               'movement_at_ms': 1700000004000, 'notes': 'Damaged 2 pcs',
+                           }})
+        self.assertEqual(r_adj.json['data']['receipts'][0]['status'], 'APPLIED', r_adj.json)
+
+        # 4. Unit Conversion, Stock Reservation, Stock Cost Entry
+        r = self._push(scope_a, self.headers_a, 13, 'inv_unit_conversion', 'conv-box-pcs',
+                       'inventory.categories_units.unit_conversion',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'from_unit_uid': u_box, 'to_unit_uid': u_pcs,
+                           'numerator': 12, 'denominator': 1, 'effective_ms': 1700000005000,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 14, 'inv_stock_reservation', 'res-hold-1',
+                       'inventory.stock_balance.reserved_available_quantity',
+                       {'action': 'upsert', 'fields': {
+                           'item_uid': p_tea, 'source_line_uid': 'order-line-1',
+                           'bucket': 'ORDER_HOLD', 'qty_milli': 3000, 'state': 'ACTIVE',
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        r = self._push(scope_a, self.headers_a, 15, 'inv_stock_cost', 'cost-open-1',
+                       'inventory.products.cost_price',
+                       {'action': 'post', 'fields': {
+                           'movement_uid': mv_open, 'layer_ref': 'OPEN:1',
+                           'item_uid': p_tea, 'qty_delta_milli': 10000,
+                           'value_delta_paise': 12000, 'event_ms': 1700000001000,
+                       }})
+        self.assertEqual(r.json['data']['receipts'][0]['status'], 'APPLIED', r.json)
+
+        # Verify Hosting inv_stock_balances updated to 8.000
+        with self.engine.begin() as db:
+            bal = db.execute(text(
+                "SELECT on_hand_qty FROM inv_stock_balances WHERE branch_id=11"
+            )).scalar_one()
+            self.assertEqual(str(bal), '8.000')
+
+        # 5. Unauthorized staff write on Device B MUST be REJECTED!
+        r_denied = self._push(scope_b, self.headers_b, 1, 'inv_product', 'item-unauth',
+                              'inventory.products.create_product',
+                              {'action': 'upsert', 'fields': {
+                                  'item_code': 'UNAUTH', 'item_name': 'Unauth',
+                                  'unit_uid': u_pcs, 'unit_code': 'PCS',
+                              }}, actor='32')
+        self.assertEqual(r_denied.status_code, 200, r_denied.json)
+        self.assertEqual(r_denied.json['data']['receipts'][0]['status'], 'REJECTED', r_denied.json)
+
+        # 6. Device B pulls ordered page:inventory stream and sees all 8 Inventory domains
+        qs_b = f"installation_uid={self.inst_b}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=page:inventory&filter_version=1&after=0&limit=50"
+        ch_b = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
+        self.assertEqual(ch_b.status_code, 200, ch_b.json)
+        ch_list = ch_b.json['data']['changes']
+        kinds_seen = [c['aggregate_kind'] for c in ch_list]
+        for expected_kind in (
+            'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
+            'inv_stock_movement', 'inv_unit_conversion',
+            'inv_stock_reservation', 'inv_stock_cost',
+        ):
+            self.assertIn(expected_kind, kinds_seen)
+        last_seq = ch_list[-1]['sequence']
+
+        # Device B acknowledges checkpoint
+        ack_b = self.client.post('/api/v1/sync/v2/checkpoints', json={
+            **scope_b, 'stream': 'page:inventory', 'filter_version': 1, 'applied_seq': last_seq,
+        }, headers=self.headers_b)
+        self.assertEqual(ack_b.status_code, 200, ack_b.json)
+
+        # 7. Device B downloads signed v2 snapshot in topological order and verifies Ed25519 signature
+        snap_b = self.client.get(
+            f'/api/v1/sync/v2/snapshot?installation_uid={self.inst_b}&tenant_uid=7&branch_uid=11&device_uid=22&epoch={epoch}&stream=page:inventory&filter_version=1',
+            headers=self.headers_b,
+        )
+        self.assertEqual(snap_b.status_code, 200, snap_b.json)
+        sd = snap_b.json['data']
+        claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
+        self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
+        snap_kinds = [i['aggregate_kind'] for i in sd['items']]
+        self.assertLess(snap_kinds.index('inv_unit'), snap_kinds.index('inv_product'))
+        self.assertLess(snap_kinds.index('inv_category'), snap_kinds.index('inv_product'))
+        self.assertLess(snap_kinds.index('inv_product'), snap_kinds.index('inv_branch_item'))
+        self.assertLess(snap_kinds.index('inv_branch_item'), snap_kinds.index('inv_stock_movement'))
+        mv_snap = next(i for i in sd['items'] if i['aggregate_uid'] == mv_open)
+        self.assertEqual(mv_snap['aggregate']['movement_at_ms'], 1700000001000)
+
+        # 8. Locking/revoking Device B immediately blocks sync with 403!
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_devices SET status='disabled' WHERE device_id=22"))
+        locked_resp = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
+        self.assertEqual(locked_resp.status_code, 403, locked_resp.json)
+
+)
 
         # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
         perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
