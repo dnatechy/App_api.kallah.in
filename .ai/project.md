@@ -376,3 +376,10 @@ routes, adding authoritative environment and canonical API base URL only on
 server-pinned instances. Health also reports routing identity. Legacy root
 has no new identity metadata. No gateway, client secure binding, lease trust,
 release eligibility or live multi-device sync claimed complete. No new files.
+
+
+## 2026-12-05 — DEV customer business sync extraction
+
+Customer normalization and v2 customer writes now live in `app/modules/sync/business/customers.py`. The dispatcher in `app/modules/sync/service.py` imports them under their existing names. Supplier normalization uses the same function. Authentication, transaction ownership, receipts, changes, and checkpoints stay in their existing call paths. The wire format and database schema are unchanged.
+
+Compared against Dev_v01 commit f94f221a5657 with disposable SQLite data. All 19 tests in SyncV2AndDeviceCommandTests and test_phase0_sync passed before and after, including command replay, changes, checkpoints, signed snapshot and branch scope. A separate SQLite probe returned identical customer results for create, edit, conflict, preferences, merge, archive, rejection and branch isolation. Both changed Python files compiled. A broader 40-test selection had the same 20 failures on both revisions. One reproduced cause is a fixture missing org_tenants.tenant_code during policy lookup. This DEV source change does not establish hosting deployment or mobile end-to-end acceptance.
