@@ -355,6 +355,61 @@ SET @kallah_ddl = IF(
 );
 PREPARE kallah_stmt FROM @kallah_ddl; EXECUTE kallah_stmt; DEALLOCATE PREPARE kallah_stmt;
 
+-- Customer v2 needs stable client identity, optimistic version and tombstones.
+-- Existing customer records are preserved; client_record_id remains NULL for
+-- legacy rows until they are edited/reconciled by the owning tenant.
+SET @kallah_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers') = 1
+  AND
+  (SELECT COUNT(*) FROM information_schema.COLUMNS
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers'
+     AND COLUMN_NAME = 'client_record_id') = 0,
+  'ALTER TABLE mst_customers ADD COLUMN client_record_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL',
+  'SELECT 1'
+);
+PREPARE kallah_stmt FROM @kallah_ddl; EXECUTE kallah_stmt; DEALLOCATE PREPARE kallah_stmt;
+
+SET @kallah_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers') = 1
+  AND
+  (SELECT COUNT(*) FROM information_schema.COLUMNS
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers'
+     AND COLUMN_NAME = 'record_version') = 0,
+  'ALTER TABLE mst_customers ADD COLUMN record_version BIGINT UNSIGNED NOT NULL DEFAULT 1',
+  'SELECT 1'
+);
+PREPARE kallah_stmt FROM @kallah_ddl; EXECUTE kallah_stmt; DEALLOCATE PREPARE kallah_stmt;
+
+SET @kallah_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers') = 1
+  AND
+  (SELECT COUNT(*) FROM information_schema.COLUMNS
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers'
+     AND COLUMN_NAME = 'deleted_at_ms') = 0,
+  'ALTER TABLE mst_customers ADD COLUMN deleted_at_ms BIGINT UNSIGNED NULL',
+  'SELECT 1'
+);
+PREPARE kallah_stmt FROM @kallah_ddl; EXECUTE kallah_stmt; DEALLOCATE PREPARE kallah_stmt;
+
+SET @kallah_ddl = IF(
+  (SELECT COUNT(*) FROM information_schema.TABLES
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers') = 1
+  AND
+  (SELECT COUNT(*) FROM information_schema.STATISTICS
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers'
+     AND INDEX_NAME = 'uq_mst_customer_client_record') = 0
+  AND
+  (SELECT COUNT(*) FROM information_schema.COLUMNS
+   WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mst_customers'
+     AND COLUMN_NAME = 'client_record_id') = 1,
+  'ALTER TABLE mst_customers ADD UNIQUE KEY uq_mst_customer_client_record (branch_id, client_record_id)',
+  'SELECT 1'
+);
+PREPARE kallah_stmt FROM @kallah_ddl; EXECUTE kallah_stmt; DEALLOCATE PREPARE kallah_stmt;
+
 -- Read-only verification: every expected row should report PRESENT.
 SELECT expected.table_name,
        CASE WHEN actual.table_name IS NULL THEN 'MISSING' ELSE 'PRESENT' END AS status
@@ -363,6 +418,7 @@ FROM (
   SELECT 'syn_replica_identity' UNION ALL
   SELECT 'syn_replica_checkpoints' UNION ALL
   SELECT 'ops_replica_log' UNION ALL
+  SELECT 'mst_customers' UNION ALL
   SELECT 'ops_revision_audit' UNION ALL
   SELECT 'ops_branch_settings' UNION ALL
   SELECT 'ops_work_items' UNION ALL
@@ -392,5 +448,8 @@ WHERE TABLE_SCHEMA = DATABASE()
     OR
     (TABLE_NAME = 'mst_branch_products' AND COLUMN_NAME IN
       ('cost_price_paise', 'reorder_level_milli', 'record_version'))
+    OR
+    (TABLE_NAME = 'mst_customers' AND COLUMN_NAME IN
+      ('client_record_id', 'record_version', 'deleted_at_ms'))
   )
 ORDER BY TABLE_NAME, ORDINAL_POSITION;
