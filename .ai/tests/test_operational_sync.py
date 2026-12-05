@@ -516,6 +516,9 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         self.assertEqual(caps.status_code, 200, caps.json)
         cd = caps.json['data']
         self.assertEqual(cd['contract_version'], 2)
+        self.assertEqual(cd['schema_min'], 7)
+        self.assertEqual(cd['schema_max'], 10)
+        self.assertNotIn('canonical_graph_version', cd)
         self.assertTrue(cd['business_writes'])
         self.assertTrue(cd['device_commands'])
         self.assertEqual(cd['domains'], ['customer'])
@@ -1495,6 +1498,15 @@ class InventorySyncV2Tests(unittest.TestCase):
         caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
         self.assertEqual(caps.status_code, 200, caps.json)
         cd = caps.json['data']
+        self.assertEqual(cd['schema_min'], 7)
+        self.assertEqual(cd['schema_max'], 10)
+        self.assertNotIn('canonical_graph_version', cd)
+        self.assertFalse({
+            'supplier', 'supplier_catalog', 'crm_group', 'crm_engagement',
+            'sales_document', 'order_document', 'purchase_document',
+            'return_document', 'cash_register', 'credit_obligation',
+            'expense_entry', 'staff_hr', 'branch_ops', 'asset_ops', 'report_def',
+        }.intersection(cd['domains']))
         for dom in (
             'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
             'inv_stock_movement', 'inv_unit_conversion',
