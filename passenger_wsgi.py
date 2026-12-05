@@ -40,7 +40,24 @@ def legacy_application():
     import app
     if Path(app.__file__).resolve() != LEGACY / "app/__init__.py":
         raise RuntimeError("Unexpected legacy application")
-    return app.create_app()
+    api = app.create_app()
+    # The preserved root is a DEV compatibility endpoint, not a way to use
+    # legacy DEV credentials with the isolated TST or PRD databases.
+    from dotenv import dotenv_values
+    values = dotenv_values(ROOT / ".env", interpolate=False)
+    if os.getenv("DB_DEFAULT_ENV", "dev").strip().lower() != "dev":
+        raise RuntimeError("Legacy default must remain DEV")
+    db = (os.getenv("DB_NAME_DEV") or os.getenv("DB_NAME") or "").strip()
+    if db != (values.get("DB_NAME_DEV") or "").strip() or db != "dnatechy_kallah":
+        raise RuntimeError("Legacy DEV database binding mismatch")
+    for key in ("APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX",
+                "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
+        if not os.getenv(key) or os.getenv(key).strip() != (values.get(key + "_DEV") or "").strip():
+            raise RuntimeError("Legacy DEV key mismatch: " + key)
+    # Do not silently relocate existing media or give legacy DEV access to PRD.
+    if (os.getenv("R2_BUCKET") or "").strip() != "kallah-dev":
+        raise RuntimeError("Legacy DEV R2 bucket mismatch; reconcile media before cutover")
+    return api
 
 
 def read_meta(stream):
@@ -175,6 +192,15 @@ def application(environ, start_response):
     if direct and route and direct != route:
         return error(start_response, "409 Conflict", "ENVIRONMENT_MISMATCH")
     route = direct or route
+    hint = environ.get("HTTP_X_KALLAH_ENV")
+    normalized_hint = hint.strip().lower() if hint is not None else None
+    if normalized_hint is not None and normalized_hint not in ENVIRONMENTS.values():
+        return error(start_response, "400 Bad Request", "INVALID_ENVIRONMENT")
+    # Older clients can send a saved TST/PRD environment at the common URL.
+    # Dispatch to the actual scoped API, which authenticates against its own
+    # data and keys; never let frozen Publish select another database.
+    if route is None and normalized_hint in ("tst", "prd"):
+        route = normalized_hint
     inspect_key = path in ACTIVATION and environ["REQUEST_METHOD"] == "POST"
     body = b""
     if inspect_key or route is not None or path == "/check":

@@ -38,6 +38,10 @@ def main(check=probe):
             data = (reply or {}).get("data", {})
             if status != 200 or data.get("environment") != env or data.get("api_base_url") != f"https://{HOST}/{env}":
                 raise SystemExit(f"{env}: health identity failed on {path}")
+        if env != "dev":
+            status, reply = check(HEALTH, {"X-Kallah-Env": env})
+            if status != 200 or (reply or {}).get("data", {}).get("environment") != env:
+                raise SystemExit(f"{env}: legacy header did not reach isolated API")
         wrong = "tst" if env == "dev" else "dev"
         for path, headers, payload in (
             ("/" + env + HEALTH, {"X-Kallah-Env": wrong}, None),
