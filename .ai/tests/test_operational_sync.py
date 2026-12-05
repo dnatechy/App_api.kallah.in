@@ -41,6 +41,8 @@ class OperationalSyncTests(unittest.TestCase):
         dev_engine.start(); self.addCleanup(dev_engine.stop)
         ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
         ss_engine.start(); self.addCleanup(ss_engine.stop)
+        sync_engine = patch('app.modules.sync.service.get_engine', return_value=self.engine)
+        sync_engine.start(); self.addCleanup(sync_engine.stop)
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
