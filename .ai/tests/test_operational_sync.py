@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 from uuid import uuid4
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from app.core.device_crypto import lease_public_key_hex
 from app.modules.sync import operational
@@ -53,6 +54,12 @@ class OperationalSyncTests(unittest.TestCase):
         ss_engine.start(); self.addCleanup(ss_engine.stop)
         sync_engine = patch('app.modules.sync.service.get_engine', return_value=self.engine)
         sync_engine.start(); self.addCleanup(sync_engine.stop)
+        # Test-only: surface unexpected SQLite fixture SQL failures in CI.
+        app = self.client.application
+        app.config['PROPAGATE_EXCEPTIONS'] = True
+        def rethrow_sqlite_error(error):
+            raise error
+        app.register_error_handler(OperationalError, rethrow_sqlite_error)
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
