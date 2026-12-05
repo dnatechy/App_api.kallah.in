@@ -1,14 +1,5 @@
-# KALLAH API project instructions
+# KALLAH hosting gateway
 
-Read `.ai/project.md`, `.ai/ChatGPTHandBook.md` and `.ai/docs/build/Commands.md` for current context and verification commands.
+Hosting_v01 owns the root dispatcher, setup and verification. The three gitlinks point to reviewed environment source commits. Develop backend features on Dev_v01 and promote reviewed changes to Test_v01 and prd_v01. Publish is the preserved legacy branch. Never deploy a live change, run SQL, rotate keys or upgrade live device data as part of a source-only task.
 
-## User delivery rule 2 ? 2026-11-20
-
-After implementing a requested change:
-
-1. Update the existing project context/handbook with the problem, resulting behavior, affected files, API or cross-project dependencies, checks actually run and their results, and remaining work or limitations. Keep enough detail for a later ChatGPT/Codex session to continue without guessing.
-2. Commit the task's code and documentation with a descriptive title and a body explaining why, what changed, validation, and deployment requirements.
-3. Push the commit to the task's current authorized branch, unless the user explicitly asks to keep the work local or uncommitted.
-4. Report the commit, branch, push result and meaningful verification in the response. Distinguish source push, hosting deployment, device installation and actual device acceptance.
-
-Preserve unrelated local edits and exclude them from the task's commit.
+Read .ai/docs/deployment/Hosting.md before changing routing. Keep existing device sessions, independent Passenger processes, branch-scoped authentication and isolated DB/R2 settings. Update .ai/project.md with changes, actual verification and pending hosting acceptance.

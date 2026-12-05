@@ -1,0 +1,15 @@
+[submodule "dev"]
+    path = dev
+    url = ./
+    branch = Dev_v01
+    ignore = all
+[submodule "tst"]
+    path = tst
+    url = ./
+    branch = Test_v01
+    ignore = all
+[submodule "prd"]
+    path = prd
+    url = ./
+    branch = prd_v01
+    ignore = all

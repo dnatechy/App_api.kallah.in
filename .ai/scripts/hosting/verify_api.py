@@ -1,54 +1,57 @@
-#!/usr/bin/env python3
-"""Read-only local WSGI smoke test; no DNS, network, DB or R2 needed.
-
-Run from application root with the EXACT cPanel Python virtualenv:
-  /path/to/virtualenv/bin/python .ai/scripts/hosting/verify_api.py
-"""
-from __future__ import annotations
-
+"""Verify the three publicly mounted identities and the common gateway route without credentials."""
+import http.client
+import json
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
+HOST = "api.kallah.in"
+HEALTH = "/api/v1/health"
 
 
-def main() -> int:
+def probe(path, headers=None, payload=None):
+    connection = http.client.HTTPSConnection(HOST, timeout=12)
     try:
-        from passenger_wsgi import application
-    except Exception:
-        print("API_IMPORT_FAILED: check Passenger Python environment and error logs")
-        return 1
-    print("API_IMPORT_OK")
-    if not hasattr(application, "test_client"):
-        print("API_WSGI_INVALID")
-        return 1
+        connection.request("GET" if payload is None else "POST", path, body=payload, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read(65536))
+    finally:
+        connection.close()
 
-    with application.test_client() as client:
-        health = client.get("/api/v1/health")
-        if health.status_code != 200:
-            print(f"API_HEALTH_FAILED: HTTP {health.status_code}")
-            return 1
-        payload = health.get_json(silent=True)
-        if not isinstance(payload, dict) or payload.get("data", {}).get("status") != "ok":
-            print("API_HEALTH_FAILED: unexpected JSON")
-            return 1
-        print("API_HEALTH_OK")
 
-        blocked = client.get("/api/v1/diagnostics/connections")
-        if blocked.status_code != 401:
-            print(f"API_SECURITY_FAILED: HTTP {blocked.status_code}")
-            return 1
-        print("API_PROTECTED_DIAGNOSTICS_OK")
-
-        for path in ("/api/v1/sync/pull", "/api/v1/media/1"):
-            if client.get(path).status_code != 404:
-                print(f"API_UNEXPECTED_ROUTE: {path}")
-                return 1
-        print("API_NO_SYNC_OR_MEDIA_ROUTES_OK")
-    print("API_LOCAL_SMOKE_TEST_OK")
-    return 0
+def main(direct_only=False):
+    for env, marker in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
+        routes = [("/" + env + HEALTH, {})]
+        if not direct_only:
+            routes.append((HEALTH, {"X-Kallah-Route": env}))
+        for path, headers in routes:
+            status, reply = probe(path, headers)
+            data = reply.get("data", {})
+            if status != 200 or data.get("environment") != env or data.get("api_base_url") != f"https://{HOST}/{env}":
+                raise SystemExit(f"{env}: health identity failed on {path}")
+        wrong = "tst" if env == "dev" else "dev"
+        status, _ = probe("/" + env + HEALTH, {"X-Kallah-Env": wrong})
+        if status != 409:
+            raise SystemExit(f"{env}: direct header check failed")
+        if direct_only:
+            continue
+        status, _ = probe("/api/v1/devices/activation-check",
+                          {"Content-Type": "application/json", "X-Kallah-Env": wrong},
+                          json.dumps({"activation_key": marker + "-AAAA-2222"}))
+        if status != 409:
+            raise SystemExit(f"{env}: common license routing check failed")
+        print(f"{env}: direct and common identity OK")
+    print("Gateway routes OK")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:] == ["--before-restart"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        from passenger_wsgi import legacy_application
+        response = legacy_application().test_client().get(HEALTH)
+        if response.status_code != 200 or response.get_json()["data"]["status"] != "ok":
+            raise SystemExit("Legacy compatibility health failed")
+        main(direct_only=True)
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit("Unknown option")

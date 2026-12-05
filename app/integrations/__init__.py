@@ -1,1 +1,0 @@
-"""Shared external-provider clients."""

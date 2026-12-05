@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
-# Safe deployment: pull -> install dependencies -> Passenger restart.
-# Options: --skip-install (faster), --with-supabase (optional SDK).
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-install=1
-supabase=0
-for arg in "$@"; do
-  case "$arg" in
-    --skip-install) install=0 ;;
-    --with-supabase) supabase=1 ;;
-    *) fail "Unknown option: $arg. Use --skip-install or --with-supabase." ;;
-  esac
-done
-if (( install == 0 && supabase == 1 )); then
-  fail "--skip-install cannot be combined with --with-supabase."
+require_gateway
+(( $# <= 1 )) || fail "Use --prepare, --check or --restart"
+case "${1:---check}" in
+  --prepare) action=prepare ;;
+  --check|--restart) action=check ;;
+  *) fail "Use --prepare, --check or --restart" ;;
+esac
+legacy_checkout "$action"
+for name in dev tst prd; do child_checkout "$name" "$action"; done
+if [[ "$action" == prepare ]]; then
+  echo "Checkouts prepared. Configure the nested Passenger mounts, then run --check."
+  exit 0
 fi
-bash "$HOSTING_SCRIPT_DIR/pull.sh"
-if (( install == 1 )); then
-  if (( supabase == 1 )); then
-    bash "$HOSTING_SCRIPT_DIR/install.sh" --supabase
-  else
-    bash "$HOSTING_SCRIPT_DIR/install.sh"
-  fi
+if [[ "${1:-}" == --restart ]]; then
+  "${KALLAH_PYTHON:-python3}" -B "$HOSTING_SCRIPT_DIR/verify_api.py" --before-restart
+  mkdir -p -- "$PROJECT_ROOT/tmp"
+  touch -- "$PROJECT_ROOT/tmp/restart.txt"
+  echo "Gateway restart requested"
+  for attempt in 1 2 3; do
+    if "${KALLAH_PYTHON:-python3}" -B "$HOSTING_SCRIPT_DIR/verify_api.py"; then exit 0; fi
+    sleep 2
+  done
+  fail "Public gateway verification failed after restart"
 fi
-bash "$HOSTING_SCRIPT_DIR/restart.sh"
-echo "Deployment finished. Verify the API URL and cPanel error logs."
+"${KALLAH_PYTHON:-python3}" -B "$HOSTING_SCRIPT_DIR/verify_api.py"

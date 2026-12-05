@@ -1,1 +1,0 @@
-"""Authenticated business visibility capabilities."""

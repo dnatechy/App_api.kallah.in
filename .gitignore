@@ -68,3 +68,8 @@ dev_server.py
 /.ai/worktrees/
 /.ai/**/__pycache__/
 /.ai/**/*.pyc
+
+# Child working directories belong to their respective gitlinks.
+/dev/
+/tst/
+/prd/
