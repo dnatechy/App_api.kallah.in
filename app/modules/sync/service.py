@@ -603,6 +603,19 @@ def _v2_ensure_epoch(db, scope, branch):
     return (row["replica_epoch"] or epoch).strip()
 
 
+def _v2_table_has_columns(insp, table: str, required: set[str]) -> bool:
+    if insp is None:
+        return False
+    try:
+        if not insp.has_table(table):
+            return False
+        actual = {column["name"] for column in insp.get_columns(table)}
+        return required.issubset(actual)
+    except Exception:
+        # A failed/partial schema inspection must never advertise writes.
+        return False
+
+
 def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
     allowed = []
     has_customer_access = any(
@@ -613,14 +626,28 @@ def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
         )
         for k, d in decisions.items()
     )
-    if has_customer_access:
-        allowed.append("customer")
     insp = None
     if db is not None:
         from sqlalchemy import inspect as sa_inspect
         insp = sa_inspect(db)
-    has_branch_settings = bool(insp and insp.has_table("ops_branch_settings"))
-    has_work_items = bool(insp and insp.has_table("ops_work_items"))
+
+    if has_customer_access and _v2_table_has_columns(insp, "mst_customers", {
+        "tenant_id", "branch_id", "client_record_id", "customer_code",
+        "customer_name", "phone_e164", "status", "record_version",
+    }):
+        allowed.append("customer")
+
+    has_branch_settings = _v2_table_has_columns(insp, "ops_branch_settings", {
+        "tenant_id", "branch_id", "record_uid", "setting_code", "owner_scope",
+        "config_version", "value_json", "record_version", "modified_at_ms",
+        "deleted_at_ms",
+    })
+    has_work_items = _v2_table_has_columns(insp, "ops_work_items", {
+        "tenant_id", "branch_id", "record_uid", "source_kind", "source_uid",
+        "action_code", "state", "requested_by", "assignee_uid", "decided_by",
+        "reason", "request_key", "record_version", "modified_at_ms",
+        "deleted_at_ms",
+    })
     has_admin_access = any(
         d.allowed and (k == "admin.view" or k.startswith("admin."))
         for k, d in decisions.items()
@@ -629,61 +656,89 @@ def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
         d.allowed and (k == "inventory.view" or k.startswith("inventory."))
         for k, d in decisions.items()
     )
+
     # Every active branch device needs branch settings (tax, invoice, receipt,
     # session policy, stock policy) for offline billing & POS operation.
     if has_branch_settings:
         allowed.append("branch_settings")
     if has_work_items and (has_admin_access or has_inventory_access):
         allowed.append("work_items")
-    if has_inventory_access and insp is not None:
-        if insp.has_table("mst_units"):
-            allowed.append("inv_unit")
-        if insp.has_table("mst_categories"):
-            allowed.append("inv_category")
-        if insp.has_table("mst_products") and insp.has_table("mst_units") and insp.has_table("mst_categories"):
-            allowed.append("inv_product")
-        if insp.has_table("mst_branch_products") and insp.has_table("mst_products"):
-            allowed.append("inv_branch_item")
-        if (insp.has_table("inv_stock_movements")
-                and insp.has_table("ops_documents")
-                and insp.has_table("ops_document_items")
-                and insp.has_table("mst_branch_products")):
-            allowed.append("inv_stock_movement")
-        if insp.has_table("mst_unit_conversions"):
-            allowed.append("inv_unit_conversion")
-        if insp.has_table("inv_stock_reservations"):
-            allowed.append("inv_stock_reservation")
-        if insp.has_table("inv_stock_cost_entries"):
-            allowed.append("inv_stock_cost")
-    # Enable canonical business module domains strictly gated by tenant/role policy
-    # (requires full v2 schema with ops_branch_settings + ops_replica_log)
-    if has_branch_settings and (insp is None or insp.has_table("ops_replica_log")):
-        def _has_any(*prefixes):
-            return any(
-                d.allowed and any(k == px or k.startswith(f"{px}.") for px in prefixes)
-                for k, d in decisions.items()
-            )
 
-        module_domain_gates = {
-            "supplier": ("suppliers", "supplier", "purchase"),
-            "supplier_catalog": ("suppliers", "supplier", "purchase"),
-            "crm_group": ("customers",),
-            "crm_engagement": ("customers",),
-            "sales_document": ("sales", "sale"),
-            "order_document": ("orders", "order"),
-            "purchase_document": ("purchase", "purchases"),
-            "return_document": ("returns", "return"),
-            "cash_register": ("cash", "sales", "sale"),
-            "credit_obligation": ("credit", "credit_dues", "customers", "suppliers"),
-            "expense_entry": ("expenses", "expense"),
-            "staff_hr": ("employees", "employee", "staff"),
-            "branch_ops": ("branches", "branch"),
-            "asset_ops": ("assets", "asset"),
-            "report_def": ("reports", "report"),
-        }
-        for dom, prefixes in module_domain_gates.items():
-            if _has_any(*prefixes):
-                allowed.append(dom)
+    if has_inventory_access:
+        if _v2_table_has_columns(insp, "mst_units", {
+            "unit_id", "unit_code", "unit_name", "unit_symbol",
+            "quantity_decimals", "status",
+        }):
+            allowed.append("inv_unit")
+        if _v2_table_has_columns(insp, "mst_categories", {
+            "category_id", "category_code", "category_name",
+            "parent_category_id", "sort_order", "status",
+        }):
+            allowed.append("inv_category")
+        if (
+            _v2_table_has_columns(insp, "mst_products", {
+                "product_id", "product_code", "product_name", "product_type",
+                "barcode", "description", "category_id", "unit_id",
+                "track_stock", "status",
+            })
+            and "inv_unit" in allowed
+            and "inv_category" in allowed
+        ):
+            allowed.append("inv_product")
+        if (
+            _v2_table_has_columns(insp, "mst_branch_products", {
+                "tenant_id", "branch_id", "product_id", "selling_price",
+                "cost_price_paise", "reorder_level_milli", "is_available",
+                "record_version",
+            })
+            and "inv_product" in allowed
+        ):
+            allowed.append("inv_branch_item")
+        if (
+            _v2_table_has_columns(insp, "inv_stock_movements", {
+                "movement_id", "document_id", "document_line_id", "tenant_id",
+                "branch_id", "product_id", "movement_type", "quantity_change",
+            })
+            and _v2_table_has_columns(insp, "ops_documents", {
+                "document_id", "tenant_id", "branch_id", "doc_type",
+                "doc_number", "request_key", "doc_status", "created_by_user_id",
+            })
+            and _v2_table_has_columns(insp, "ops_document_items", {
+                "line_id", "document_id", "tenant_id", "branch_id",
+                "line_number", "product_id", "product_name_snapshot",
+                "unit_symbol_snapshot", "quantity",
+            })
+            and _v2_table_has_columns(insp, "inv_stock_balances", {
+                "tenant_id", "branch_id", "product_id", "on_hand_qty",
+                "balance_version",
+            })
+            and "inv_branch_item" in allowed
+        ):
+            allowed.append("inv_stock_movement")
+        if _v2_table_has_columns(insp, "mst_unit_conversions", {
+            "tenant_id", "branch_id", "record_uid", "item_uid",
+            "from_unit_uid", "to_unit_uid", "numerator", "denominator",
+            "effective_ms", "record_version", "modified_at_ms",
+        }):
+            allowed.append("inv_unit_conversion")
+        if _v2_table_has_columns(insp, "inv_stock_reservations", {
+            "tenant_id", "branch_id", "record_uid", "item_uid",
+            "source_line_uid", "bucket", "qty_milli", "state",
+            "expires_ms", "record_version", "modified_at_ms",
+        }):
+            allowed.append("inv_stock_reservation")
+        if _v2_table_has_columns(insp, "inv_stock_cost_entries", {
+            "tenant_id", "branch_id", "record_uid", "movement_uid",
+            "layer_ref", "item_uid", "qty_delta_milli",
+            "value_delta_paise", "event_ms", "record_version",
+            "modified_at_ms",
+        }):
+            allowed.append("inv_stock_cost")
+
+    # Module graph domains are intentionally excluded from the negotiated
+    # write set until each API-side canonical writer and snapshot projection
+    # has a complete, tested implementation. Read-only module projections are
+    # served by their existing scoped endpoints and are not write authority.
     return sorted(d for d in set(allowed) if d in V2_ENABLED_DOMAINS)
 
 
