@@ -23,7 +23,7 @@ SESSION_ABSOLUTE_DAYS = 30
 ACTIVE_SESSION_SQL = text("""
 SELECT s.session_id,s.user_id,s.device_id,s.tenant_id,s.branch_id,s.created_at,
        s.refresh_expires_at,s.session_expires_at,s.revoked_at,u.email,ub.role_code,
-       t.tenant_code,t.branch_code
+       t.tenant_code,t.branch_code,d.platform AS registered_platform
 FROM org_auth_sessions s
 JOIN org_users u ON u.user_id=s.user_id AND u.tenant_id=s.tenant_id
 JOIN org_devices d ON d.device_id=s.device_id AND d.branch_id=s.branch_id

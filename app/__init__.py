@@ -1,7 +1,8 @@
 """Publish smoke-test: activation + owner-only MySQL/R2 diagnostics."""
 from __future__ import annotations
+import os
 import secrets
-from flask import Flask, g
+from flask import Flask, g, request
 from app.core.errors import register_error_handlers
 
 
@@ -17,6 +18,11 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.before_request
     def request_id() -> None:
         g.request_id = secrets.token_hex(12)
+        sector = os.getenv("KALLAH_DEPLOY_ENV")
+        header = request.headers.get("X-Kallah-Env")
+        if sector and header is not None and header.strip().lower() != sector:
+            from app.core.errors import ApiError
+            raise ApiError(409, "ENVIRONMENT_MISMATCH", "Request environment does not match API")
 
     @app.after_request
     def secure_headers(response):
@@ -31,7 +37,7 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.modules.health.routes import blueprint as health
     from app.modules.auth.routes import blueprint as auth
     from app.modules.devices.routes import blueprint as devices
-    from app.modules.diagnostics.routes import blueprint as diagnostics
+    from app.modules.diagnostics.routes import blueprint as diagnostics, check_dashboard
     from app.modules.sync.routes import blueprint as sync
     from app.modules.inventory.routes import blueprint as inventory
     from app.modules.suppliers.routes import blueprint as suppliers
@@ -49,6 +55,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.modules.platform_admin.cli import cli as platform_admin_cli
     app.register_blueprint(platform_admin, url_prefix="/api/v1/admin")
     app.cli.add_command(platform_admin_cli)
+
+    app.add_url_rule("/check", view_func=check_dashboard)
 
     @app.get("/")
     def index():

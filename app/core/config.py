@@ -2,16 +2,249 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 _ROOT = Path(__file__).resolve().parents[2]
 
 
+_HOSTED_MAP = {
+    "dev": ("dnatechy_kallah", "kallah-dev"),
+    "tst": ("dnatechy_kallah_tst", "kallah-tst"),
+    "prd": ("dnatechy_kallah_prd", "kallah"),
+}
+_LICENSE_PREFIXES = {"dev": "LD", "tst": "LT", "prd": "LP"}
+_SCOPED_REQUIRED = (
+    "DB_NAME",
+    "DB_USER",
+    "DB_PASSWORD",
+    "R2_BUCKET",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+    "APP_SECRET_KEY",
+    "KALLAH_SQLITE_KEK_HEX",
+    "KALLAH_LEASE_PRIVATE_KEY_HEX",
+    "KALLAH_LICENSE_KEY_KEK_HEX",
+)
+_SCOPED_OPTIONAL = {
+    "R2_PUBLIC_BASE_URL": "",
+    "KALLAH_PLATFORM_ADMIN_ENABLED": "false",
+    "KALLAH_ADMIN_CODE_SECRET_HEX": "",
+}
+_CHECK_SETTINGS = ("CHECK_USERNAME", "CHECK_PASSWORD_HASH", "CHECK_SESSION_SECRET")
+_SHARED_DEFAULTS = {
+    "DB_PROVIDER": "mysql", "DB_HOST": "localhost", "DB_PORT": "3306",
+    "DB_CHARSET": "utf8mb4", "DB_TIMEZONE": "+00:00", "DB_POOL_SIZE": "2",
+    "DB_MAX_OVERFLOW": "1", "R2_REGION": "auto", "R2_PRESIGNED_URL_TTL_SECONDS": "300",
+    "R2_ENDPOINT_URL": "", "R2_ACCOUNT_ID": "",
+}
+
+
+def _hosted_sector(root: Path) -> str | None:
+    # Passenger mounts independently from the approved physical checkout roots.
+    if root.parent.name == "api.kallah.in" and root.name in _HOSTED_MAP:
+        return root.name
+    return None
+
+
+def _load_hosted_settings(root: Path, sector: str) -> None:
+    """Load only this checkout's credentials from the single private parent .env."""
+    if sector not in _HOSTED_MAP:
+        raise RuntimeError("Unknown hosting sector")
+    path = root.parent / ".env"
+    if not path.is_file():
+        raise RuntimeError("Missing private hosting configuration")
+    values = dotenv_values(path, interpolate=False)
+    suffix = sector.upper()
+    selected = {}
+
+    for key in _SCOPED_REQUIRED:
+        value = (values.get(f"{key}_{suffix}") or "").strip()
+        if not value or value.lower().startswith(("replace_", "replace-", "your_")):
+            raise RuntimeError(f"Missing isolated configuration: {key}_{suffix}")
+        selected[key] = value
+
+    database_name, bucket = _HOSTED_MAP[sector]
+    # Keep legacy DB_NAME_DEV/TST intact when the live root still uses them.
+    override = (values.get(f"DB_NAME_ISOLATED_{suffix}") or "").strip()
+    if override and sector != "prd":
+        if not re.fullmatch(r"dnatechy_[A-Za-z0-9_]{1,55}", override):
+            raise RuntimeError(f"Invalid isolated configuration: DB_NAME_ISOLATED_{suffix}")
+        database_name = override
+        selected["DB_NAME"] = override
+        for other, (other_default, _) in _HOSTED_MAP.items():
+            if other == sector:
+                continue
+            other_suffix = other.upper()
+            other_override = (
+                (values.get(f"DB_NAME_ISOLATED_{other_suffix}") or "").strip()
+                if other != "prd" else ""
+            )
+            if database_name in {other_override or other_default, other_default}:
+                raise RuntimeError("Isolated database is assigned to another environment")
+    if selected["DB_NAME"] != database_name or selected["R2_BUCKET"] != bucket:
+        raise RuntimeError("Isolated database or bucket mapping does not match hosting sector")
+
+    if sector != "prd":
+        active = (values.get("DB_DEFAULT_ENV") or "dev").strip().lower()
+        if active not in _HOSTED_MAP:
+            active = "dev"
+        legacy_default = values.get("DB_NAME") if active == "dev" else _HOSTED_MAP[active][0]
+        live_name = (values.get(f"DB_NAME_{active.upper()}") or "").strip()
+        live_name = live_name or (legacy_default or "").strip()
+        if not live_name or "$" in live_name:
+            raise RuntimeError("Could not determine the legacy root database from the shared .env")
+        if database_name.casefold() == live_name.casefold():
+            raise RuntimeError(f"Isolated database overlaps the legacy root default: DB_NAME_ISOLATED_{suffix}")
+
+    for key in (
+        "KALLAH_SQLITE_KEK_HEX",
+        "KALLAH_LEASE_PRIVATE_KEY_HEX",
+        "KALLAH_LICENSE_KEY_KEK_HEX",
+    ):
+        try:
+            valid = len(bytes.fromhex(selected[key])) == 32
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError(f"Invalid isolated configuration: {key}_{suffix}")
+
+    if len(selected["APP_SECRET_KEY"]) < 32:
+        raise RuntimeError("Isolated application secret is too short")
+
+    for key, default in _SCOPED_OPTIONAL.items():
+        selected[key] = (values.get(f"{key}_{suffix}") or default).strip()
+
+    if selected["KALLAH_PLATFORM_ADMIN_ENABLED"].lower() not in ("true", "false"):
+        raise RuntimeError(f"KALLAH_PLATFORM_ADMIN_ENABLED_{suffix} must be true or false")
+
+    if selected["KALLAH_PLATFORM_ADMIN_ENABLED"].lower() == "true":
+        try:
+            valid = len(bytes.fromhex(selected["KALLAH_ADMIN_CODE_SECRET_HEX"])) == 32
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError("Missing or invalid isolated Admin secret")
+
+    # Legacy name: this switch gates REAL activation, login, refresh and
+    # authenticated sync. Preserve the owner's existing explicit enable/disable
+    # setting in every sector; it does not bypass credential validation.
+    device_test = (values.get("KALLAH_DEVICE_TEST_ENABLED") or "false").strip().lower()
+    if device_test not in ("true", "false"):
+        raise RuntimeError("KALLAH_DEVICE_TEST_ENABLED must be true or false")
+    selected["KALLAH_DEVICE_TEST_ENABLED"] = device_test
+
+    for key, default in _SHARED_DEFAULTS.items():
+        selected[key] = (values.get(key) or default).strip()
+
+    if selected["DB_PROVIDER"].lower() != "mysql":
+        raise RuntimeError("Only the configured MySQL database provider is supported")
+    if not selected["DB_HOST"]:
+        raise RuntimeError("DB_HOST is required")
+    try:
+        db_port = int(selected["DB_PORT"])
+        pool_size = int(selected["DB_POOL_SIZE"])
+        max_overflow = int(selected["DB_MAX_OVERFLOW"])
+    except ValueError as exc:
+        raise RuntimeError("DB_PORT, DB_POOL_SIZE and DB_MAX_OVERFLOW must be integers") from exc
+    if not 1 <= db_port <= 65535 or pool_size < 1 or max_overflow < 0:
+        raise RuntimeError("Invalid database port or connection-pool limits")
+
+    endpoint = urlsplit(selected["R2_ENDPOINT_URL"])
+    if (
+        endpoint.scheme != "https"
+        or not endpoint.hostname
+        or endpoint.username
+        or endpoint.password
+        or endpoint.query
+        or endpoint.fragment
+        or endpoint.path not in ("", "/")
+    ):
+        raise RuntimeError("R2_ENDPOINT_URL must be a valid HTTPS R2 endpoint")
+
+    public_url = selected["R2_PUBLIC_BASE_URL"]
+    if public_url:
+        parsed_public_url = urlsplit(public_url)
+        if parsed_public_url.scheme != "https" or not parsed_public_url.hostname:
+            raise RuntimeError("R2_PUBLIC_BASE_URL must be HTTPS")
+
+    # Prevent credential reuse between environment buckets and databases.
+    unique_credentials = (
+        "DB_USER",
+        "DB_PASSWORD",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "APP_SECRET_KEY",
+        "KALLAH_SQLITE_KEK_HEX",
+        "KALLAH_LEASE_PRIVATE_KEY_HEX",
+        "KALLAH_LICENSE_KEY_KEK_HEX",
+        "KALLAH_ADMIN_CODE_SECRET_HEX",
+    )
+    for other in _HOSTED_MAP:
+        if other == sector:
+            continue
+        other_suffix = other.upper()
+        for key in unique_credentials:
+            # Temporary owner-approved shared MySQL account for DEV/TST only.
+            # PRD deployment still requires independent credentials; R2 and
+            # cryptographic secrets must remain unique in every environment.
+            if {sector, other} == {"dev", "tst"} and key in ("DB_USER", "DB_PASSWORD"):
+                continue
+            candidate = (values.get(f"{key}_{other_suffix}") or "").strip()
+            if candidate and candidate == selected.get(key, ""):
+                raise RuntimeError(f"Shared isolated credential is not allowed: {key}")
+
+    previous = os.environ.get("KALLAH_DEPLOY_ENV")
+    if previous and previous != sector:
+        raise RuntimeError("Cannot mix hosting sectors in one process")
+
+    # Keep all hosted environments production-hardened. Feature pilots stay OFF
+    # until separately approved and explicitly configured in a later phase.
+    selected.update({
+        "APP_ENV": "production",
+        "APP_DEBUG": "false",
+        "DB_DEFAULT_ENV": sector,
+        "KALLAH_DEPLOY_ENV": sector,
+        "KALLAH_PHASE01_PILOT_ENABLED": "false",
+        "KALLAH_PHASE01_PILOT_POLICY_FILE": "",
+        "KALLAH_PHASE01_PILOT_POLICY_SHA256": "",
+        "KALLAH_SYNC_PHASE0_ENABLED": "false",
+        "KALLAH_PHASE1_INVENTORY_READ_ENABLED": "false",
+        "KALLAH_PHASE1_STOCK_ENABLED": "false",
+        "KALLAH_PHASE1_SUPPLIER_ENABLED": "false",
+        "KALLAH_PHASE1_QA_ENABLED": "false",
+    })
+    for key in _CHECK_SETTINGS:
+        selected[key] = (values.get(key) or "").strip()
+    os.environ.update(selected)
+
+def license_key_prefix() -> str:
+    """Issue marked keys on pinned mounts and preserve legacy LC issuance elsewhere."""
+    return _LICENSE_PREFIXES.get(os.getenv("KALLAH_DEPLOY_ENV"), "LC")
+
+
+def license_key_environment(key: str) -> str | None:
+    prefix = key.strip().upper().partition("-")[0]
+    return next((env for env, marker in _LICENSE_PREFIXES.items() if marker == prefix), None)
+
+
+def hosted_environment_identity() -> dict:
+    """Public routing identity only for server-pinned API instances."""
+    sector = os.getenv("KALLAH_DEPLOY_ENV")
+    if sector not in _HOSTED_MAP:
+        return {}
+    return {"environment": sector, "api_base_url": f"https://api.kallah.in/{sector}"}
+
+
 def load_settings() -> dict:
-    load_dotenv(dotenv_path=_ROOT / ".env", override=False)
+    sector = _hosted_sector(_ROOT)
+    if sector:
+        _load_hosted_settings(_ROOT, sector)
+    else:
+        load_dotenv(dotenv_path=_ROOT / ".env", override=False)
     # Secrets are NEVER returned by an HTTP endpoint or printed in logs.
     return {
         "MAX_CONTENT_LENGTH": 2 * 1024 * 1024,

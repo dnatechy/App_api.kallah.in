@@ -1,17 +1,11 @@
-# Hosting command compatibility
+# Environment deployment
 
-The existing command remains valid after a separately authorized source release:
+The active branch mapping and gateway cutover procedure are maintained in [Hosting_v01](https://github.com/dnatechy/App_api.kallah.in/blob/Hosting_v01/.ai/docs/deployment/Hosting.md). Use the matching child checkout and dedicated venv for each environment. The existing private parent .env supplies individually scoped credentials.
 
-```sh
-cd /home/dnatechy/api.kallah.in
-bash Scripts/hosting/deploy.sh
-```
+| Checkout | Branch | Prefix | Direct API base | Release bucket |
+| --- | --- | --- | --- | --- |
+| dev | Dev_v01 | LD | https://api.kallah.in/dev | kallah-dev |
+| tst | Test_v01 | LT | https://api.kallah.in/tst | kallah-tst |
+| prd | prd_v01 | LP | https://api.kallah.in/prd | kallah |
 
-`Scripts/hosting/deploy.sh` is now a small compatibility launcher. Actual pull,
-install, restart, verification and safety scripts live in `.ai/scripts/hosting/`.
-The common script resolves the same project root from its new location; branch,
-repository, source and secret checks retain their existing behavior.
-
-This local reorganization did not run that command, deploy hosting, edit server
-configuration, change its external venv or execute production SQL. Existing
-runtime `.env`, Passenger `tmp/`, uploads and logs retain their runtime paths.
+From the selected child checkout, run `KALLAH_PYTHON=/absolute/child/venv/bin/python bash Scripts/hosting/deploy.sh --check`. This verifies pinned WSGI identity, selected MySQL schema and R2 connectivity. The standard deploy command pulls the matching branch, performs its preflight and restarts that mount. Existing TST/PRD operation confirmations apply.

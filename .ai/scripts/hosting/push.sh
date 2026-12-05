@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Server -> GitHub Publish. Never force-push.
+# Push only explicitly staged paths to the matching environment branch. Never force-push.
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
-require_publish_repo
+require_environment_repo
 message="${1:-Update KALLAH API from MilesWeb}"
-guard_tracked_secrets
-git add -A
-guard_tracked_secrets
-printf 'Files staged for commit:\n'
-git diff --cached --name-only
+guard_staged_secrets
+printf "Staged changes (only these will be committed):\n"
+git diff --cached --name-status
+git status --short
+confirm_environment_action push
 if git diff --cached --quiet; then
-  echo "No new changes to commit; checking for earlier unpushed commits."
+  [[ -z "$(git status --porcelain)" ]] || fail "No staged changes; explicitly git add the intended paths."
+  echo "No new staged changes; checking earlier unpushed commits."
 else
-  echo "Review the paths above. Application source may still contain hardcoded secrets."
   git commit -m "$message"
 fi
-git push origin Publish
-echo "Pushed to origin/Publish."
+git push origin "$DEPLOY_BRANCH"
+echo "Pushed to origin/$DEPLOY_BRANCH."
