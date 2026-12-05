@@ -88,8 +88,10 @@ class Phase0SyncTests(unittest.TestCase):
                  (8,12,'Other Tenant','Private Branch','OTHER001','BR002','active','active',0)
             """))
             db.execute(text("INSERT INTO org_plans VALUES (2,'diamond')"))
-            db.execute(text("INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform)
-                VALUES(21,7,11,1,'android')"))
+            db.execute(text("""
+                INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform)
+                VALUES(21,7,11,1,'android')
+            """))
             db.execute(text("""
                 INSERT INTO org_licenses VALUES
                   (1,7,11,2,'active'),(2,8,12,2,'active')
