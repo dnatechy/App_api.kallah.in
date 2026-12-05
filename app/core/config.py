@@ -98,7 +98,15 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         if not live_name or "$" in live_name:
             raise RuntimeError("Could not determine the legacy root database from the shared .env")
         if database_name.casefold() == live_name.casefold():
-            raise RuntimeError(f"Isolated database overlaps the legacy root default: DB_NAME_ISOLATED_{suffix}")
+            # Owner confirmed the existing default database and unscoped
+            # security keys belong to DEV. Only that exact legacy binding may
+            # coexist with /dev. Other overlaps remain forbidden.
+            if sector != "dev" or active != "dev" or override:
+                raise RuntimeError(f"Isolated database overlaps the legacy root default: DB_NAME_ISOLATED_{suffix}")
+            for key in ("APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX",
+                        "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
+                if selected[key] != (values.get(key) or "").strip():
+                    raise RuntimeError(f"DEV legacy key mismatch: {key}")
 
     for key in (
         "KALLAH_SQLITE_KEK_HEX",

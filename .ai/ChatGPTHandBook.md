@@ -1,3 +1,7 @@
+## 2026-12-05 — Existing DEV binding compatibility
+
+Owner confirmed the existing unscoped keys and legacy default database belong to DEV. The hosted configuration allows the existing DEV database overlap only with the exact legacy DEV security keys and no alternate DB override; other overlaps and cross-sector key reuse remain rejected. Root legacy routing is coordinated in Hosting_v01. Preserve encrypted device and license records; do not reset or rotate existing keys. Source review only; hosted resource checks and actual device acceptance pending.
+
 ## 2026-12-04 — Opt-in 60-second mobile management proof
 
 User approved common 60-second fingerprint reuse for normal Admin actions, with

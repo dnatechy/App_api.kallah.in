@@ -1,3 +1,7 @@
+## 2026-12-05 — Existing DEV binding compatibility
+
+Owner confirmed the existing unscoped keys and legacy default database belong to DEV. The hosted configuration allows the existing DEV database overlap only with the exact legacy DEV security keys and no alternate DB override; other overlaps and cross-sector key reuse remain rejected. Root legacy routing is coordinated in Hosting_v01. Preserve encrypted device and license records; do not reset or rotate existing keys. Source review only; hosted resource checks and actual device acceptance pending.
+
 ## 2026-12-05 — Environment API mounting
 
 Hosting_v01 routes marked activation to Dev_v01 (/dev, LD), Test_v01 (/tst, LT) or prd_v01 (/prd, LP). The process selects its DB and bucket from the private parent .env. Legacy root clients retain their previous bindings via a frozen Publish checkout. Public PRD releases accept the production bucket and legacy unmarked manifests. Environment preflight checks database identity, bucket, API identity and conflicting headers. The updated v2 test fixture includes the tenant code, branch code and registered platform read by session validation.
