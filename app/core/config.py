@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,6 +16,7 @@ _HOSTED_MAP = {
     "tst": ("dnatechy_kallah_tst", "kallah-tst"),
     "prd": ("dnatechy_kallah_prd", "kallah"),
 }
+_LICENSE_PREFIXES = {"dev": "LD", "tst": "LT", "prd": "LP"}
 _SCOPED_REQUIRED = (
     "DB_NAME",
     "DB_USER",
@@ -32,6 +34,7 @@ _SCOPED_OPTIONAL = {
     "KALLAH_PLATFORM_ADMIN_ENABLED": "false",
     "KALLAH_ADMIN_CODE_SECRET_HEX": "",
 }
+_CHECK_SETTINGS = ("CHECK_USERNAME", "CHECK_PASSWORD_HASH", "CHECK_SESSION_SECRET")
 _SHARED_DEFAULTS = {
     "DB_PROVIDER": "mysql", "DB_HOST": "localhost", "DB_PORT": "3306",
     "DB_CHARSET": "utf8mb4", "DB_TIMEZONE": "+00:00", "DB_POOL_SIZE": "2",
@@ -64,8 +67,38 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
             raise RuntimeError(f"Missing isolated configuration: {key}_{suffix}")
         selected[key] = value
 
-    if (selected["DB_NAME"], selected["R2_BUCKET"]) != _HOSTED_MAP[sector]:
+    database_name, bucket = _HOSTED_MAP[sector]
+    # Keep legacy DB_NAME_DEV/TST intact when the live root still uses them.
+    override = (values.get(f"DB_NAME_ISOLATED_{suffix}") or "").strip()
+    if override and sector != "prd":
+        if not re.fullmatch(r"dnatechy_[A-Za-z0-9_]{1,55}", override):
+            raise RuntimeError(f"Invalid isolated configuration: DB_NAME_ISOLATED_{suffix}")
+        database_name = override
+        selected["DB_NAME"] = override
+        for other, (other_default, _) in _HOSTED_MAP.items():
+            if other == sector:
+                continue
+            other_suffix = other.upper()
+            other_override = (
+                (values.get(f"DB_NAME_ISOLATED_{other_suffix}") or "").strip()
+                if other != "prd" else ""
+            )
+            if database_name in {other_override or other_default, other_default}:
+                raise RuntimeError("Isolated database is assigned to another environment")
+    if selected["DB_NAME"] != database_name or selected["R2_BUCKET"] != bucket:
         raise RuntimeError("Isolated database or bucket mapping does not match hosting sector")
+
+    if sector != "prd":
+        active = (values.get("DB_DEFAULT_ENV") or "dev").strip().lower()
+        if active not in _HOSTED_MAP:
+            active = "dev"
+        legacy_default = values.get("DB_NAME") if active == "dev" else _HOSTED_MAP[active][0]
+        live_name = (values.get(f"DB_NAME_{active.upper()}") or "").strip()
+        live_name = live_name or (legacy_default or "").strip()
+        if not live_name or "$" in live_name:
+            raise RuntimeError("Could not determine the legacy root database from the shared .env")
+        if database_name.casefold() == live_name.casefold():
+            raise RuntimeError(f"Isolated database overlaps the legacy root default: DB_NAME_ISOLATED_{suffix}")
 
     for key in (
         "KALLAH_SQLITE_KEK_HEX",
@@ -96,14 +129,13 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         if not valid:
             raise RuntimeError("Missing or invalid isolated Admin secret")
 
-    # Existing common test switch remains available only to DEV/TST.
-    # Production can never enable test-device activation.
+    # Legacy name: this switch gates REAL activation, login, refresh and
+    # authenticated sync. Preserve the owner's existing explicit enable/disable
+    # setting in every sector; it does not bypass credential validation.
     device_test = (values.get("KALLAH_DEVICE_TEST_ENABLED") or "false").strip().lower()
     if device_test not in ("true", "false"):
         raise RuntimeError("KALLAH_DEVICE_TEST_ENABLED must be true or false")
-    selected["KALLAH_DEVICE_TEST_ENABLED"] = (
-        device_test if sector in ("dev", "tst") else "false"
-    )
+    selected["KALLAH_DEVICE_TEST_ENABLED"] = device_test
 
     for key, default in _SHARED_DEFAULTS.items():
         selected[key] = (values.get(key) or default).strip()
@@ -156,6 +188,11 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
             continue
         other_suffix = other.upper()
         for key in unique_credentials:
+            # Temporary owner-approved shared MySQL account for DEV/TST only.
+            # PRD deployment still requires independent credentials; R2 and
+            # cryptographic secrets must remain unique in every environment.
+            if {sector, other} == {"dev", "tst"} and key in ("DB_USER", "DB_PASSWORD"):
+                continue
             candidate = (values.get(f"{key}_{other_suffix}") or "").strip()
             if candidate and candidate == selected.get(key, ""):
                 raise RuntimeError(f"Shared isolated credential is not allowed: {key}")
@@ -180,7 +217,27 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
         "KALLAH_PHASE1_SUPPLIER_ENABLED": "false",
         "KALLAH_PHASE1_QA_ENABLED": "false",
     })
+    for key in _CHECK_SETTINGS:
+        selected[key] = (values.get(key) or "").strip()
     os.environ.update(selected)
+
+def license_key_prefix() -> str:
+    """Issue marked keys on pinned mounts and preserve legacy LC issuance elsewhere."""
+    return _LICENSE_PREFIXES.get(os.getenv("KALLAH_DEPLOY_ENV"), "LC")
+
+
+def license_key_environment(key: str) -> str | None:
+    prefix = key.strip().upper().partition("-")[0]
+    return next((env for env, marker in _LICENSE_PREFIXES.items() if marker == prefix), None)
+
+
+def hosted_environment_identity() -> dict:
+    """Public routing identity only for server-pinned API instances."""
+    sector = os.getenv("KALLAH_DEPLOY_ENV")
+    if sector not in _HOSTED_MAP:
+        return {}
+    return {"environment": sector, "api_base_url": f"https://api.kallah.in/{sector}"}
+
 
 def load_settings() -> dict:
     sector = _hosted_sector(_ROOT)
