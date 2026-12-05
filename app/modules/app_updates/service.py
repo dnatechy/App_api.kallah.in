@@ -93,10 +93,12 @@ def latest_release(app: str, platform: str, *, environment: str | None = None) -
     except Exception:
         raise ApiError(503, "UPDATE_STORAGE_UNAVAILABLE", "App update storage is unavailable") from None
 
-    if environment and bucket != f"kallah-{environment}":
+    expected_bucket = "kallah" if environment == "prd" else f"kallah-{environment}"
+    if environment and bucket != expected_bucket:
         raise ApiError(503, "UPDATE_STORAGE_UNAVAILABLE", "App update storage is unavailable")
     manifest = _read_manifest(client, bucket, f"app-updates/{app}/{platform}/latest.json")
-    if environment and manifest.get("environment") != environment:
+    release_environment = manifest.get("environment", "prd")
+    if environment and release_environment != environment:
         raise _fail_manifest()
     if not {"version", "version_code", "sha256", "force_update", "release_notes"}.issubset(manifest):
         raise _fail_manifest()

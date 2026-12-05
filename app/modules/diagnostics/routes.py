@@ -65,7 +65,7 @@ def r2():
 _MONITOR_BASES = {
     "dev": "https://api.kallah.in/dev",
     "tst": "https://api.kallah.in/tst",
-    "prd": "https://api.kallah.in",
+    "prd": "https://api.kallah.in/prd",
 }
 _MONITOR_PATH = "/api/v1/diagnostics/environment"
 _MAX_REPORT_BYTES = 64 * 1024

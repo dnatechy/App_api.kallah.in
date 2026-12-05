@@ -277,6 +277,10 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         self.client, self.engine = self.base.client, self.base.engine
         self.inst = '11111111-1111-4111-8111-111111111111'
         with self.engine.begin() as db:
+            # Session validation reads the same identity columns as the hosted schema.
+            db.execute(text("ALTER TABLE org_tenants ADD COLUMN tenant_code TEXT DEFAULT 'TEST'"))
+            db.execute(text("ALTER TABLE org_tenants ADD COLUMN branch_code TEXT DEFAULT 'TEST'"))
+            db.execute(text("ALTER TABLE org_devices ADD COLUMN platform TEXT DEFAULT 'android'"))
             db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
             db.execute(text("UPDATE org_devices SET installation_instance_id=:inst"), {'inst': self.inst})
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))

@@ -18,12 +18,9 @@ if (( install == 0 && supabase == 1 )); then
 fi
 require_environment_repo
 if (( check_only == 1 )); then
-  [[ "$DEPLOY_ENV" != PRD ]] || fail "--check is for DEV/TST only."
   (( install == 1 && supabase == 0 )) || fail "--check cannot be combined with install options."
 fi
-if (( install == 1 )) || [[ "$DEPLOY_ENV" != PRD ]]; then
-  guard_environment_install
-fi
+guard_environment_install
 
 check_environment() {
   "$KALLAH_PYTHON" -B "$HOSTING_SCRIPT_DIR/verify_api.py" --environment "$DEPLOY_ENV"
@@ -42,8 +39,6 @@ if (( install == 1 )); then
     bash "$HOSTING_SCRIPT_DIR/install.sh"
   fi
 fi
-if [[ "$DEPLOY_ENV" != PRD ]]; then
-  check_environment
-fi
+check_environment
 bash "$HOSTING_SCRIPT_DIR/restart.sh"
 echo "Deployment finished. Verify the API URL and cPanel error logs."

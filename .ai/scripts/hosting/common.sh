@@ -12,13 +12,13 @@ fail() {
 require_environment_repo() {
   command -v git >/dev/null 2>&1 || fail "Git is not installed."
   cd "$PROJECT_ROOT"
-  [[ -d .git ]] || fail "Not an independent Git checkout: $PROJECT_ROOT"
+  [[ -e .git && "$(git rev-parse --show-toplevel)" == "$PROJECT_ROOT" ]] || fail "Not an independent Git checkout: $PROJECT_ROOT"
   local base actual_branch
   base="$(cd -- "$HOME/api.kallah.in" && pwd -P)" || fail "Hosting root not found."
   case "$(pwd -P)" in
     "$base/dev") DEPLOY_ENV=DEV; DEPLOY_BRANCH=Dev_v01 ;;
     "$base/tst") DEPLOY_ENV=TST; DEPLOY_BRANCH=Test_v01 ;;
-    "$base/prd") DEPLOY_ENV=PRD; DEPLOY_BRANCH=Publish ;;
+    "$base/prd") DEPLOY_ENV=PRD; DEPLOY_BRANCH=prd_v01 ;;
     *) fail "Unapproved checkout location. Legacy production root is intentionally excluded." ;;
   esac
   actual_branch="$(git branch --show-current)"
@@ -37,26 +37,17 @@ confirm_environment_action() {
 guard_environment_install() {
   [[ -n "${KALLAH_PYTHON:-}" ]] || fail "Set KALLAH_PYTHON to this environment's dedicated Python executable."
   [[ -x "$KALLAH_PYTHON" ]] || fail "KALLAH_PYTHON is not an executable Python path."
-  if [[ "$DEPLOY_ENV" != PRD ]]; then
-    # venv/bin/python often links to the same base interpreter. Compare prefixes.
-    "$KALLAH_PYTHON" -B - "$HOME/virtualenv/api.kallah.in" <<'PY' || fail "Use the dedicated DEV/TST virtualenv."
+  "$KALLAH_PYTHON" -B - "$HOME/virtualenv/api.kallah.in" "$DEPLOY_ENV" <<'PYTHON' || fail "Use a dedicated child virtualenv."
 import sys
 from pathlib import Path
 
-live = Path(sys.argv[1]).resolve()
 current = Path(sys.prefix).resolve()
-if sys.prefix == sys.base_prefix or current.is_relative_to(live):
+layout = Path(sys.argv[1]).resolve()
+if sys.prefix == sys.base_prefix or current == layout:
     raise SystemExit(1)
-PY
-    return
-  fi
-  local legacy_python selected_real legacy_real
-  selected_real="$(readlink -f -- "$KALLAH_PYTHON")" || fail "Cannot resolve KALLAH_PYTHON."
-  legacy_python="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
-  if [[ -x "$legacy_python" ]]; then
-    legacy_real="$(readlink -f -- "$legacy_python")" || fail "Cannot resolve the existing live Python environment."
-    [[ "$selected_real" != "$legacy_real" ]] || fail "Refusing to install into the existing live API virtualenv."
-  fi
+if current.is_relative_to(layout) and current.relative_to(layout).parts[0] != sys.argv[2].lower():
+    raise SystemExit(1)
+PYTHON
 }
 
 guard_staged_secrets() {

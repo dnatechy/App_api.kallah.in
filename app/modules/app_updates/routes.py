@@ -21,7 +21,10 @@ def latest():
     identity = hosted_environment_identity()
     if identity.get("environment") in ("dev", "tst") and app == "kallah-pos":
         return _device_release(app, platform, identity)
-    return success({**latest_release(app, platform), **identity})
+    if identity:
+        release = latest_release(app, platform, environment=identity["environment"])
+        return success({**release, **identity})
+    return success(latest_release(app, platform))
 
 
 @require_authentication

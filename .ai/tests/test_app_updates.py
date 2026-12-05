@@ -93,6 +93,22 @@ class AppUpdateTests(unittest.TestCase):
                     self.assertEqual(response.get_json()["data"]["environment"], "dev")
                     self.assertEqual(self.r2.signed[0][1]["Bucket"], "kallah-dev")
 
+    def test_prd_release_allows_legacy_manifest_and_rejects_foreign_manifest(self):
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "prd"}):
+            for marker in (None, "prd", "dev", "tst"):
+                if marker is None:
+                    self.r2.manifest.pop("environment", None)
+                else:
+                    self.r2.manifest["environment"] = marker
+                self.r2.signed.clear()
+                response = self.get()
+                if marker in ("dev", "tst"):
+                    self.assertEqual(response.status_code, 503)
+                    self.assertFalse(self.r2.signed)
+                else:
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(self.r2.signed[0][1]["Bucket"], "kallah")
+
     def test_existing_null_template_is_unpublished_without_signing(self):
         self.r2.manifest = {"version": None, "version_code": None, "apk_key": None,
                             "sha256": None, "force_update": False, "release_notes": ""}
@@ -286,14 +302,13 @@ class HostedEnvironmentTests(unittest.TestCase):
                     database._resolve_db_name("prd")
                 self.assertEqual(app.test_client().get("/", headers={"X-Kallah-Env":"prd"}).status_code, 409)
                 self.assertEqual(app.test_client().get("/").status_code, 200)
-                for other in ("DEV", "PRD"):
-                    values[f"DB_USER_{other}"] = values["DB_USER_TST"]
-                    values[f"DB_PASSWORD_{other}"] = values["DB_PASSWORD_TST"]
+                values["DB_USER_DEV"] = values["DB_USER_TST"]
+                values["DB_PASSWORD_DEV"] = values["DB_PASSWORD_TST"]
                 path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
                 config._load_hosted_settings(root, "tst")
                 self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_tst")
                 self.assertEqual(bucket_name(), "kallah-tst")
-                for duplicate_key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
+                for duplicate_key in ("DB_USER", "DB_PASSWORD", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
                     values[f"{duplicate_key}_PRD"] = values[f"{duplicate_key}_TST"]
                     path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
                     with self.assertRaisesRegex(RuntimeError, f"Shared isolated credential is not allowed: {duplicate_key}"):
@@ -383,6 +398,26 @@ class HostedEnvironmentTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 409)
                 engine.assert_not_called()
+
+    def test_all_marked_licenses_match_only_their_own_mount(self):
+        from app.core.config import hosted_environment_identity, license_key_environment, license_key_prefix
+        from app.modules.devices import service as devices
+        for sector, prefix in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
+            with self.subTest(sector=sector), patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": sector}):
+                self.assertEqual(license_key_prefix(), prefix)
+                self.assertEqual(license_key_environment(prefix + "-ABCD-2345"), sector)
+                self.assertIsNone(license_key_environment("LC-ABCD-2345"))
+                self.assertEqual(hosted_environment_identity()["api_base_url"], "https://api.kallah.in/" + sector)
+                client = create_app({"TESTING": True}).test_client()
+                for other in {"LD", "LT", "LP"} - {prefix}:
+                    with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as db:
+                        response = client.post("/api/v1/devices/activation-check", json={
+                            "email": "test@example.invalid", "password": "test-password",
+                            "platform": "android", "activation_key": other + "-ABCD-2345",
+                            "installation_key": "DA-ABCD-2345",
+                        })
+                        self.assertEqual(response.status_code, 409)
+                        db.assert_not_called()
 
     def test_phase2_identity_comes_from_server_not_request(self):
         from app.core.config import hosted_environment_identity

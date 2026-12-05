@@ -16,7 +16,7 @@ _HOSTED_MAP = {
     "tst": ("dnatechy_kallah_tst", "kallah-tst"),
     "prd": ("dnatechy_kallah_prd", "kallah"),
 }
-_LICENSE_PREFIXES = {"dev": "LD", "tst": "LT"}
+_LICENSE_PREFIXES = {"dev": "LD", "tst": "LT", "prd": "LP"}
 _SCOPED_REQUIRED = (
     "DB_NAME",
     "DB_USER",
@@ -191,7 +191,7 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
             # Temporary owner-approved shared MySQL account for DEV/TST only.
             # PRD deployment still requires independent credentials; R2 and
             # cryptographic secrets must remain unique in every environment.
-            if sector in ("dev", "tst") and key in ("DB_USER", "DB_PASSWORD"):
+            if {sector, other} == {"dev", "tst"} and key in ("DB_USER", "DB_PASSWORD"):
                 continue
             candidate = (values.get(f"{key}_{other_suffix}") or "").strip()
             if candidate and candidate == selected.get(key, ""):
@@ -222,7 +222,7 @@ def _load_hosted_settings(root: Path, sector: str) -> None:
     os.environ.update(selected)
 
 def license_key_prefix() -> str:
-    """Keep LC for production and issue route-marked licenses in DEV and TST."""
+    """Issue marked keys on pinned mounts and preserve legacy LC issuance elsewhere."""
     return _LICENSE_PREFIXES.get(os.getenv("KALLAH_DEPLOY_ENV"), "LC")
 
 
@@ -236,8 +236,7 @@ def hosted_environment_identity() -> dict:
     sector = os.getenv("KALLAH_DEPLOY_ENV")
     if sector not in _HOSTED_MAP:
         return {}
-    suffix = "" if sector == "prd" else "/" + sector
-    return {"environment": sector, "api_base_url": "https://api.kallah.in" + suffix}
+    return {"environment": sector, "api_base_url": f"https://api.kallah.in/{sector}"}
 
 
 def load_settings() -> dict:

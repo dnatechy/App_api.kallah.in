@@ -1,3 +1,7 @@
+## Current API routing (2026-12-05)
+
+Hosting_v01 is the common entry point. The child mapping is dev = Dev_v01, tst = Test_v01 and prd = prd_v01. Publish is the preserved legacy snapshot. This mapping supersedes older phase notes below. Production or hosting deployment still requires an explicit owner instruction.
+
 # KALLAH API project instructions
 
 Read `.ai/project.md`, `.ai/ChatGPTHandBook.md` and `.ai/docs/build/Commands.md` for current context and verification commands.

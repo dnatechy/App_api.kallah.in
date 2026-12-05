@@ -1,3 +1,9 @@
+## 2026-12-05 — Environment API mounting
+
+Hosting_v01 routes marked activation to Dev_v01 (/dev, LD), Test_v01 (/tst, LT) or prd_v01 (/prd, LP). The process selects its DB and bucket from the private parent .env. Legacy root clients retain their previous bindings via a frozen Publish checkout. Public PRD releases accept the production bucket and legacy unmarked manifests. Environment preflight checks database identity, bucket, API identity and conflicting headers. The updated v2 test fixture includes the tenant code, branch code and registered platform read by session validation.
+
+54 focused tests passed locally on this branch with synthetic providers, including update, identity, system sync, replay, branch isolation and v2 checkpoints. Look in Hosting_v01 for the common gateway, cPanel mount and rollback guide. Live resources, real devices and installers need hosting acceptance.
+
 ## 2026-12-04 — Phase 3 monitoring source
 
 The optional HTTPS /check portal is authenticated by the shared .env username

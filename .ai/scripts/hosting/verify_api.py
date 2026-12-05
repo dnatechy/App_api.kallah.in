@@ -19,7 +19,8 @@ def check_resources(environment: str) -> None:
     from app.integrations.r2 import bucket_name, check_r2
 
     database_name = required("DB_NAME")
-    if current_db_env() != environment or bucket_name() != f"kallah-{environment}":
+    expected_bucket = "kallah" if environment == "prd" else f"kallah-{environment}"
+    if current_db_env() != environment or bucket_name() != expected_bucket:
         raise RuntimeError("Unexpected database environment or R2 bucket")
     try:
         with get_engine().connect() as conn:
@@ -40,7 +41,7 @@ def check_resources(environment: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--environment", choices=("DEV", "TST"))
+    parser.add_argument("--environment", choices=("DEV", "TST", "PRD"))
     args = parser.parse_args()
     environment = args.environment.lower() if args.environment else None
     if environment and (PROJECT_ROOT.name != environment or PROJECT_ROOT.parent.name != "api.kallah.in"):
