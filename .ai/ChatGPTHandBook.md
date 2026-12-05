@@ -1,3 +1,7 @@
+## 2026-12-05 — Owner-approved temporary shared MySQL account
+
+All three hosted sectors may temporarily use the same MySQL username/password. DB selection remains pinned by server checkout and the three database names remain distinct. The existing suffixed DB_USER/DB_PASSWORD settings still support separate accounts later without code changes. Do not add a new environment file or flag. R2 credentials and application/encryption/signing keys must remain distinct across sectors. A shared DB account is not a database-grant security boundary; separate scoped accounts are recommended when the owner is ready. Source review only; live preflight and real-device tests pending.
+
 ## 2026-12-04 — Opt-in 60-second mobile management proof
 
 User approved common 60-second fingerprint reuse for normal Admin actions, with
