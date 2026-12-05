@@ -43,6 +43,16 @@ class OperationalSyncTests(unittest.TestCase):
         ss_engine.start(); self.addCleanup(ss_engine.stop)
         sync_engine = patch('app.modules.sync.service.get_engine', return_value=self.engine)
         sync_engine.start(); self.addCleanup(sync_engine.stop)
+        from app.core import business_access
+        original_policy_loader = business_access._load_policy
+        def diagnose_policy_loader(db, scope, sid):
+            try:
+                return original_policy_loader(db, scope, sid)
+            except Exception as exc:
+                print('SYNC_POLICY_FIXTURE_DIAGNOSTIC', type(exc).__name__, str(exc)[:600])
+                raise
+        policy_debug = patch.object(business_access, '_load_policy', side_effect=diagnose_policy_loader)
+        policy_debug.start(); self.addCleanup(policy_debug.stop)
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
