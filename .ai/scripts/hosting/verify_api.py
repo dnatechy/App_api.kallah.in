@@ -1,4 +1,4 @@
-"""Verify the three publicly mounted identities and the common gateway route without credentials."""
+"""Read-only local or public checks for the single Passenger gateway."""
 import http.client
 import json
 import sys
@@ -9,7 +9,7 @@ HEALTH = "/api/v1/health"
 
 
 def probe(path, headers=None, payload=None):
-    connection = http.client.HTTPSConnection(HOST, timeout=12)
+    connection = http.client.HTTPSConnection(HOST, timeout=55)
     try:
         connection.request("GET" if payload is None else "POST", path, body=payload, headers=headers or {})
         response = connection.getresponse()
@@ -18,39 +18,45 @@ def probe(path, headers=None, payload=None):
         connection.close()
 
 
-def main(direct_only=False):
+def local_probe(path, headers=None, payload=None):
+    from werkzeug.test import Client
+    from werkzeug.wrappers import Response
+    from passenger_wsgi import application
+    client = Client(application, Response, use_cookies=False)
+    response = client.open(path, base_url="https://" + HOST, method="GET" if payload is None else "POST",
+                           headers=headers, data=payload, buffered=True)
+    return response.status_code, response.get_json()
+
+
+def main(check=probe):
+    status, reply = check(HEALTH)
+    if status != 200 or (reply or {}).get("data", {}).get("status") != "ok":
+        raise SystemExit("Legacy compatibility health failed")
     for env, marker in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
-        routes = [("/" + env + HEALTH, {})]
-        if not direct_only:
-            routes.append((HEALTH, {"X-Kallah-Route": env}))
-        for path, headers in routes:
-            status, reply = probe(path, headers)
-            data = reply.get("data", {})
+        for path, headers in (("/" + env + HEALTH, {}), (HEALTH, {"X-Kallah-Route": env})):
+            status, reply = check(path, headers)
+            data = (reply or {}).get("data", {})
             if status != 200 or data.get("environment") != env or data.get("api_base_url") != f"https://{HOST}/{env}":
                 raise SystemExit(f"{env}: health identity failed on {path}")
         wrong = "tst" if env == "dev" else "dev"
-        status, _ = probe("/" + env + HEALTH, {"X-Kallah-Env": wrong})
-        if status != 409:
-            raise SystemExit(f"{env}: direct header check failed")
-        if direct_only:
-            continue
-        status, _ = probe("/api/v1/devices/activation-check",
-                          {"Content-Type": "application/json", "X-Kallah-Env": wrong},
-                          json.dumps({"activation_key": marker + "-AAAA-2222"}))
-        if status != 409:
-            raise SystemExit(f"{env}: common license routing check failed")
-        print(f"{env}: direct and common identity OK")
-    print("Gateway routes OK")
+        for path, headers, payload in (
+            ("/" + env + HEALTH, {"X-Kallah-Env": wrong}, None),
+            ("/" + env + HEALTH, {"X-Kallah-Route": wrong}, None),
+            ("/api/v1/devices/activation-check",
+             {"Content-Type": "application/json", "X-Kallah-Env": wrong},
+             json.dumps({"activation_key": marker + "-AAAA-2222"})),
+        ):
+            status, _ = check(path, headers, payload)
+            if status != 409:
+                raise SystemExit(f"{env}: routing conflict was not rejected")
+        print(f"{env}: direct and common identity OK", flush=True)
+    print("Gateway routes OK", flush=True)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--before-restart"]:
         sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-        from passenger_wsgi import legacy_application
-        response = legacy_application().test_client().get(HEALTH)
-        if response.status_code != 200 or response.get_json()["data"]["status"] != "ok":
-            raise SystemExit("Legacy compatibility health failed")
-        main(direct_only=True)
+        main(local_probe)
     elif not sys.argv[1:]:
         main()
     else:

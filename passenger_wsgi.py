@@ -1,9 +1,11 @@
-"""Root Passenger gateway. Each mounted API has a separate Python process and credentials."""
-import http.client
+"""One Passenger mount; scoped API requests run in the same venv, isolated processes."""
 import io
 import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 
@@ -13,11 +15,14 @@ HOST = "api.kallah.in"
 ENVIRONMENTS = {"LD": "dev", "LT": "tst", "LP": "prd"}
 ACTIVATION = {"/api/v1/devices/activate", "/api/v1/devices/activation-check"}
 MAX_BYTES = 2 * 1024 * 1024
-# Forward only API headers. The caller cannot supply an upstream host or proxy identity.
-HEADERS = {"ACCEPT", "AUTHORIZATION", "COOKIE", "ORIGIN", "X_CSRF_TOKEN", "IF_NONE_MATCH",
-           "ACCESS_CONTROL_REQUEST_METHOD", "ACCESS_CONTROL_REQUEST_HEADERS", "USER_AGENT", "X_KALLAH_ENV"}
-HOP_HEADERS = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-               "te", "trailer", "transfer-encoding", "upgrade"}
+MAX_META = 64 * 1024
+MAX_RESPONSE = 64 * 1024 * 1024
+# Snapshot before the legacy app loads and mutates its own process environment.
+BASE_ENV = dict(os.environ)
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+       "te", "trailer", "transfer-encoding", "upgrade"}
+CGI_KEYS = {"REQUEST_METHOD", "SCRIPT_NAME", "PATH_INFO", "QUERY_STRING", "CONTENT_TYPE",
+            "CONTENT_LENGTH", "SERVER_NAME", "SERVER_PORT", "SERVER_PROTOCOL", "REMOTE_ADDR"}
 
 
 def error(start, status, code):
@@ -29,8 +34,6 @@ def error(start, status, code):
 
 @lru_cache(maxsize=1)
 def legacy_application():
-    # The frozen Publish checkout reads the original settings and session keys.
-    # Never import a nested checkout into this process.
     if not (LEGACY / "app/__init__.py").is_file() or not (LEGACY / ".env").is_file():
         raise RuntimeError("Legacy checkout unavailable")
     sys.path.insert(0, str(LEGACY))
@@ -40,51 +43,140 @@ def legacy_application():
     return app.create_app()
 
 
+def read_meta(stream):
+    line = stream.readline(MAX_META + 1)
+    if len(line) > MAX_META or not line.endswith(b"\n"):
+        raise ValueError("Invalid worker metadata")
+    return json.loads(line)
+
+
+def python_executable():
+    # Passenger may report a base interpreter in sys.executable. Prefer its venv.
+    candidate = Path(sys.prefix) / "bin/python"
+    return str(candidate) if candidate.is_file() else sys.executable
+
+
+def worker(sector, fd):
+    if sector not in ENVIRONMENTS.values():
+        raise ValueError("Unknown sector")
+    root = ROOT / sector
+    sys.path.insert(0, str(root))
+    import app
+    if Path(app.__file__).resolve() != root / "app/__init__.py":
+        raise RuntimeError("Unexpected child application")
+    api = app.create_app()
+    if os.getenv("KALLAH_DEPLOY_ENV") != sector:
+        raise RuntimeError("Unexpected worker environment")
+    environ = read_meta(sys.stdin.buffer)
+    body = sys.stdin.buffer.read(MAX_BYTES + 1)
+    if len(body) > MAX_BYTES or len(body) != int(environ["CONTENT_LENGTH"]):
+        raise ValueError("Invalid worker body")
+    environ.update({"wsgi.version": (1, 0), "wsgi.url_scheme": "https", "wsgi.input": io.BytesIO(body),
+                    "wsgi.errors": sys.stderr, "wsgi.multithread": False,
+                    "wsgi.multiprocess": True, "wsgi.run_once": True})
+    with os.fdopen(fd, "wb") as output:
+        pending = None
+        sent = False
+        size = 0
+
+        def write(data):
+            nonlocal sent, size
+            if not isinstance(data, bytes) or pending is None:
+                raise ValueError("Invalid WSGI response")
+            if not sent:
+                header = json.dumps(pending).encode() + b"\n"
+                if len(header) > MAX_META:
+                    raise ValueError("Response metadata too large")
+                output.write(header)
+                sent = True
+            size += len(data)
+            if size > MAX_RESPONSE:
+                raise ValueError("Response too large")
+            output.write(data)
+
+        def start(status, headers, exc_info=None):
+            nonlocal pending
+            if exc_info and sent:
+                raise exc_info[1].with_traceback(exc_info[2])
+            if pending is not None and not exc_info:
+                raise RuntimeError("Duplicate start_response")
+            pending = (status, [(k, v) for k, v in headers if k.lower() not in HOP])
+            return write
+
+        result = api(environ, start)
+        try:
+            for chunk in result:
+                if chunk:
+                    write(chunk)
+            if not sent:
+                write(b"")
+        finally:
+            if hasattr(result, "close"):
+                result.close()
+
+
 def forward(environ, start, sector, path, body):
     query = environ.get("QUERY_STRING", "")
-    if not re.fullmatch(r"/(?:api/v1/[A-Za-z0-9_/-]+|check)", path):
-        return error(start, "400 Bad Request", "INVALID_ROUTE")
     if not query.isascii() or any(ord(c) < 33 or ord(c) == 127 for c in query):
         return error(start, "400 Bad Request", "INVALID_QUERY")
-    target = "/" + sector + path + ("?" + query if query else "")
-    headers = {name.replace("_", "-"): environ["HTTP_" + name] for name in HEADERS
-               if "HTTP_" + name in environ}
-    if environ.get("CONTENT_TYPE"):
-        headers["Content-Type"] = environ["CONTENT_TYPE"]
-    connection = http.client.HTTPSConnection(HOST, timeout=20)
+    # Keep standard request fields and application headers, not proxy identity or hop headers.
+    denied = HOP | {"host", "forwarded", "x-real-ip", "x-kallah-route"}
+    meta = {k: v for k, v in environ.items() if isinstance(v, str) and (
+        k in CGI_KEYS or (k.startswith("HTTP_") and not k.startswith("HTTP_X_FORWARDED_")
+                          and k[5:].replace("_", "-").lower() not in denied))}
+    meta.update({"SCRIPT_NAME": "/" + sector, "PATH_INFO": path, "CONTENT_LENGTH": str(len(body)),
+                 "HTTP_HOST": HOST, "SERVER_NAME": HOST, "SERVER_PORT": "443"})
+    payload = json.dumps(meta).encode() + b"\n"
+    if len(payload) > MAX_META:
+        return error(start, "431 Request Header Fields Too Large", "INVALID_REQUEST_METADATA")
+    output = tempfile.TemporaryFile()
     try:
-        connection.request(environ["REQUEST_METHOD"], target, body=body, headers=headers)
-        response = connection.getresponse()
-        excluded = HOP_HEADERS | {h.strip().lower() for h in response.getheader("Connection", "").split(",")}
-        headers_out = [(k, v) for k, v in response.getheaders() if k.lower() not in excluded]
-        # Keep auth material inside the chosen API. Do not follow redirects or retry writes.
-        if 300 <= response.status < 400 and response.status != 304:
-            connection.close()
-            return error(start, "502 Bad Gateway", "UNEXPECTED_UPSTREAM_REDIRECT")
-        start(f"{response.status} {response.reason}", headers_out)
-    except (OSError, ValueError, http.client.HTTPException):
-        connection.close()
+        # No shell, network proxy, public child listener, or retry of a write.
+        # The response FD is private and separate from worker logging.
+        result = subprocess.run([python_executable(), "-E", "-B", str(ROOT / "passenger_wsgi.py"),
+                                 "--worker", sector, str(output.fileno())],
+                                cwd=ROOT / sector, env=BASE_ENV, input=payload + body,
+                                pass_fds=(output.fileno(),), stdout=subprocess.DEVNULL, timeout=45, check=False)
+        if result.returncode:
+            raise RuntimeError("Worker failed")
+        output.seek(0)
+        status, headers = read_meta(output)
+        if not re.fullmatch(r"[1-5][0-9]{2} [^\r\n]+", status):
+            raise ValueError("Invalid worker response status")
+        headers = [(k, v) for k, v in headers]
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        output.close()
         return error(start, "502 Bad Gateway", "ENVIRONMENT_UNAVAILABLE")
+    try:
+        start(status, headers)
+    except BaseException:
+        output.close()
+        raise
 
     def chunks():
         try:
-            while chunk := response.read(65536):
+            while chunk := output.read(65536):
                 yield chunk
         finally:
-            connection.close()
+            output.close()
+    # file_wrapper isn't used: output starts after the private response metadata.
     return chunks()
 
 
 def application(environ, start_response):
     path = environ.get("PATH_INFO", "/")
-    if path.split("/", 2)[:2][-1] in ENVIRONMENTS.values():
-        # A correctly mounted child never reaches the root handler.
-        return error(start_response, "503 Service Unavailable", "PASSENGER_MOUNT_MISSING")
+    first, _, rest = path.lstrip("/").partition("/")
+    direct = first if first in ENVIRONMENTS.values() else None
+    if direct:
+        path = "/" + rest
     route = environ.get("HTTP_X_KALLAH_ROUTE")
     if route is not None and route not in ENVIRONMENTS.values():
         return error(start_response, "400 Bad Request", "INVALID_ENVIRONMENT")
+    if direct and route and direct != route:
+        return error(start_response, "409 Conflict", "ENVIRONMENT_MISMATCH")
+    route = direct or route
     inspect_key = path in ACTIVATION and environ["REQUEST_METHOD"] == "POST"
-    body = None
+    body = b""
     if inspect_key or route is not None or path == "/check":
         if environ.get("wsgi.url_scheme") != "https":
             return error(start_response, "403 Forbidden", "HTTPS_REQUIRED")
@@ -113,9 +205,17 @@ def application(environ, start_response):
         hint = environ.get("HTTP_X_KALLAH_ENV")
         if hint is not None and hint.strip().lower() != route:
             return error(start_response, "409 Conflict", "ENVIRONMENT_MISMATCH")
+        if not direct and not re.fullmatch(r"/(?:api/v1/[A-Za-z0-9_/-]+|check)", path):
+            return error(start_response, "400 Bad Request", "INVALID_ROUTE")
         return forward(environ, start_response, route, path, body)
     try:
         legacy = legacy_application()
     except (ImportError, RuntimeError):
         return error(start_response, "503 Service Unavailable", "LEGACY_API_UNAVAILABLE")
     return legacy(environ, start_response)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4 or sys.argv[1] != "--worker":
+        raise SystemExit(2)
+    worker(sys.argv[2], int(sys.argv[3]))

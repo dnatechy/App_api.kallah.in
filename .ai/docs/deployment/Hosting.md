@@ -1,20 +1,20 @@
-# MilesWeb API checkout and Passenger setup
+# MilesWeb single application / single virtualenv setup
 
-| Application root under ~/api.kallah.in | Git branch | Application URI | R2 bucket |
+| Checkout under ~/api.kallah.in | Branch | Public path | R2 bucket |
 | --- | --- | --- | --- |
-| Root | Hosting_v01 | / | Dispatcher and legacy compatibility |
+| Root | Hosting_v01 | / | Gateway and legacy compatibility |
 | dev | Dev_v01 | /dev | kallah-dev |
 | tst | Test_v01 | /tst | kallah-tst |
 | prd | prd_v01 | /prd | kallah |
 
-Each mount uses passenger_wsgi.py and the callable application in an independent Passenger process. Keep app roots and the private .env outside publicly served static paths. The existing root venv remains the gateway/legacy venv. Use one dedicated venv per child. The child deploy commands accept its Python executable through KALLAH_PYTHON.
+Keep **one** cPanel Python application: api.kallah.in, URI /, startup passenger_wsgi.py, entry point application, Python 3.10. Keep its existing virtualenv at ~/virtualenv/api.kallah.in/3.10 and the single private ~/api.kallah.in/.env. Do not register nested Passenger applications, create separate venvs, or copy credentials into child .env files.
 
-## First cutover
+The root routes marked requests in-process to a local worker launcher, not to HTTP upstreams. Each scoped request launches a short-lived Python process from that same venv, imports only its own checkout, and loads only its pinned settings from the common .env. This is necessary because the backend uses process-global os.environ, app imports and cached DB/R2 clients. No worker is a separately registered cPanel app or listening server. Legacy requests retain the original application in the root Passenger process. Worker execution is bounded to 45 seconds, requests to 2 MiB, responses to 64 MiB; a failed worker returns 502 without retry or cross-environment fallback. Scoped DB pools do not persist across requests. Validate latency, hosting process limits and sync payloads before cutover.
 
-Use the cPanel terminal. Confirm the current root branch, commit, clean tracked files and actual live database, R2 and signing keys before switching the production checkout. Keep the original root environment variables, private .env, and Passenger configuration for rollback. The compatibility snapshot is Publish commit a09799b8fe816b0b78300be5e778986fea91538d. If the live revision differs, reconcile it first. Each existing root session must continue to resolve the same database, including its saved X-Kallah-Env value. Check for overrides supplied by cPanel.
+## Before switching the live checkout
 
-1. Provision the three scoped settings from .env.example in the existing root .env. Use DB_NAME_ISOLATED_DEV or DB_NAME_ISOLATED_TST where a child would overlap the legacy default. Verify the MySQL grants, R2 bucket grants and device lease public keys against the actual POS build.
-2. Stage the legacy checkout **before** switching the live root. From ~/api.kallah.in, use the commands below only for a new sibling path. On a retry, verify the existing sibling HEAD, tracked contents and .env target. Never replace an existing directory or private file.
+1. Confirm the root is Publish at a09799b8fe816b0b78300be5e778986fea91538d with clean tracked files. Verify the actual live database, R2 and signing keys, cPanel overrides and saved client X-Kallah-Env values; preserve original .env and Passenger config. Verify app roots and .env are not publicly served as static paths.
+2. Ensure the sibling ~/kallah-api-legacy is the frozen Publish revision, with clean tracked files and .env referring to the same private root file. For a new sibling only:
 
    ```sh
    git clone --no-hardlinks --no-checkout . ../kallah-api-legacy
@@ -22,36 +22,40 @@ Use the cPanel terminal. Confirm the current root branch, commit, clean tracked 
    ln -s "$PWD/.env" ../kallah-api-legacy/.env
    ```
 
-3. Fetch Hosting_v01 and switch the clean root checkout to that branch during the cutover window. Use a normal Git switch with submodule recursion disabled. The parent tracks three gitlinks. The wrapper attaches each child to the branch named in .gitmodules. It reuses existing matching checkouts, and stops on a wrong branch or remote.
+3. Verify all scoped settings from .env.example, including signing/encryption keys. Preserve legacy DB and signing configuration. If DEV/TST overlaps the actual legacy DB, stop and reconcile the mapping before cutover; do not weaken isolation, rename databases or rotate keys automatically. Verify DB grants, R2 grants, and POS lease public keys. The raw DB/R2 probe is not a substitute for the actual API preflight.
+4. The root and child requirements must match. Do not upgrade a shared live venv without a separately approved maintenance window. Using the existing root venv, run read-only child resource preflight even while root remains on Publish:
 
    ```sh
    cd ~/api.kallah.in
-   git fetch origin Hosting_v01
-   git -c submodule.recurse=false switch Hosting_v01
-   bash Scripts/hosting/deploy.sh --prepare
+   PY="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
+   "$PY" -m pip check
+   for name in dev tst prd; do
+     (cd "$name" && "$PY" -B .ai/scripts/hosting/verify_api.py --environment "${name^^}") || break
+   done
    ```
 
-4. Register the three nested URIs with cPanel. For each child, install its pinned requirements into its own venv. Run its own preflight with the absolute Python path. This checks the actual MySQL database, R2 and WSGI identity. Configure the root Passenger process to resolve its own HTTPS host so it can reach the child mounts.
+   Stop on any failure. No child deploy/restart script is used in this single-mount layout; the old child scripts were written for nested Passenger applications.
 
-   ```sh
-   cd ~/api.kallah.in/dev
-   KALLAH_PYTHON=/actual/dev/venv/bin/python bash Scripts/hosting/deploy.sh --check
-   ```
+## Owner-approved cutover only
 
-   Repeat inside tst and prd with their respective venvs. The direct public health endpoints must answer under all three URIs before enabling the common gateway. If the host cannot provide independent nested mounts, keep the prior root deployment until that dependency is resolved.
+With the current live revision and legacy snapshot verified, fetch Hosting_v01 and use a normal non-recursive switch. Never force, clean or delete child folders.
 
-5. From the root, run the following under its existing venv. Restart checks the child mounts before signalling the root and checks both public routes after the restart. The read-only check may be repeated.
+```sh
+cd ~/api.kallah.in
+git fetch --no-tags git@github-milesweb:dnatechy/App_api.kallah.in.git refs/heads/Hosting_v01:refs/remotes/origin/Hosting_v01
+git -c submodule.recurse=false switch Hosting_v01
+bash Scripts/hosting/deploy.sh --prepare
+bash Scripts/hosting/deploy.sh --preflight
+bash Scripts/hosting/deploy.sh --restart
+bash Scripts/hosting/deploy.sh --check
+```
 
-   ```sh
-   cd ~/api.kallah.in
-   KALLAH_PYTHON=/actual/root/venv/bin/python bash Scripts/hosting/deploy.sh --restart
-   bash Scripts/hosting/deploy.sh --check
-   ```
+If Hosting_v01 already exists locally, verify it is the reviewed revision before use. Do not restart after any preflight failure; restore the original checkout and Passenger configuration. The preflight uses the root venv, checks all three real API resource identities and invokes the gateway locally with HTTPS WSGI test requests. The restart signals only root Passenger and verifies public legacy health, direct and common route identities, and mismatch rejection. Public health is not proof of a successful activation or sync.
 
-6. From the POS, activate a disposable device with the matching license, check the returned environment and URL, then verify an actual branch-scoped queue operation, ACK, second-device pull and offline resume. Use dedicated test data and an authorized production acceptance window. /check uses the existing monitoring credentials. Health alone does not verify a device sync.
+## Routing and independent releases
 
-## Routing and releases
+Fresh POS activation posts to /api/v1/devices/activate at the common address. LD, LT and LP select /dev, /tst and /prd. The child response supplies the canonical base URL. Direct requests route by prefix; common post-activation requests may use X-Kallah-Route. Conflicting hints are rejected, while X-Kallah-Env alone keeps its legacy meaning on unmarked root requests. Authentication and branch authorization remain inside the selected API.
 
-A fresh POS posts to /api/v1/devices/activate at the common address. LD, LT and LP select the respective mounted API. Its successful response supplies the canonical base. Subsequent device calls go directly to that mount. Direct activation and activation-check also work under each mount. A caller that needs the common address after activation can use X-Kallah-Route with dev, tst, or prd. The chosen child enforces its own authentication and branch authorization. X-Kallah-Env alone on the legacy root keeps its historical meaning. Unmarked licenses with existing root sessions continue through the frozen API. Explicit routing conflicts fail before upstream database access.
+Maintain each branch independently. The root deploy wrapper does not pull children or push branches. DEV may be updated independently; TST and PRD changes require owner review and confirmation. For a reviewed child release, use a normal fast-forward pull in the correct child checkout, run the shared-root preflight, and check the affected public route. Scoped workers import code fresh per request; no nested restart is required. Use a maintenance window for PRD; code changes should not overlap active requests. Shared dependency upgrades and gateway code changes affect all environments and require a root maintenance window.
 
-Pull each child independently from its own branch and restart that mount. The root wrapper does not pull or publish children. Use the gateway branch for gateway changes only. Keep Publish separate. For rollback, switch the clean root back to the verified original revision without recursing into children and restore the original Passenger mounting configuration. Never clear app data or reset a database as part of rollback.
+Complete acceptance with disposable devices, dedicated test data, activation identity, branch-scoped queue push, ACK/replay, second-device pull and offline resume. Do not run live SQL migrations or reset app data as part of this deployment. For rollback, return the root to the verified original Publish revision without submodule recursion, restore original Passenger config and restart only root; check legacy health. Do not modify the Publish branch, clear device data or reset a database.
