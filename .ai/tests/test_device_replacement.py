@@ -102,7 +102,15 @@ class DeviceReplacementTests(unittest.TestCase):
         with self.f.engine.begin() as db:
             db.execute(text('ALTER TABLE org_users ADD COLUMN failed_logins INTEGER DEFAULT 0'))
             db.execute(text('CREATE TABLE org_device_sqlite_keys(device_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, wrapped_key BLOB, key_fingerprint BLOB)'))
-            db.execute(text('CREATE TABLE org_auth_sessions(session_id TEXT PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, user_id INTEGER, device_id INTEGER, current_refresh_hash BLOB, created_at DATETIME, refresh_expires_at DATETIME, session_expires_at DATETIME, revoked_at DATETIME)'))
+            db.execute(text(
+                'CREATE TABLE org_auth_sessions('
+                'session_id TEXT PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, '
+                'user_id INTEGER, device_id INTEGER, current_refresh_hash BLOB, '
+                'created_at DATETIME, refresh_expires_at DATETIME, '
+                'session_expires_at DATETIME, revoked_at DATETIME, '
+                "CHECK (datetime(session_expires_at) <= datetime(created_at, '+30 days')), "
+                'CHECK (datetime(refresh_expires_at) <= datetime(session_expires_at)))'
+            ))
             db.execute(insert(m.users).values(user_id=1, tenant_id=1,
                 email='owner@example.invalid', status='active',
                 password_hash=generate_password_hash('synthetic-password')))
@@ -172,14 +180,21 @@ class DeviceReplacementTests(unittest.TestCase):
     def test_registered_refresh_renews_expired_login_without_changing_activation_or_sqlite_key(self):
         request = self.refresh_request()
         with self.f.engine.begin() as db:
-            db.execute(text('UPDATE org_auth_sessions SET refresh_expires_at=:end,session_expires_at=:end WHERE session_id=:sid'),
-                       {'end':self.now-timedelta(days=40), 'sid':self.sid})
+            db.execute(update(m.licenses).values(valid_until=self.now + timedelta(days=365)))
+            db.execute(text('UPDATE org_auth_sessions SET created_at=:old,refresh_expires_at=:end,session_expires_at=:end WHERE session_id=:sid'),
+                       {'old': self.now - timedelta(days=45), 'end': self.now - timedelta(days=20), 'sid': self.sid})
             before = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
         result = auth.refresh_session(self.refresh, 1, **request)
         self.assertEqual(auth.authenticate_access_token(result['access_token'])['user_id'], 1)
         with self.f.engine.connect() as db:
             after = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
             key = db.execute(text('SELECT key_fingerprint FROM org_device_sqlite_keys WHERE device_id=1')).scalar_one()
+            sess = db.execute(text('SELECT created_at,refresh_expires_at,session_expires_at FROM org_auth_sessions WHERE session_id=:sid'), {'sid': self.sid}).mappings().one()
+        created = datetime.fromisoformat(str(sess['created_at']))
+        session_exp = datetime.fromisoformat(str(sess['session_expires_at']))
+        refresh_exp = datetime.fromisoformat(str(sess['refresh_expires_at']))
+        self.assertLessEqual(session_exp, created + timedelta(days=30))
+        self.assertLessEqual(refresh_exp, session_exp)
         self.assertEqual(dict(before), dict(after))
         self.assertEqual(key, key_fingerprint(self.old_key))
 

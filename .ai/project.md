@@ -1,4 +1,11 @@
 
+## 2026-12-06 — Fix HTTP 500 on Registered-Device Session Refresh (`chk_org_auth_max30`)
+
+- **Problem:** 15 minutes after activation (when the first access token expires), `POST /api/v1/auth/refresh` threw HTTP 500 `Internal server error` on MariaDB, causing POS devices (`emulator-5554` / `device_id=2027` and Moto) to stall on `session_refresh_unavailable` / `system_sync_unavailable` and stop pulling peer bills.
+- **Root Cause:** `app/modules/auth/service.py:refresh_session` updated `org_auth_sessions.session_expires_at` and `refresh_expires_at` directly to `actor['valid_until']` (up to 1 year out), violating MariaDB's `CHECK` constraint `chk_org_auth_max30` (`session_expires_at <= created_at + INTERVAL 30 DAY`).
+- **Fix:** Bounded `session_expires_at` to `min(valid_until, created_at + 30 days)` and `refresh_expires_at` to `min(valid_until, now + 7 days, session_expires_at)` (rolling `created_at` forward to `now` only when the 30-day window has elapsed for verified registered-device renewals), while keeping `license_expires_at` in the response equal to `valid_until`. No DB migration or POS/Admin rebuild required.
+- **Verification:** Enforced matching `CHECK` constraints in `.ai/tests/test_device_replacement.py` (including 365-day license + 45-day expired session renewal); `test_device_replacement.py` (14/14) and `test_app_updates.py` (24/24) passed. Pending cPanel `bash Scripts/hosting/deploy.sh --dev` deployment and live multi-device sync verification.
+
 ## 2026-12-06 — Full LOCAL DEV Sync Audit & P0–P3 End-to-End Implementation (Dev_v01)
 
 **Problem & Fixes Implemented:**

@@ -294,7 +294,7 @@ def refresh_session(refresh_token: str, device_id, *, installation_instance_id=N
     presented_hash = hashlib.sha256(refresh_token.encode('utf-8')).digest()
     now = _now()
     with get_engine().begin() as db:
-        row = db.execute(text('SELECT device_id,current_refresh_hash,revoked_at,refresh_expires_at,session_expires_at '
+        row = db.execute(text('SELECT device_id,current_refresh_hash,created_at,revoked_at,refresh_expires_at,session_expires_at '
                               'FROM org_auth_sessions WHERE session_id=:sid FOR UPDATE'),
                          {'sid': sid}).mappings().first()
         if row is None or row['device_id'] != did or row['revoked_at'] is not None:
@@ -318,17 +318,35 @@ def refresh_session(refresh_token: str, device_id, *, installation_instance_id=N
         end = actor['valid_until']
         if end is None or end <= now:
             raise ApiError(403, 'LICENSE_EXPIRED', 'License has expired')
+        # Respect org_auth_sessions CHECK constraints:
+        #   chk_org_auth_max30: session_expires_at <= created_at + 30 days
+        #   chk_org_auth_refresh_bound: refresh_expires_at <= session_expires_at
+        # Roll created_at forward only when the 30-day window has elapsed so
+        # verified registered devices continue renewing across long lifetimes.
+        now_sec = now.replace(microsecond=0)
+        end_sec = end.replace(microsecond=0)
+        created_at = (row['created_at'] or now_sec).replace(microsecond=0)
+        window_limit = created_at + timedelta(days=SESSION_ABSOLUTE_DAYS)
+        if window_limit <= now_sec + timedelta(days=1):
+            created_at = now_sec
+            window_limit = now_sec + timedelta(days=SESSION_ABSOLUTE_DAYS)
+        session_end = min(end_sec, window_limit)
+        refresh_end = min(end_sec, now_sec + timedelta(days=REFRESH_INACTIVE_DAYS), session_end)
         if current:
             db.execute(text('UPDATE org_auth_sessions SET current_refresh_hash=:hash,'
-                            'last_rotated_at=:now,refresh_expires_at=:end,session_expires_at=:end '
+                            'created_at=:created_at,last_rotated_at=:now,'
+                            'refresh_expires_at=:refresh_end,session_expires_at=:session_end '
                             'WHERE session_id=:sid AND revoked_at IS NULL'),
-                       {'hash': successor_hash, 'now': now, 'end': end, 'sid': sid})
+                       {'hash': successor_hash, 'created_at': created_at, 'now': now_sec,
+                        'refresh_end': refresh_end, 'session_end': session_end, 'sid': sid})
         elif row['refresh_expires_at'] <= now or row['session_expires_at'] <= now:
             # An offline device may retry after its license was renewed. Keep
             # the same successor, and renew only the verified eligibility dates.
-            db.execute(text('UPDATE org_auth_sessions SET refresh_expires_at=:end,'
-                            'session_expires_at=:end WHERE session_id=:sid AND revoked_at IS NULL'),
-                       {'end': end, 'sid': sid})
+            db.execute(text('UPDATE org_auth_sessions SET created_at=:created_at,'
+                            'refresh_expires_at=:refresh_end,session_expires_at=:session_end '
+                            'WHERE session_id=:sid AND revoked_at IS NULL'),
+                       {'created_at': created_at, 'refresh_end': refresh_end,
+                        'session_end': session_end, 'sid': sid})
         # A retry returns the already committed successor. Once that successor
         # rotates, this request fails and cannot revoke the current login.
     return {'access_token': _token(sid), 'refresh_token': successor,
