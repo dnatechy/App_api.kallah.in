@@ -8,7 +8,7 @@ from uuid import UUID
 import boto3
 from botocore.config import Config
 
-from app.core.config import required
+from app.core.config import is_local_dev, required
 
 
 @lru_cache(maxsize=1)
@@ -38,6 +38,15 @@ def check_r2() -> bool:
     return True
 
 
+def mutable_object_key(key: str) -> str:
+    """Keep LOCAL DEV writes in the shared DEV bucket away from hosted IDs.
+
+    Shared catalog/release reads intentionally keep their existing keys.
+    Only server-generated mutable keys should pass through this helper.
+    """
+    return f"local-dev/{key}" if is_local_dev() else key
+
+
 def _positive_id(value) -> str:
     if isinstance(value, bool):
         raise ValueError("Identifier must be a positive integer")
@@ -58,21 +67,21 @@ def _uuid(value) -> str:
 
 
 def product_key(product_id, image_uuid) -> str:
-    return f"catalog/products/{_positive_id(product_id)}/{_uuid(image_uuid)}.webp"
+    return mutable_object_key(f"catalog/products/{_positive_id(product_id)}/{_uuid(image_uuid)}.webp")
 
 
 def category_key(category_id, image_uuid) -> str:
-    return f"catalog/categories/{_positive_id(category_id)}/{_uuid(image_uuid)}.webp"
+    return mutable_object_key(f"catalog/categories/{_positive_id(category_id)}/{_uuid(image_uuid)}.webp")
 
 
 def branding_key(tenant_id, branch_id, kind: str, image_uuid) -> str:
     if kind not in ("logo", "banners"):
         raise ValueError("Branding kind must be logo or banners")
-    return (
+    return mutable_object_key(
         f"tenants/{_positive_id(tenant_id)}/branches/{_positive_id(branch_id)}"
         f"/branding/{kind}/{_uuid(image_uuid)}.webp"
     )
 
 
 def temporary_key(upload_id, image_uuid) -> str:
-    return f"tmp/uploads/{_uuid(upload_id)}/{_uuid(image_uuid)}.webp"
+    return mutable_object_key(f"tmp/uploads/{_uuid(upload_id)}/{_uuid(image_uuid)}.webp")

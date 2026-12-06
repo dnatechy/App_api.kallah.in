@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 from uuid import uuid4
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from app.core.device_crypto import lease_public_key_hex
 from app.modules.sync import operational
@@ -33,6 +34,12 @@ class OperationalSyncTests(unittest.TestCase):
         self.client, self.engine = self.base.client, self.base.engine
         with self.engine.begin() as db:
             db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
+            tenant_columns = {row[1] for row in db.execute(text('PRAGMA table_info(org_tenants)')).all()}
+            if 'tenant_code' not in tenant_columns:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN tenant_code TEXT"))
+            if 'branch_code' not in tenant_columns:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN branch_code TEXT"))
+            db.execute(text("UPDATE org_tenants SET tenant_code='T-7', branch_code='B-11'"))
             db.execute(text("UPDATE org_devices SET installation_instance_id='11111111-1111-4111-8111-111111111111'"))
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
         env = patch.dict(os.environ, KALLAH_LEASE_PRIVATE_KEY_HEX='17' * 32)
@@ -41,6 +48,10 @@ class OperationalSyncTests(unittest.TestCase):
         dev_engine.start(); self.addCleanup(dev_engine.stop)
         ss_engine = patch('app.modules.devices.system_sync.get_engine', return_value=self.engine)
         ss_engine.start(); self.addCleanup(ss_engine.stop)
+        sync_engine = patch('app.modules.sync.service.get_engine', return_value=self.engine)
+        sync_engine.start(); self.addCleanup(sync_engine.stop)
+        self.client.application.config['PROPAGATE_EXCEPTIONS'] = True
+        self.client.application.register_error_handler(OperationalError, lambda error: (_ for _ in ()).throw(error))
         grant = self.get('/lease')
         self.assertEqual(grant.status_code, 200, grant.json)
         self.revision = grant.json['data']['policy_revision']
@@ -278,10 +289,17 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         self.inst = '11111111-1111-4111-8111-111111111111'
         with self.engine.begin() as db:
             # Session validation reads the same identity columns as the hosted schema.
-            db.execute(text("ALTER TABLE org_tenants ADD COLUMN tenant_code TEXT DEFAULT 'TEST'"))
-            db.execute(text("ALTER TABLE org_tenants ADD COLUMN branch_code TEXT DEFAULT 'TEST'"))
-            db.execute(text("ALTER TABLE org_devices ADD COLUMN platform TEXT DEFAULT 'android'"))
-            db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
+            tenant_columns = {row[1] for row in db.execute(text('PRAGMA table_info(org_tenants)')).all()}
+            device_columns = {row[1] for row in db.execute(text('PRAGMA table_info(org_devices)')).all()}
+            if 'tenant_code' not in tenant_columns:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN tenant_code TEXT DEFAULT 'TEST'"))
+            if 'branch_code' not in tenant_columns:
+                db.execute(text("ALTER TABLE org_tenants ADD COLUMN branch_code TEXT DEFAULT 'TEST'"))
+            if 'platform' not in device_columns:
+                db.execute(text("ALTER TABLE org_devices ADD COLUMN platform TEXT DEFAULT 'android'"))
+            if 'installation_instance_id' not in device_columns:
+                db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
+            db.execute(text("UPDATE org_tenants SET tenant_code='T-7', branch_code='B-11'"))
             db.execute(text("UPDATE org_devices SET installation_instance_id=:inst"), {'inst': self.inst})
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))
             db.execute(text('ALTER TABLE org_tenants ADD COLUMN replica_epoch TEXT'))
@@ -516,9 +534,12 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         self.assertEqual(caps.status_code, 200, caps.json)
         cd = caps.json['data']
         self.assertEqual(cd['contract_version'], 2)
+        self.assertEqual(cd['schema_min'], 7)
+        self.assertEqual(cd['schema_max'], 10)
+        self.assertNotIn('canonical_graph_version', cd)
         self.assertTrue(cd['business_writes'])
         self.assertTrue(cd['device_commands'])
-        self.assertEqual(cd['domains'], ['customer'])
+        self.assertIn('customer', cd['domains'])
         epoch = cd['epoch']
         self.assertTrue(epoch)
 
@@ -617,7 +638,9 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
         self.assertEqual(claims['snapshot_uid'], sd['snapshot_uid'])
         self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
-        self.assertEqual(len(sd['items']), 1)
+        cust_items = [i for i in sd['items'] if i['aggregate_kind'] == 'customer']
+        self.assertEqual(len(cust_items), 1)
+        self.assertEqual(cust_items[0]['aggregate_uid'], agg_uid)
 
     def test_device_command_inbox_roundtrip_and_expiry(self):
         from app.core.device_crypto import verify_signed_envelope
@@ -904,7 +927,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         self.assertEqual(enrolled.status_code, 200, enrolled.json)
         ed = enrolled.json['data']
         new_device_id = ed['device_id']
-        self.assertRegex(ed['one_time_install_key'], r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertRegex(ed['one_time_install_key'], r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$')
         self.assertEqual(ed['quota'], {'used': 3, 'limit': 3})
 
         # 3. 4th device enrollment MUST fail dynamically with DEVICE_LIMIT_REACHED.
@@ -947,7 +970,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         }, headers=self.base.headers)
         self.assertEqual(rotated.status_code, 200, rotated.json)
         self.assertRegex(rotated.json['data']['one_time_activation_key'],
-                         r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+                         r'^(?:LC|LD|LT|LP|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$')
 
         # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
         perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
@@ -973,7 +996,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
             'reason': 'Should fail plan ceiling',
         }, headers=self.base.headers)
         self.assertEqual(perm_blocked.status_code, 403, perm_blocked.json)
-        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_DENIED')
+        self.assertEqual(perm_blocked.json['error']['code'], 'PLAN_ENTITLEMENT_REQUIRED')
 
         # 8. Branch settings direct PUT + GET + Business Sync v2 capabilities/commands/changes/conflict/snapshot!
         reject_printer = self.client.put('/api/v1/devices/branch-settings', json={
@@ -1488,6 +1511,64 @@ class InventorySyncV2Tests(unittest.TestCase):
             }],
         }, headers=headers)
 
+    def test_import_updates_snapshot_only_catalog_and_device_b_receives_it(self):
+        with self.engine.begin() as db:
+            db.execute(text("""
+                INSERT INTO mst_units (unit_id,unit_code,unit_name,unit_symbol)
+                VALUES (101,'PC','Piece','pc')
+            """))
+            db.execute(text("""
+                INSERT INTO mst_categories (category_id,category_code,category_name)
+                VALUES (102,'BAK','Bakery')
+            """))
+            db.execute(text("""
+                INSERT INTO mst_products (product_id,product_code,product_name,category_id,unit_id)
+                VALUES (103,'BUN','Bun',102,101), (104,'OTHER','Other branch item',102,101)
+            """))
+            db.execute(text("""
+                INSERT INTO mst_branch_products
+                (branch_id,tenant_id,product_id,selling_price,record_version)
+                VALUES (11,7,103,'10.00',7), (99,8,104,'99.00',1)
+            """))
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
+        scope = dict(installation_uid=self.inst_a, tenant_uid='7', branch_uid='11',
+                     device_uid='21', epoch=caps.json['data']['epoch'])
+        updates = [
+            ('inv_unit', 'host:unit:101', 1, 'inventory.categories_units.list_units',
+             dict(unit_code='PC', unit_name='Pieces')),
+            ('inv_category', 'host:cat:102', 1, 'inventory.categories_units.list_categories',
+             dict(category_code='BAK', name='Fresh Bakery')),
+            ('inv_product', 'host:item:103', 1, 'inventory.products.create_product',
+             dict(item_code='BUN', item_name='Butter Bun', unit_uid='host:unit:101',
+                  unit_code='PC', category_uid='host:cat:102', category_code='BAK')),
+            ('inv_branch_item', 'host:bi:11:103', 7, 'inventory.products.selling_price',
+             dict(item_uid='host:item:103', item_code='BUN', selling_price_paise=1200)),
+        ]
+        for seq, (kind, uid, revision, fn, fields) in enumerate(updates, 1):
+            op = str(uuid4())
+            for _ in range(2):  # Retry after losing the first response.
+                response = self._push(scope, self.headers_a, seq, kind, uid, fn,
+                                      dict(action='upsert', fields=fields), revision, op_uid=op)
+                self.assertEqual(response.status_code, 200, response.json)
+                self.assertEqual(response.json['data']['receipts'][0]['status'], 'APPLIED')
+
+        denied = self._push(
+            scope, self.headers_a, 5, 'inv_branch_item', 'new-branch-item',
+            'inventory.products.selling_price',
+            dict(action='upsert', fields=dict(item_code='OTHER', selling_price_paise=100)),
+        )
+        self.assertEqual(denied.json['data']['receipts'][0]['status'], 'REJECTED')
+        scope_b = {**scope, 'device_uid': '22', 'installation_uid': self.inst_b}
+        changes = self.client.get('/api/v1/sync/v2/changes', headers=self.headers_b,
+                                  query_string={**scope_b, 'stream': 'page:inventory',
+                                                'filter_version': 1, 'after': 0})
+        self.assertEqual(changes.status_code, 200, changes.json)
+        rows = changes.json['data']['changes']
+        self.assertEqual([(r['aggregate_uid'], r['base_revision']) for r in rows],
+                         [(uid, rev) for _, uid, rev, _, _ in updates])
+        self.assertEqual(rows[2]['aggregate']['item_name'], 'Butter Bun')
+        self.assertEqual(rows[3]['aggregate']['selling_price_paise'], 1200)
+
     def test_bidirectional_inventory_sync_all_8_domains_conflicts_and_auth(self):
         from app.core.device_crypto import verify_signed_envelope
 
@@ -1495,6 +1576,9 @@ class InventorySyncV2Tests(unittest.TestCase):
         caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
         self.assertEqual(caps.status_code, 200, caps.json)
         cd = caps.json['data']
+        self.assertEqual(cd['schema_min'], 7)
+        self.assertEqual(cd['schema_max'], 10)
+        self.assertNotIn('canonical_graph_version', cd)
         for dom in (
             'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
             'inv_stock_movement', 'inv_unit_conversion',
@@ -1693,3 +1777,1046 @@ class InventorySyncV2Tests(unittest.TestCase):
         locked_resp = self.client.get(f'/api/v1/sync/v2/changes?{qs_b}', headers=self.headers_b)
         self.assertEqual(locked_resp.status_code, 403, locked_resp.json)
 
+
+
+
+class FinancialSyncV2Tests(unittest.TestCase):
+    """Real transactions using the verified DEV columns, never live user data."""
+
+    _push = InventorySyncV2Tests._push
+
+    def setUp(self):
+        InventorySyncV2Tests.setUp(self)
+        ddls = [
+            """CREATE TABLE ops_documents (document_id INTEGER PRIMARY KEY AUTOINCREMENT ,
+                tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                destination_branch_id INTEGER ,
+                doc_type TEXT NOT NULL ,
+                doc_number TEXT NOT NULL ,
+                request_key TEXT NOT NULL ,
+                doc_status TEXT NOT NULL ,
+                order_stage TEXT ,
+                source_document_id INTEGER ,
+                customer_id INTEGER ,
+                supplier_id INTEGER ,
+                created_by_user_id INTEGER ,
+                document_note TEXT ,
+                subtotal_amount TEXT NOT NULL ,
+                item_discount_amount TEXT NOT NULL ,
+                bill_discount_id INTEGER ,
+                bill_discount_amount TEXT NOT NULL ,
+                tax_amount TEXT NOT NULL ,
+                grand_total_amount TEXT NOT NULL ,
+                document_at TEXT NOT NULL ,
+                posted_at TEXT ,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                record_version INTEGER NOT NULL DEFAULT 1 ,
+                resource_ref TEXT ,
+                client_created_ms INTEGER)""",
+            """CREATE TABLE ops_document_items (line_id INTEGER PRIMARY KEY AUTOINCREMENT ,
+                document_id INTEGER NOT NULL ,
+                tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                line_number INTEGER NOT NULL ,
+                product_id INTEGER NOT NULL ,
+                source_line_id INTEGER ,
+                return_condition TEXT NOT NULL DEFAULT 'not_applicable' ,
+                product_name_snapshot TEXT NOT NULL ,
+                unit_symbol_snapshot TEXT NOT NULL ,
+                quantity TEXT NOT NULL ,
+                unit_price TEXT NOT NULL ,
+                line_subtotal TEXT NOT NULL ,
+                discount_id INTEGER ,
+                line_discount_amount TEXT NOT NULL ,
+                tax_rate_pct TEXT NOT NULL ,
+                line_tax_amount TEXT NOT NULL ,
+                line_total TEXT NOT NULL ,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+            """CREATE TABLE fin_payments (payment_id INTEGER PRIMARY KEY AUTOINCREMENT ,
+                document_id INTEGER NOT NULL ,
+                tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                payment_request_key TEXT NOT NULL ,
+                direction TEXT NOT NULL ,
+                payment_method TEXT NOT NULL ,
+                payment_status TEXT NOT NULL ,
+                amount TEXT NOT NULL ,
+                provider_name TEXT ,
+                payment_reference TEXT ,
+                payment_at TEXT NOT NULL ,
+                confirmed_at TEXT ,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                drawer_session_ref TEXT ,
+                UNIQUE(branch_id ,
+                payment_request_key))""",
+            """CREATE TABLE inv_stock_movements (movement_id INTEGER PRIMARY KEY AUTOINCREMENT ,
+                document_id INTEGER NOT NULL ,
+                document_line_id INTEGER NOT NULL ,
+                tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                product_id INTEGER NOT NULL ,
+                movement_type TEXT NOT NULL ,
+                quantity_change TEXT NOT NULL ,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                client_note TEXT ,
+                UNIQUE(branch_id ,
+                document_line_id ,
+                movement_type))""",
+            """CREATE TABLE fin_cash_sessions (session_id INTEGER PRIMARY KEY AUTOINCREMENT ,
+                tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                drawer_code TEXT NOT NULL ,
+                opened_by_user_id INTEGER NOT NULL ,
+                closed_by_user_id INTEGER ,
+                opening_amount TEXT NOT NULL ,
+                counted_close_amount TEXT ,
+                session_status TEXT NOT NULL ,
+                opened_at TEXT NOT NULL ,
+                closed_at TEXT ,
+                note TEXT ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+            """CREATE TABLE fin_cash_entries (cash_entry_id INTEGER PRIMARY KEY AUTOINCREMENT ,
+                session_id INTEGER NOT NULL ,
+                tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                entry_key TEXT NOT NULL ,
+                entry_kind TEXT NOT NULL ,
+                direction TEXT NOT NULL ,
+                amount TEXT NOT NULL ,
+                source_payment_id INTEGER ,
+                source_expense_id INTEGER ,
+                entered_by_user_id INTEGER NOT NULL ,
+                note TEXT ,
+                entry_at TEXT NOT NULL ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                replica_source_kind TEXT ,
+                replica_source_uid TEXT ,
+                replica_leg_no INTEGER ,
+                UNIQUE(branch_id ,
+                entry_key) ,
+                UNIQUE(source_payment_id))""",
+            """CREATE TABLE inv_stock_balances (branch_id INTEGER NOT NULL ,
+                tenant_id INTEGER NOT NULL ,
+                product_id INTEGER NOT NULL ,
+                on_hand_qty TEXT NOT NULL ,
+                balance_version INTEGER NOT NULL DEFAULT 1 ,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP ,
+                PRIMARY KEY(tenant_id ,
+                branch_id ,
+                product_id))""",
+            """CREATE TABLE crd_obligations (tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                record_uid TEXT NOT NULL ,
+                party_uid TEXT NOT NULL ,
+                side TEXT NOT NULL ,
+                source_kind TEXT NOT NULL ,
+                source_uid TEXT NOT NULL ,
+                principal_paise INTEGER NOT NULL ,
+                issue_ms INTEGER NOT NULL ,
+                due_ms INTEGER ,
+                original_due_ms INTEGER ,
+                currency TEXT NOT NULL ,
+                state TEXT NOT NULL ,
+                record_version INTEGER NOT NULL DEFAULT 1 ,
+                modified_at_ms INTEGER NOT NULL ,
+                deleted_at_ms INTEGER ,
+                PRIMARY KEY(tenant_id ,
+                branch_id ,
+                record_uid))""",
+            """CREATE TABLE crd_allocations (tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                record_uid TEXT NOT NULL ,
+                obligation_uid TEXT NOT NULL ,
+                evidence_kind TEXT NOT NULL ,
+                evidence_uid TEXT NOT NULL ,
+                leg_no INTEGER NOT NULL ,
+                amount_paise INTEGER NOT NULL ,
+                direction TEXT NOT NULL ,
+                effective_ms INTEGER NOT NULL ,
+                reversal_of TEXT ,
+                approval_uid TEXT ,
+                record_version INTEGER NOT NULL DEFAULT 1 ,
+                modified_at_ms INTEGER NOT NULL ,
+                deleted_at_ms INTEGER ,
+                PRIMARY KEY(tenant_id ,
+                branch_id ,
+                record_uid))""",
+            """CREATE TABLE mst_party_terms (tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                record_uid TEXT NOT NULL ,
+                party_uid TEXT NOT NULL ,
+                side TEXT NOT NULL ,
+                valid_from_ms INTEGER NOT NULL ,
+                terms_days INTEGER ,
+                limit_paise INTEGER ,
+                state TEXT NOT NULL ,
+                tier TEXT ,
+                preferred_contact_uid TEXT ,
+                approval_uid TEXT ,
+                record_version INTEGER NOT NULL DEFAULT 1 ,
+                modified_at_ms INTEGER NOT NULL ,
+                deleted_at_ms INTEGER ,
+                PRIMARY KEY(tenant_id ,
+                branch_id ,
+                record_uid))""",
+            """CREATE TABLE ops_document_steps (tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                record_uid TEXT NOT NULL ,
+                step_kind TEXT NOT NULL ,
+                source_uid TEXT ,
+                previous_uid TEXT ,
+                party_uid TEXT ,
+                resource_uid TEXT ,
+                staff_uid TEXT ,
+                counterparty_ref TEXT ,
+                state TEXT NOT NULL ,
+                document_no TEXT ,
+                request_key TEXT NOT NULL ,
+                occurred_at_ms INTEGER NOT NULL ,
+                due_at_ms INTEGER ,
+                completed_at_ms INTEGER ,
+                charge_paise INTEGER ,
+                note TEXT ,
+                record_version INTEGER NOT NULL DEFAULT 1 ,
+                modified_at_ms INTEGER NOT NULL ,
+                deleted_at_ms INTEGER ,
+                PRIMARY KEY(tenant_id ,
+                branch_id ,
+                record_uid))""",
+            """CREATE TABLE ops_schedules (tenant_id INTEGER NOT NULL ,
+                branch_id INTEGER NOT NULL ,
+                record_uid TEXT NOT NULL ,
+                source_kind TEXT NOT NULL ,
+                source_uid TEXT NOT NULL ,
+                cadence TEXT NOT NULL ,
+                timezone_name TEXT NOT NULL ,
+                start_ms INTEGER NOT NULL ,
+                next_due_ms INTEGER NOT NULL ,
+                end_ms INTEGER ,
+                last_cycle_key TEXT ,
+                state TEXT NOT NULL ,
+                record_version INTEGER NOT NULL DEFAULT 1 ,
+                modified_at_ms INTEGER NOT NULL ,
+                deleted_at_ms INTEGER ,
+                PRIMARY KEY(tenant_id ,
+                branch_id ,
+                record_uid))""",
+            """CREATE TABLE fin_standalone_settlements (
+  tenant_id INTEGER NOT NULL ,
+
+branch_id INTEGER NOT NULL ,
+
+  record_uid TEXT NOT NULL CHECK (length(record_uid) BETWEEN 1 AND 128) ,
+
+  source_kind TEXT NOT NULL ,
+
+  source_uid TEXT NOT NULL ,
+
+  leg_no INTEGER NOT NULL CHECK (leg_no > 0) ,
+
+  party_uid TEXT ,
+
+  user_uid TEXT ,
+
+  method TEXT NOT NULL ,
+
+  direction TEXT NOT NULL ,
+
+  amount_paise INTEGER NOT NULL CHECK (amount_paise > 0) ,
+
+  state TEXT NOT NULL ,
+
+  reference_code TEXT ,
+
+  confirmed_ms INTEGER ,
+
+  record_version INTEGER NOT NULL DEFAULT 1 CHECK (record_version > 0) ,
+
+  modified_at_ms INTEGER NOT NULL ,
+
+  deleted_at_ms INTEGER ,
+
+  PRIMARY KEY (branch_id ,
+                 record_uid) ,
+
+  UNIQUE (branch_id ,
+                 source_kind ,
+                 source_uid ,
+                 leg_no) ,
+
+  CHECK (direction IN ('IN' ,
+                'OUT')) ,
+
+  CHECK (state IN ('PENDING' ,
+                'CONFIRMED' ,
+                'FAILED' ,
+                'VOID'))
+)""",
+            """CREATE TABLE mst_customer_item_prices (
+  tenant_id INTEGER NOT NULL ,
+
+branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
+
+  record_uid TEXT NOT NULL CHECK (length(record_uid) BETWEEN 1 AND 128) ,
+
+  party_uid TEXT NOT NULL REFERENCES mst_parties(party_uid) ,
+
+  item_uid TEXT NOT NULL REFERENCES mst_items(item_uid) ,
+
+  unit_price_paise INTEGER NOT NULL CHECK (unit_price_paise > 0) ,
+
+  source_sale_uid TEXT NOT NULL REFERENCES pos_sales(sale_uid) ,
+
+  actor_uid TEXT NOT NULL ,
+
+  record_version INTEGER NOT NULL DEFAULT 1 CHECK (record_version > 0) ,
+
+  modified_at_ms INTEGER NOT NULL ,
+
+  deleted_at_ms INTEGER ,
+
+  PRIMARY KEY (branch_id ,
+                 record_uid) ,
+
+  UNIQUE (branch_id ,
+                 party_uid ,
+                 item_uid)
+)""",
+        ]
+        with self.engine.begin() as db:
+            for ddl in ddls:
+                table = ddl.split()[2]
+                db.execute(text("DROP TABLE IF EXISTS " + table))
+                db.execute(text(ddl))
+            db.execute(
+                text(
+                    "INSERT INTO mst_units(unit_id,unit_code,unit_name,unit_symbol) VALUES(101,'PC','Piece','pc')"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO mst_categories(category_id,category_code,category_name) VALUES(102,'BAK','Bakery')"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO mst_products(product_id,product_code,product_name,category_id,unit_id,track_stock) VALUES(103,'BUN','Bun',102,101,1),(104,'MILK','Milk',102,101,0)"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO mst_branch_products(branch_id,tenant_id,product_id,selling_price) VALUES(11,7,103,'25.00'),(11,7,104,'25.00')"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO inv_stock_balances(tenant_id,branch_id,product_id,on_hand_qty,balance_version) VALUES(7,11,103,'10.000',1)"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO mst_customers(customer_id,tenant_id,branch_id,customer_code,customer_name) VALUES(105,7,11,'CUS','Customer'),(106,8,99,'OTHER','Other tenant')"
+                )
+            )
+            plan = db.execute(
+                text("SELECT plan_id FROM org_licenses WHERE branch_id=11 LIMIT 1")
+            ).scalar_one()
+            keys = [
+                "sales.billing.post_bill",
+                "sales.billing.checkout_cash",
+                "sales.billing.create_credit_bill",
+                "sales.billing.apply_bill_discount",
+                "sales.hold.resume_held_bill",
+                "sales.history.preserve_invoice_snapshot",
+                "sales.payments.record_cash_collection",
+                "sales.payments.verify_external_payment",
+                "cash.register.open_register",
+                "cash.register.close_register",
+                "cash.payments.manual_cash_in",
+                "cash.overview.open",
+                "credit.collections.settle_customer_due",
+                "credit.collections.allocate_customer_payment",
+                "credit.overview.open",
+            ]
+            for fid, key in enumerate(keys, 9000):
+                db.execute(
+                    text(
+                        "INSERT INTO org_features(feature_id,feature_code,feature_group,status,min_plan_level,is_system_owner_only) VALUES(:fid,:key,'Sales','active',1,0)"
+                    ),
+                    dict(fid=fid, key=key),
+                )
+                db.execute(
+                    text(
+                        "INSERT INTO org_plan_entitlements(plan_id,feature_id,is_enabled) VALUES(:pid,:fid,1)"
+                    ),
+                    dict(pid=plan, fid=fid),
+                )
+                db.execute(
+                    text(
+                        "INSERT INTO org_tenant_role_permissions VALUES(7,11,32,'employee',:fid,1)"
+                    ),
+                    dict(fid=fid),
+                )
+        caps = self.client.get("/api/v1/sync/v2/capabilities", headers=self.headers_a)
+        self.assertEqual(caps.status_code, 200, caps.json)
+        self.assertIn("sales_document", caps.json["data"]["domains"])
+        self.scope = dict(
+            tenant_uid="7",
+            branch_uid="11",
+            device_uid="21",
+            installation_uid=self.inst_a,
+            epoch=caps.json["data"]["epoch"],
+        )
+
+    def entry(self, table, uid, row):
+        cols = {
+            "pos_sales": "sale_uid",
+            "pos_sale_lines": "sale_line_uid",
+            "fin_payments": "payment_uid",
+            "inv_stock_movements": "movement_uid",
+            "fin_cash_sessions": "cash_session_uid",
+        }
+        col = cols.get(table, "record_uid")
+        return dict(
+            table=table,
+            uid_col=col,
+            uid_val=uid,
+            row={col: uid, **row},
+            deleted=row.get("deleted_at_ms") is not None,
+        )
+
+    def bill(self, uid="sale-a", product="103", paid=2500, customer=None):
+        common = dict(
+            last_updated=1700000000000, row_version=1, sync_status="NOT_SYNCED", deleted_at_ms=None
+        )
+        sale = self.entry(
+            "pos_sales",
+            uid,
+            dict(
+                sale_no=uid,
+                status="POSTED",
+                sub_total_paise=2500,
+                discount_paise=0,
+                tax_paise=0,
+                total_paise=2500,
+                created_at_ms=1700000000000,
+                posted_at_ms=1700000000000,
+                customer_uid=customer,
+                resource_uid=None,
+                **common
+            ),
+        )
+        line = self.entry(
+            "pos_sale_lines",
+            "line-" + uid,
+            dict(
+                sale_uid=uid,
+                item_uid="host:item:" + product,
+                line_no=1,
+                item_name_snapshot="Bun",
+                unit_code_snapshot="PC",
+                qty_milli=1000,
+                unit_price_paise=2500,
+                discount_paise=0,
+                tax_paise=0,
+                line_total_paise=2500,
+                tax_rate_milli_pct=0,
+                customer_price_override=0,
+                customer_price_version=None,
+                **common
+            ),
+        )
+        rows = [sale, line]
+        if paid:
+            rows.append(
+                self.entry(
+                    "fin_payments",
+                    "pay-" + uid,
+                    dict(
+                        sale_uid=uid,
+                        purchase_uid=None,
+                        return_uid=None,
+                        expense_uid=None,
+                        cash_session_uid=None,
+                        method="CASH",
+                        direction="IN",
+                        amount_paise=paid,
+                        payment_status="CONFIRMED",
+                        reference_code=None,
+                        occurred_at_ms=1700000000000,
+                        **common
+                    ),
+                )
+            )
+        if product == "103":
+            rows.append(
+                self.entry(
+                    "inv_stock_movements",
+                    "move-" + uid,
+                    dict(
+                        sale_line_uid="line-" + uid,
+                        item_uid="host:item:103",
+                        purchase_line_uid=None,
+                        return_line_uid=None,
+                        reason="SALE",
+                        qty_delta_milli=-1000,
+                        notes=None,
+                        occurred_at_ms=1700000000000,
+                        **common
+                    ),
+                )
+            )
+        if paid < 2500:
+            rows.append(
+                self.entry(
+                    "crd_obligations",
+                    "ob-" + uid,
+                    dict(
+                        party_uid=customer,
+                        side="RECEIVABLE",
+                        source_kind="SALE",
+                        source_uid=uid,
+                        principal_paise=2500,
+                        issue_ms=1700000000000,
+                        due_ms=1700000000000,
+                        original_due_ms=1700000000000,
+                        currency="INR",
+                        state="OPEN",
+                        record_version=1,
+                        modified_at_ms=1700000000000,
+                        deleted_at_ms=None,
+                    ),
+                )
+            )
+            if paid:
+                rows.append(
+                    self.entry(
+                        "crd_allocations",
+                        "alloc-" + uid,
+                        dict(
+                            obligation_uid="ob-" + uid,
+                            evidence_kind="PAYMENT",
+                            evidence_uid="pay-" + uid,
+                            leg_no=1,
+                            amount_paise=paid,
+                            direction="APPLY",
+                            effective_ms=1700000000000,
+                            reversal_of=None,
+                            approval_uid=None,
+                            record_version=1,
+                            modified_at_ms=1700000000000,
+                            deleted_at_ms=None,
+                        ),
+                    )
+                )
+        return rows
+
+    def send(
+        self,
+        rows,
+        uid="sale-a",
+        seq=1,
+        kind="sales_document",
+        key="sales.billing.post_bill",
+        **kwargs
+    ):
+        return self._push(
+            self.scope,
+            self.headers_a,
+            seq,
+            kind,
+            uid,
+            key,
+            dict(action="post", canonical_graph=dict(version=1, rows=rows)),
+            **kwargs
+        )
+
+    def applied(self, response):
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["data"]["receipts"][0]["status"], "APPLIED", response.json)
+
+    def test_sales_bidirectional_canonical_rows_replay_snapshot(self):
+        rows = self.bill()
+        op = str(uuid4())
+        self.applied(self.send(rows, op_uid=op))
+        self.applied(self.send(rows, op_uid=op))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar_one(), 1)
+            self.assertEqual(
+                db.execute(text("SELECT grand_total_amount FROM ops_documents")).scalar_one(),
+                "25.00",
+            )
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 1)
+            self.assertEqual(
+                db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar_one(), 1
+            )
+            self.assertEqual(
+                db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "9.000"
+            )
+        scope_b = {**self.scope, "device_uid": "22", "installation_uid": self.inst_b}
+        changes = self.client.get(
+            "/api/v1/sync/v2/changes",
+            headers=self.headers_b,
+            query_string={**scope_b, "stream": "page:sales", "filter_version": 1, "after": 0},
+        )
+        self.assertEqual(changes.status_code, 200, changes.json)
+        self.assertEqual(
+            changes.json["data"]["changes"][0]["aggregate"]["canonical_graph"]["rows"][0]["row"][
+                "total_paise"
+            ],
+            2500,
+        )
+        self.applied(
+            self._push(
+                scope_b,
+                self.headers_b,
+                1,
+                "sales_document",
+                "sale-b",
+                "sales.billing.post_bill",
+                dict(
+                    action="post",
+                    canonical_graph=dict(version=1, rows=self.bill("sale-b", product="104")),
+                ),
+                actor="32",
+            )
+        )
+        changes = self.client.get(
+            "/api/v1/sync/v2/changes",
+            headers=self.headers_a,
+            query_string={**self.scope, "stream": "page:sales", "filter_version": 1, "after": 1},
+        )
+        self.assertEqual(changes.json["data"]["changes"][0]["aggregate_uid"], "sale-b")
+        snapshot = self.client.get(
+            "/api/v1/sync/v2/snapshot",
+            headers=self.headers_a,
+            query_string={**self.scope, "stream": "page:sales", "filter_version": 1},
+        )
+        self.assertEqual(snapshot.status_code, 200, snapshot.json)
+        self.assertEqual(
+            {
+                r["aggregate_uid"]
+                for r in snapshot.json["data"]["items"]
+                if r["aggregate_kind"] == "sales_document"
+            },
+            {"sale-a", "sale-b"},
+        )
+
+    def test_totals_scope_stock_and_payment_rollback_keep_no_receipt(self):
+        import copy
+
+        for mutation in ("total", "stock", "scope", "payment"):
+            rows = copy.deepcopy(self.bill())
+            if mutation == "total":
+                rows[0]["row"]["total_paise"] = 2499
+            if mutation == "stock":
+                rows[-1]["row"]["qty_delta_milli"] = -20000
+            if mutation == "scope":
+                rows[0]["row"]["customer_uid"] = "host:customer:106"
+            if mutation == "payment":
+                rows[2]["row"]["amount_paise"] = 2501
+            response = self.send(rows)
+            self.assertEqual(response.status_code, 409, (mutation, response.json))
+            with self.engine.connect() as db:
+                for table in (
+                    "ops_documents",
+                    "ops_document_items",
+                    "fin_payments",
+                    "inv_stock_movements",
+                    "ops_replica_log",
+                ):
+                    self.assertEqual(
+                        db.execute(text("SELECT COUNT(*) FROM " + table)).scalar_one(), 0
+                    )
+        self.applied(self.send(self.bill()))
+
+    def test_credit_allocation_and_direct_settlement_conserve_evidence(self):
+        self.applied(self.send(self.bill(paid=500, customer="host:customer:105")))
+        now = 1700000000000
+        settlement = self.entry(
+            "fin_standalone_settlements",
+            "settle",
+            dict(
+                source_kind="CUSTOMER_COLLECTION",
+                source_uid="ob-sale-a",
+                leg_no=1,
+                party_uid="host:customer:105",
+                user_uid=None,
+                method="CASH",
+                direction="IN",
+                amount_paise=2000,
+                state="CONFIRMED",
+                reference_code="Receipt 1",
+                confirmed_ms=now,
+                record_version=1,
+                modified_at_ms=now,
+                deleted_at_ms=None,
+            ),
+        )
+        allocation = self.entry(
+            "crd_allocations",
+            "alloc-2",
+            dict(
+                obligation_uid="ob-sale-a",
+                evidence_kind="SETTLEMENT",
+                evidence_uid="settle",
+                leg_no=1,
+                amount_paise=2000,
+                direction="APPLY",
+                effective_ms=now,
+                reversal_of=None,
+                approval_uid=None,
+                record_version=1,
+                modified_at_ms=now,
+                deleted_at_ms=None,
+            ),
+        )
+        self.applied(
+            self.send(
+                [settlement, allocation],
+                uid="settle",
+                seq=2,
+                kind="credit_obligation",
+                key="credit.collections.settle_customer_due",
+            )
+        )
+        extra = self.entry(
+            "crd_allocations",
+            "over",
+            dict(allocation["row"], record_uid="over", leg_no=2, amount_paise=1),
+        )
+        failed = self.send(
+            [extra],
+            uid="over",
+            seq=3,
+            kind="credit_obligation",
+            key="credit.collections.allocate_customer_payment",
+        )
+        self.assertEqual(failed.status_code, 409, failed.json)
+        with self.engine.connect() as db:
+            self.assertEqual(
+                db.execute(text("SELECT SUM(amount_paise) FROM crd_allocations")).scalar_one(), 2500
+            )
+
+    def test_cash_register_parent_mapping_and_immutable_ledger(self):
+        now = 1700000000000
+        session = self.entry(
+            "fin_cash_sessions",
+            "drawer",
+            dict(
+                opened_by_user_uid="31",
+                closed_by_user_uid=None,
+                opening_paise=10000,
+                closing_paise=None,
+                status="OPEN",
+                opened_at_ms=now,
+                closed_at_ms=None,
+                last_updated=now,
+                row_version=1,
+                sync_status="NOT_SYNCED",
+                deleted_at_ms=None,
+            ),
+        )
+        self.applied(
+            self.send(
+                [session], uid="drawer", kind="cash_register", key="cash.register.open_register"
+            )
+        )
+        entry = self.entry(
+            "fin_cash_entries",
+            "cash-in",
+            dict(
+                session_uid="drawer",
+                source_kind="MANUAL",
+                source_uid="cash-in",
+                leg_no=1,
+                direction="IN",
+                amount_paise=500,
+                actor_uid="31",
+                event_ms=now,
+                note="Float",
+                record_version=1,
+                modified_at_ms=now,
+                deleted_at_ms=None,
+            ),
+        )
+        self.applied(
+            self.send(
+                [entry],
+                uid="cash-in",
+                seq=2,
+                kind="cash_register",
+                key="cash.payments.manual_cash_in",
+            )
+        )
+        with self.engine.connect() as db:
+            self.assertEqual(
+                db.execute(text("SELECT entry_kind FROM fin_cash_entries")).scalar_one(),
+                "manual_in",
+            )
+        entry["row"]["amount_paise"] = 600
+        failed = self.send(
+            [entry],
+            uid="cash-in",
+            seq=3,
+            kind="cash_register",
+            key="cash.payments.manual_cash_in",
+            base_rev=1,
+        )
+        self.assertEqual(failed.status_code, 409, failed.json)
+
+    def test_cash_close_reconciles_balance_and_snapshot_preserves_custody(self):
+        now = 1700000000000
+        session = self.entry(
+            "fin_cash_sessions",
+            "drawer",
+            dict(
+                opened_by_user_uid="31",
+                closed_by_user_uid=None,
+                opening_paise=10000,
+                closing_paise=None,
+                status="OPEN",
+                opened_at_ms=now,
+                closed_at_ms=None,
+                last_updated=now,
+                row_version=1,
+                sync_status="NOT_SYNCED",
+                deleted_at_ms=None,
+            ),
+        )
+        self.applied(
+            self.send(
+                [session], uid="drawer", kind="cash_register", key="cash.register.open_register"
+            )
+        )
+        session["row"].update(
+            status="CLOSED",
+            closing_paise=9999,
+            closed_by_user_uid="31",
+            closed_at_ms=now + 1000,
+            row_version=2,
+        )
+        failed = self.send(
+            [session],
+            uid="drawer",
+            seq=2,
+            kind="cash_register",
+            key="cash.register.close_register",
+            base_rev=1,
+        )
+        self.assertEqual(failed.status_code, 409, failed.json)
+        with self.engine.connect() as db:
+            self.assertEqual(
+                db.execute(text("SELECT session_status FROM fin_cash_sessions")).scalar_one(),
+                "open",
+            )
+        session["row"]["closing_paise"] = 10000
+        self.applied(
+            self.send(
+                [session],
+                uid="drawer",
+                seq=2,
+                kind="cash_register",
+                key="cash.register.close_register",
+                base_rev=1,
+            )
+        )
+        snapshot = self.client.get(
+            "/api/v1/sync/v2/snapshot",
+            headers=self.headers_a,
+            query_string={**self.scope, "stream": "page:cash", "filter_version": 1},
+        )
+        self.assertEqual(snapshot.status_code, 200, snapshot.json)
+        graph = next(x for x in snapshot.json["data"]["items"] if x["aggregate_uid"] == "drawer")[
+            "aggregate"
+        ]["canonical_graph"]["rows"]
+        self.assertEqual(graph[0]["row"]["closed_by_user_uid"], "31")
+        self.assertEqual(graph[0]["row"]["closed_at_ms"], now + 1000)
+
+    def test_customer_price_identity_version_and_posted_evidence(self):
+        import hashlib, copy
+
+        rows = self.bill(customer="host:customer:105")
+        rows[1]["row"].update(customer_price_override=1, customer_price_version=0)
+        uid = (
+            "cprice:"
+            + hashlib.sha256(
+                json.dumps(
+                    ["7", "11", "host:customer:105", "host:item:103"], separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+        )
+        price = self.entry(
+            "mst_customer_item_prices",
+            uid,
+            dict(
+                party_uid="host:customer:105",
+                item_uid="host:item:103",
+                unit_price_paise=2500,
+                source_sale_uid="sale-a",
+                actor_uid="31",
+                record_version=1,
+                modified_at_ms=1700000000000,
+                deleted_at_ms=None,
+            ),
+        )
+        rows.append(price)
+        bad = copy.deepcopy(rows)
+        bad[-1]["row"]["unit_price_paise"] = 2600
+        self.assertEqual(self.send(bad).status_code, 409)
+        self.applied(self.send(rows))
+        price["row"]["record_version"] = 3
+        price["row"]["deleted_at_ms"] = 1700000001000
+        price["deleted"] = True
+        failed = self.send(rows, seq=2, base_rev=1)
+        self.assertEqual(failed.status_code, 409, failed.json)
+        with self.engine.connect() as db:
+            self.assertEqual(
+                db.execute(
+                    text("SELECT record_version FROM mst_customer_item_prices")
+                ).scalar_one(),
+                1,
+            )
+
+    def test_financial_read_key_cannot_submit_writes(self):
+        response = self.send(self.bill(), key="sales.history.preserve_invoice_snapshot")
+        self.assertEqual(response.status_code, 409, response.json)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar_one(), 0)
+
+    def test_receipt_failure_rolls_back_every_financial_fact(self):
+        from sqlalchemy import event
+
+        def fail(conn, cursor, statement, parameters, context, many):
+            if statement.lstrip().startswith("INSERT INTO ops_replica_log"):
+                raise RuntimeError("Synthetic final receipt failure")
+
+        event.listen(self.engine, "before_cursor_execute", fail)
+        try:
+            self.assertEqual(self.send(self.bill()).status_code, 500)
+        finally:
+            event.remove(self.engine, "before_cursor_execute", fail)
+        with self.engine.connect() as db:
+            for table in (
+                "ops_documents",
+                "ops_document_items",
+                "fin_payments",
+                "inv_stock_movements",
+                "ops_revision_audit",
+                "syn_replica_identity",
+            ):
+                self.assertEqual(db.execute(text("SELECT COUNT(*) FROM " + table)).scalar_one(), 0)
+            self.assertEqual(
+                db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(),
+                "10.000",
+            )
+        self.applied(self.send(self.bill()))
+
+    def test_held_draft_edit_preserves_tombstones_and_posts_once(self):
+        import copy
+
+        with self.engine.begin() as db:
+            db.execute(text("ALTER TABLE ops_document_items ADD COLUMN deleted_at_ms BIGINT"))
+        rows = self.bill(product="104")[:2]
+        rows[0]["row"].update(status="DRAFT", posted_at_ms=None)
+        self.applied(self.send(rows, key="sales.hold.resume_held_bill"))
+        final = copy.deepcopy(rows)
+        final[0]["row"].update(status="POSTED", posted_at_ms=1700000001000)
+        final[1].update(deleted=True)
+        final[1]["row"]["deleted_at_ms"] = 1700000001000
+        new = self.bill(product="104")
+        new[1]["uid_val"] = "new-line"
+        new[1]["row"].update(sale_line_uid="new-line", line_no=2)
+        final.extend(new[1:])
+        self.applied(self.send(final, seq=2, base_rev=1))
+        with self.engine.connect() as db:
+            self.assertEqual(
+                db.execute(text("SELECT COUNT(*) FROM ops_document_items")).scalar_one(), 2
+            )
+            self.assertEqual(
+                db.execute(
+                    text("SELECT COUNT(*) FROM ops_document_items WHERE deleted_at_ms IS NULL")
+                ).scalar_one(),
+                1,
+            )
+            from app.modules.phase1.service import document_lines
+            document_id=db.execute(text('SELECT document_id FROM ops_documents')).scalar_one()
+            self.assertEqual(len(document_lines(db,dict(tid=7,bid=11),document_id)),1)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 1)
+        snapshot = self.client.get(
+            "/api/v1/sync/v2/snapshot",
+            headers=self.headers_a,
+            query_string={**self.scope, "stream": "page:sales", "filter_version": 1},
+        )
+        self.assertEqual(snapshot.status_code, 200, snapshot.json)
+        graph = next(x for x in snapshot.json["data"]["items"] if x["aggregate_uid"] == "sale-a")[
+            "aggregate"
+        ]["canonical_graph"]["rows"]
+        self.assertEqual(
+            len([e for e in graph if e["table"] == "pos_sale_lines" and not e["deleted"]]), 1
+        )
+
+    def test_stock_shortage_rolls_back_and_same_operation_recovers(self):
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE inv_stock_balances SET on_hand_qty='0.000'"))
+        op = str(uuid4())
+        rows = self.bill()
+        response = self.send(rows, op_uid=op)
+        self.assertEqual(response.status_code, 409, response.json)
+        with self.engine.begin() as db:
+            self.assertEqual(
+                db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar_one(), 0
+            )
+            db.execute(text("UPDATE inv_stock_balances SET on_hand_qty='1.000'"))
+        self.applied(self.send(rows, op_uid=op))
+        self.applied(self.send(rows, op_uid=op))
+        with self.engine.connect() as db:
+            self.assertEqual(
+                db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "0.000"
+            )
+
+    def test_customer_price_soft_delete_uses_same_identity_without_erasing_history(self):
+        import hashlib
+
+        rows = self.bill(customer="host:customer:105")
+        rows[1]["row"].update(customer_price_override=1, customer_price_version=0)
+        uid = (
+            "cprice:"
+            + hashlib.sha256(
+                json.dumps(
+                    ["7", "11", "host:customer:105", "host:item:103"], separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+        )
+        price = self.entry(
+            "mst_customer_item_prices",
+            uid,
+            dict(
+                party_uid="host:customer:105",
+                item_uid="host:item:103",
+                unit_price_paise=2500,
+                source_sale_uid="sale-a",
+                actor_uid="31",
+                record_version=1,
+                modified_at_ms=1700000000000,
+                deleted_at_ms=None,
+            ),
+        )
+        rows.append(price)
+        self.applied(self.send(rows))
+        price["row"].update(
+            record_version=2, modified_at_ms=1700000001000, deleted_at_ms=1700000001000
+        )
+        price["deleted"] = True
+        self.applied(self.send(rows, seq=2, base_rev=1))
+        with self.engine.connect() as db:
+            record = db.execute(text("SELECT * FROM mst_customer_item_prices")).mappings().one()
+            self.assertEqual(record["record_uid"], uid)
+            self.assertEqual(record["record_version"], 2)
+            self.assertEqual(record["deleted_at_ms"], 1700000001000)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar_one(), 1)

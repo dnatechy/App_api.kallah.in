@@ -19,6 +19,7 @@ SCHEMA = """
 CREATE TABLE org_tenants (
  tenant_id INTEGER NOT NULL, branch_id INTEGER PRIMARY KEY,
  tenant_name TEXT, branch_name TEXT,
+ tenant_code TEXT, branch_code TEXT,
  tenant_status TEXT NOT NULL, branch_status TEXT NOT NULL,
  sync_revision INTEGER NOT NULL DEFAULT 0
 );
@@ -28,7 +29,8 @@ CREATE TABLE org_licenses (
  plan_id INTEGER, status TEXT
 );
 CREATE TABLE org_devices (
- device_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, license_id INTEGER
+ device_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, license_id INTEGER,
+ platform TEXT
 );
 CREATE TABLE mst_categories (
  category_id INTEGER PRIMARY KEY, category_name TEXT, status TEXT
@@ -59,7 +61,7 @@ CREATE TABLE ops_sync_operations (
 CREATE TABLE ops_sync_changes (
  tenant_id INTEGER, branch_id INTEGER, change_seq INTEGER,
  entity_type TEXT, entity_key TEXT, record_version INTEGER,
- change_kind TEXT, origin_operation_id TEXT,
+ change_kind TEXT, origin_operation_id TEXT, changed_at TEXT,
  PRIMARY KEY(branch_id, change_seq)
 );
 """
@@ -79,12 +81,17 @@ class Phase0SyncTests(unittest.TestCase):
                 if statement.strip():
                     db.execute(text(statement))
             db.execute(text("""
-               INSERT INTO org_tenants VALUES
-                 (7,11,'A Tea Shop','Counter One','active','active',0),
-                 (8,12,'Other Tenant','Private Branch','active','active',0)
+               INSERT INTO org_tenants
+                 (tenant_id,branch_id,tenant_name,branch_name,tenant_code,branch_code,tenant_status,branch_status,sync_revision)
+               VALUES
+                 (7,11,'A Tea Shop','Counter One','TEA001','BR001','active','active',0),
+                 (8,12,'Other Tenant','Private Branch','OTHER001','BR002','active','active',0)
             """))
             db.execute(text("INSERT INTO org_plans VALUES (2,'diamond')"))
-            db.execute(text("INSERT INTO org_devices VALUES(21,7,11,1)"))
+            db.execute(text("""
+                INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id,platform)
+                VALUES(21,7,11,1,'android')
+            """))
             db.execute(text("""
                 INSERT INTO org_licenses VALUES
                   (1,7,11,2,'active'),(2,8,12,2,'active')

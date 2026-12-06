@@ -25,8 +25,11 @@ def login():
 @blueprint.post("/auth/refresh")
 def refresh():
     value = _body()
-    return success(service.refresh_session(value.get("refresh_token"),
-                                           value.get("device_id")))
+    return success(service.refresh_session(value.get("refresh_token"), value.get("device_id"),
+        installation_instance_id=value.get("installation_instance_id"),
+        refresh_request_id=value.get("refresh_request_id"),
+        installation_proof=value.get("installation_proof"),
+        license_proof=value.get("license_proof")))
 
 
 @blueprint.post("/auth/logout")

@@ -1411,8 +1411,10 @@ def effective_permissions(db, params):
     except Exception:
         # Legacy isolated schemas retain the deterministic feature_group mapping.
         pass
+    role_defaults = feature_policy.load_role_defaults(db)
     decisions = feature_policy.evaluate_catalog(catalog, plan, explicit, branch_switches,
         roles, overrides, module_overrides=module_switches,
+        role_defaults=role_defaults,
         tenant_id=branch['tenant_id'], branch_id=bid,
         user_id=user_id, scope_active=scope_active)
     for feature in catalog:

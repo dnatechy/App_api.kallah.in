@@ -245,6 +245,10 @@ def activate(data: dict, *, check_only=False):
                 actor['installation_instance_id'] = None
                 actor['activation_request_id'] = None
             claimed = actor["activation_claimed_at"]
+            activation_retry = bool(claimed is not None
+                and actor["installation_instance_id"] == instance_id
+                and actor["activation_request_id"] == request_id
+                and claimed >= now - timedelta(minutes=10))
             if claimed is not None:
                 if actor["installation_instance_id"] != instance_id:
                     raise ApiError(409, "DEVICE_ALREADY_ACTIVATED", "Device already activated")
@@ -252,12 +256,20 @@ def activate(data: dict, *, check_only=False):
                 # (e.g. after session expiry or license key rotation). Expire prior sessions
                 # and record the latest activation_request_id; do not re-deliver SQLite key
                 # after the first 10-minute retry window.
-                db.execute(text("""
-                  UPDATE org_auth_sessions SET revoked_at=:now
-                  WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid
-                    AND revoked_at IS NULL
-                """), dict(now=now, did=actor["device_id"],
-                           tid=actor["tenant_id"], bid=actor["branch_id"]))
+                if activation_retry:
+                    retry_user = db.execute(text("""
+                        SELECT user_id FROM org_auth_sessions
+                        WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid
+                          AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1
+                    """), dict(did=actor["device_id"],tid=actor["tenant_id"],bid=actor["branch_id"])).mappings().first()
+                    activation_retry = retry_user is not None and retry_user['user_id'] == actor['user_id']
+                if not activation_retry:
+                    db.execute(text("""
+                      UPDATE org_auth_sessions SET revoked_at=:now
+                      WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid
+                        AND revoked_at IS NULL
+                    """), dict(now=now, did=actor["device_id"],
+                               tid=actor["tenant_id"], bid=actor["branch_id"]))
                 db.execute(text("""
                   UPDATE org_devices SET
                     activation_request_id=:request, last_verified_at=:now, updated_at=:now
@@ -349,18 +361,35 @@ def activate(data: dict, *, check_only=False):
                     "fingerprint":key_fingerprint(sqlite_key),
                 })
 
-            sid = str(uuid4())
-            refresh, digest = auth._refresh(sid)
-            session_end = now + timedelta(days=auth.SESSION_ABSOLUTE_DAYS)
-            db.execute(text("""
-              INSERT INTO org_auth_sessions
-              (session_id,tenant_id,branch_id,user_id,device_id,
-               current_refresh_hash,created_at,refresh_expires_at,session_expires_at)
-              VALUES (:sid,:tid,:bid,:uid,:did,:digest,:now,:refresh_exp,:session_exp)
-            """), {"sid":sid,"tid":actor["tenant_id"],"bid":actor["branch_id"],
-                "uid":actor["user_id"],"did":actor["device_id"],"digest":digest,
-                "now":now,"refresh_exp":now+timedelta(days=7),
-                "session_exp":session_end})
+            prior_session = None
+            if activation_retry:
+                prior_session = db.execute(text("""
+                    SELECT session_id,current_refresh_hash FROM org_auth_sessions
+                    WHERE device_id=:did AND tenant_id=:tid AND branch_id=:bid
+                      AND user_id=:uid AND revoked_at IS NULL
+                      AND session_expires_at>:now AND refresh_expires_at>:now
+                    ORDER BY created_at DESC LIMIT 1 FOR UPDATE
+                """), dict(did=actor["device_id"],tid=actor["tenant_id"],
+                    bid=actor["branch_id"],uid=actor["user_id"],now=now)).mappings().first()
+            if prior_session is not None:
+                sid = prior_session['session_id']
+                refresh, digest = auth._initial_refresh(sid, instance_id, request_id)
+                if not hmac.compare_digest(bytes(prior_session['current_refresh_hash']), digest):
+                    raise ApiError(409, 'ACTIVATION_ALREADY_COMPLETED',
+                                   'Activation session has advanced; use the saved login')
+            else:
+                sid = str(uuid4())
+                refresh, digest = auth._initial_refresh(sid, instance_id, request_id)
+                session_end = now + timedelta(days=auth.SESSION_ABSOLUTE_DAYS)
+                db.execute(text("""
+                  INSERT INTO org_auth_sessions
+                  (session_id,tenant_id,branch_id,user_id,device_id,
+                   current_refresh_hash,created_at,refresh_expires_at,session_expires_at)
+                  VALUES (:sid,:tid,:bid,:uid,:did,:digest,:now,:refresh_exp,:session_exp)
+                """), {"sid":sid,"tid":actor["tenant_id"],"bid":actor["branch_id"],
+                    "uid":actor["user_id"],"did":actor["device_id"],"digest":digest,
+                    "now":now,"refresh_exp":now+timedelta(days=7),
+                    "session_exp":session_end})
             db.execute(text("""
               UPDATE org_users SET failed_logins=0,locked_until=NULL
               WHERE user_id=:uid
@@ -1635,6 +1664,12 @@ def put_branch_settings(session: dict, body: dict) -> dict:
         "admin.business.receipt_template": ("admin.business_settings.receipt_template", "admin.manage"),
         "admin.business.locale_defaults": ("admin.business_settings.settings_validation", "admin.manage"),
         "admin.security.session_policy": ("admin.access_security.session_timeout_policy", "admin.manage"),
+        "inventory.stock_policy": (
+            "inventory.stock_balance.open",
+            "inventory.manage",
+            "admin.business_settings.settings_validation",
+            "admin.manage",
+        ),
     }
     with engine.begin() as db:
         scope, _, decisions = load_business_policy(db, session)

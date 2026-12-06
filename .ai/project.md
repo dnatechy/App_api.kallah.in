@@ -1,3 +1,20 @@
+## 2026-12-06 — Promote verified Dev_v01 (`ce28700`) 26-domain v2 sync, auth refresh & RBAC updates to Test_v01
+
+Promoted all reviewed backend changes from `Dev_v01` (`ce28700`, including `275c957`) onto `Test_v01` (parent `93f7430`):
+- Complete 26-domain Business Sync v2 support (`app/modules/sync/business/module_graphs.py`, `app/modules/sync/service.py`, `app/modules/sync/business/customers.py`, `app/modules/business_counter/reports.py`) and customer/item pricing migrations (`.ai/database/migrations/20261205_business_replica_v2.sql`, `20261206_customer_item_prices.sql`).
+- Auth session refresh & device registration hardening (`app/modules/auth/routes.py`, `app/modules/auth/service.py`, `app/modules/devices/service.py`): fixed HTTP 500 `chk_org_auth_max30` expiry constraint (`ce28700`), device registration preservation across refresh/activation retries, and bound device/license proofs.
+- Media/Voice RBAC hardening (`app/modules/media_sync/service.py`, `app/modules/voice_models/service.py`), Admin policy evaluation alignment (`app/modules/platform_admin/management.py`, `role_feature_batch.py`, `app/modules/phase1/service.py`), LOCAL DEV isolation guards (`app/core/config.py`, `app/core/database.py`, `app/integrations/r2.py`, `.ai/scripts/windows/*`), and unit/CI test suites (`.github/workflows/phase0-api.yml`, `.ai/tests/*`).
+
+**Verification on `Test_v01`:**
+- `python -m compileall -q app .ai/tests .ai/scripts/maintenance`: passed.
+- Unit suites (`PYTHONPATH=.;.ai/scripts`): `test_app_updates.py` (24/24), `test_pilot_schema_inspection.py` (6/6), `test_device_system_sync.py` (22/22), `test_operational_sync.py` (33/33), `test_dashboard_source_sync.py` (2/2), `test_phase0_sync.py` (12/12) — **99/99 passed**.
+- Read-only Hosting TST preflight (`verify_api.py --environment TST` against `dnatechy_kallah_tst` / `kallah-tst`): `API_IMPORT_OK`, `API_HEALTH_OK`, `API_PROTECTED_DIAGNOSTICS_OK`, `API_ENVIRONMENT_HEADER_OK`, `DATABASE_OK`, `R2_OK`, `API_LOCAL_SMOKE_TEST_OK`.
+- `requirements.txt` matches `Hosting_v01` byte-for-byte.
+
+**Pending Hosting Deployment:**
+- Execute `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --tst` on cPanel to pull `Test_v01` into the live `/tst` worker.
+- Optional additive TST SQL columns (`dnatechy_kallah_tst`): `ops_document_items.deleted_at_ms` and `mst_customers.deleted_at_ms` (handled dynamically by `_v2_table_cols` when absent, recommended for draft sale line / customer soft-delete parity).
+
 ## 2026-12-05 — Admin permissions catalog read performance
 
 Owner approved DEV/TST correction after physical Admin showed prolonged loading.
