@@ -658,17 +658,25 @@ available for deployment; Downloads env DB settings were hosting-local.
 
 DEV-only hosting command (after pushing this commit; no dependency change):
 ```bash
+(
 set -euo pipefail
-shopt -s nullglob
-kallah_dev_python=( "$HOME"/virtualenv/api.kallah.in/dev/*/bin/python )
-[[ ${#kallah_dev_python[@]} -eq 1 ]] || { echo 'Select the existing DEV Python executable first.' >&2; exit 1; }
-cd "$HOME/api.kallah.in/dev"
-[[ "$(git branch --show-current)" == Dev_v01 ]] || { echo 'Expected DEV branch Dev_v01.' >&2; exit 1; }
-KALLAH_PYTHON="${kallah_dev_python[0]}" bash Scripts/hosting/deploy.sh --skip-install
+root="$HOME/api.kallah.in"
+[[ "$(git -C "$root" branch --show-current)" == Hosting_v01 ]] || exit 1
+[[ "$(git hash-object "$root/passenger_wsgi.py")" == 2539d0aef17bf29d07d912f691d7889aa898b79e ]] || { echo "Gateway differs from reviewed worker implementation; stop."; exit 1; }
+cd "$root/dev"
+[[ "$(git branch --show-current)" == Dev_v01 ]] || exit 1
+export KALLAH_PYTHON="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
+[[ -x "$KALLAH_PYTHON" ]] || exit 1
+bash .ai/scripts/hosting/pull.sh
+"$KALLAH_PYTHON" -B .ai/scripts/hosting/verify_api.py --environment DEV
+)
 ```
-The existing guarded script fast-forward pulls DEV, verifies its dedicated
-virtualenv/environment/DB/R2 identity and restarts only DEV Passenger. No migration
-or production operation is included. Deployment was NOT run in this session.
+The live Hosting_v01 gateway starts a fresh scoped subprocess per request using
+one shared virtualenv. The dedicated-venv deploy/install guard is not compatible
+with this hosting layout. Use the existing guarded DEV pull and read-only API
+preflight instead; no dependency install or Passenger restart is needed for
+DEV-only Python source updates. Use the full audit block below for deployment.
+Deployment was NOT run in this session.
 Already explicitly revoked historical sessions require normal authorized
 reauthentication/recovery, not a blanket SQL update to clear revoked_at.
 
@@ -680,14 +688,20 @@ child Dev_v01, TST Test_v01, PRD prd_v01, preserved Publish. External SSH is
 provider restricted; owner executes cPanel Terminal commands and returns output.
 Root has an unexpected untracked `t prd; do`; inspect it without execution or
 removal before DEV changes. Do not switch root branches or alter shared .env.
-The following existing-script deployment block audits only DEV, prints schema
-metadata and safe session/log summaries, and verifies public DEV health plus
-unauthenticated endpoint rejection. It does not claim authenticated sync passed.
+Owner verified the shared Python path /home/dnatechy/virtualenv/api.kallah.in/3.10/bin/python.
+The reviewed Hosting_v01 gateway launches a fresh child process per scoped request;
+DEV-only Python updates need no Passenger restart. The existing dedicated-venv
+install/deploy guard intentionally remains unchanged. Use the guarded pull.sh
+and verify_api.py without installing dependencies or restarting the shared gateway.
+The following block audits only DEV, prints schema metadata and safe session/log
+summaries, and verifies public DEV health plus unauthenticated endpoint rejection.
+It does not claim authenticated sync passed.
 The owner reported deploying auth d139c88, but Sales remains PENDING because its
 canonical writer is absent; schema output is needed before the next writer patch.
 No direct hosting access or actual results are available to this local session.
 
 ```bash
+(
 set -euo pipefail
 kallah_root=/home/dnatechy/api.kallah.in
 [[ "$HOME" == /home/dnatechy ]] || { echo 'Unexpected hosting account'; exit 1; }
@@ -695,10 +709,16 @@ kallah_root=/home/dnatechy/api.kallah.in
 kallah_root_head=$(git -C "$kallah_root" rev-parse HEAD)
 kallah_env_hash=$(sha256sum -- "$kallah_root/.env")
 git -C "$kallah_root" status --short
-shopt -s nullglob
-kallah_python_candidates=( /home/dnatechy/virtualenv/api.kallah.in/dev/*/bin/python )
-[[ ${#kallah_python_candidates[@]} -eq 1 ]] || { echo 'Expected exactly one existing DEV Python; report its paths'; printf '%s\n' "${kallah_python_candidates[@]}"; exit 1; }
-export KALLAH_PYTHON="${kallah_python_candidates[0]}"
+[[ "$(git hash-object "$kallah_root/passenger_wsgi.py")" == 2539d0aef17bf29d07d912f691d7889aa898b79e ]] || { echo "Gateway differs from reviewed worker implementation; stop."; exit 1; }
+export KALLAH_PYTHON=/home/dnatechy/virtualenv/api.kallah.in/3.10/bin/python
+[[ -x "$KALLAH_PYTHON" ]] || { echo "Shared hosting Python not found"; exit 1; }
+"$KALLAH_PYTHON" -B - <<'PY'
+import sys
+from pathlib import Path
+expected = Path("/home/dnatechy/virtualenv/api.kallah.in/3.10").resolve()
+assert sys.prefix != sys.base_prefix and Path(sys.prefix).resolve() == expected, "Wrong shared virtualenv"
+print("SHARED_PYTHON_OK")
+PY
 
 # Inspect the unexpected file. Never execute, delete or move it.
 "$KALLAH_PYTHON" -B - <<'PY'
@@ -724,10 +744,11 @@ PY
 cd "$kallah_root/dev"
 [[ "$(git branch --show-current)" == Dev_v01 ]] || { echo 'Expected independent DEV checkout on Dev_v01'; exit 1; }
 [[ -z "$(git status --porcelain)" ]] || { git status --short; echo 'DEV local changes need review; stopped'; exit 1; }
-# Reuse reviewed environment/venv guards. No root branch switch or SQL migration.
+# Reuse the environment checkout guard, and verify DEV using the shared venv.
+# The dedicated-venv install guard is not applicable to the shared gateway.
 source .ai/scripts/hosting/common.sh
 require_environment_repo
-guard_environment_install
+"$KALLAH_PYTHON" -B .ai/scripts/hosting/verify_api.py --environment DEV
 "$KALLAH_PYTHON" -B - <<'PY'
 from passenger_wsgi import application
 from app.core.database import get_engine,current_db_env
@@ -765,8 +786,10 @@ with get_engine().connect() as db:
         {'tid':5886507036009367961,'bid':2016}).mappings()])
 PY
 
-# Pull/preflight/restart DEV through the existing deployment entry only.
-bash Scripts/hosting/deploy.sh --skip-install
+# The gateway starts a fresh DEV process per request; pull only DEV and verify.
+# No dependency install, no shared Passenger restart, no SQL migration.
+bash .ai/scripts/hosting/pull.sh
+"$KALLAH_PYTHON" -B .ai/scripts/hosting/verify_api.py --environment DEV
 git log -1 --format='DEV_COMMIT %h %s'
 "$KALLAH_PYTHON" -B - <<'PY'
 import json,re
@@ -808,4 +831,5 @@ PY
 [[ "$(git -C "$kallah_root" branch --show-current)" == Hosting_v01 && "$(git -C "$kallah_root" rev-parse HEAD)" == "$kallah_root_head" ]] || { echo 'Unexpected root change'; exit 1; }
 [[ "$(sha256sum -- "$kallah_root/.env")" == "$kallah_env_hash" ]] || { echo 'Shared .env changed unexpectedly'; exit 1; }
 echo 'DEV audit/deploy completed; root branch/commit and shared .env unchanged. Return the output for review.'
+)
 ```
