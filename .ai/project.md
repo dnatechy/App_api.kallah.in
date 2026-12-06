@@ -1,4 +1,8 @@
 
+### Local Windows setup helper
+
+`.ai/scripts/windows/setup_local_dev.py` prepares API-folder VS Code interpreter/launch configuration from the selected apienv executable and creates private local debug TLS files (loopback, emulator and explicitly supplied LAN IPv4). No hosted config, shared .env or OS CA store changes. Existing certs are reused if valid for requested addresses; changed IP/expiry requires deliberate renewal. Native client debug builds trust the public local CA via the explicit dart define only. Local setup/connection still needs owner verification.
+
 ## 2026-12-06 — Local Windows DEV diagnostics (owner approved)
 
 Run the separate `.ai/scripts/windows/local_dev.py` with the local Conda apienv Python interpreter. It loads the single parent .env using existing DEV pinning, serves only HTTPS /dev/api/v1/*, uses canonical hosted identity in responses, requires verified remote MySQL TLS (CA and hostname), checks the selected database and encrypted connection plus DEV R2 before listening, and logs redacted route/status/error/request ID/timing. `app/core/database.py` adds a local-only TLS context; existing cPanel settings remain unchanged. No PRD/TST listener, no debugger/reloader, no schema change. Source checks pending; remote MySQL allowlist, server CA, local TLS certificate, credentials and device acceptance require owner setup. Do not copy PRD secrets into the local .env. Use a dedicated DEV DB user and test tenant; shared DB user is not an isolation boundary. Keep API keys and certificates private; no live deployment or SQL mutation performed.
