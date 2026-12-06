@@ -1,3 +1,8 @@
+
+## 2026-12-06 — Local Windows DEV diagnostics (owner approved)
+
+Run the separate `.ai/scripts/windows/local_dev.py` with the local Conda apienv Python interpreter. It loads the single parent .env using existing DEV pinning, serves only HTTPS /dev/api/v1/*, uses canonical hosted identity in responses, requires verified remote MySQL TLS (CA and hostname), checks the selected database and encrypted connection plus DEV R2 before listening, and logs redacted route/status/error/request ID/timing. `app/core/database.py` adds a local-only TLS context; existing cPanel settings remain unchanged. No PRD/TST listener, no debugger/reloader, no schema change. Source checks pending; remote MySQL allowlist, server CA, local TLS certificate, credentials and device acceptance require owner setup. Do not copy PRD secrets into the local .env. Use a dedicated DEV DB user and test tenant; shared DB user is not an isolation boundary. Keep API keys and certificates private; no live deployment or SQL mutation performed.
+
 ## 2026-12-05 — Admin permissions catalog read performance
 
 Owner approved DEV/TST correction after physical Admin showed prolonged loading.

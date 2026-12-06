@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import ssl
 from contextlib import contextmanager
 from functools import lru_cache
 
@@ -63,6 +64,15 @@ def _get_engine_for_db(db_name: str):
         database=db_name,
         query={"charset": os.getenv("DB_CHARSET", "utf8mb4")},
     )
+    connect_args = {"connect_timeout": 5, "read_timeout": 10, "write_timeout": 10}
+    # Only the local DEV launcher sets this variable. Existing hosting
+    # configuration is untouched; a remote local-debug connection must verify
+    # both the MySQL server certificate and its hostname.
+    local_ca = os.getenv("KALLAH_LOCAL_DEV_DB_CA")
+    if local_ca:
+        if os.getenv("KALLAH_DEPLOY_ENV") != "dev" or db_name != "dnatechy_kallah":
+            raise RuntimeError("Local debug database must be DEV")
+        connect_args["ssl"] = ssl.create_default_context(cafile=local_ca)
     engine = create_engine(
         url,
         pool_size=int(os.getenv("DB_POOL_SIZE", "2")),
@@ -70,7 +80,7 @@ def _get_engine_for_db(db_name: str):
         pool_pre_ping=True,
         pool_recycle=1800,
         pool_timeout=5,
-        connect_args={"connect_timeout": 5, "read_timeout": 10, "write_timeout": 10},
+        connect_args=connect_args,
         future=True,
     )
 
