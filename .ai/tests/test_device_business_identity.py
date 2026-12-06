@@ -96,6 +96,8 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
             "branch_status": "active",
             "tenant_name": "Kavitha Tea Shop",
             "branch_name": "Main Counter",
+            "branch_code": "MAIN",
+            "business_type": "retail",
             "plan_code": "diamond",
             "device_limit": 6,
             "user_id": 7,
@@ -113,7 +115,7 @@ class DeviceBusinessIdentityTests(unittest.TestCase):
             patch.object(service, "check_password_hash", return_value=True),
             patch.object(service, "unwrap_device_key", return_value=self.key),
             patch.object(service, "key_fingerprint", return_value=self.fingerprint),
-            patch.object(service.auth, "_refresh",
+            patch.object(service.auth, "_initial_refresh",
                          return_value=("synthetic-refresh", b"0" * 32)),
             patch.object(service.auth, "_token", return_value="synthetic-access"),
             patch.object(service, "create_offline_lease", return_value={

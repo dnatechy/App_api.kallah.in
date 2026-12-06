@@ -1,6 +1,8 @@
 """Narrow, one-device sign-in test; never authorizes business writes."""
 from __future__ import annotations
 
+import base64
+import json
 import hashlib
 import hmac
 import secrets
@@ -87,6 +89,16 @@ def _token(sid: str) -> str:
 def _refresh(sid: str) -> tuple[str, bytes]:
     value = f"{sid}.{secrets.token_urlsafe(48)}"
     return value, hashlib.sha256(value.encode("utf-8")).digest()
+
+
+
+def _initial_refresh(sid: str, installation: str, request_id: str) -> tuple[str, bytes]:
+    message = json.dumps(['kallah-activation-refresh-v2', sid, installation, request_id],
+                         separators=(',', ':')).encode('utf-8')
+    value = sid + '.' + base64.urlsafe_b64encode(hmac.new(
+        required('APP_SECRET_KEY').encode('utf-8'), message, hashlib.sha256
+    ).digest()).decode('ascii').rstrip('=')
+    return value, hashlib.sha256(value.encode('utf-8')).digest()
 
 
 def _now() -> datetime:
@@ -188,7 +200,7 @@ def sign_in(email: str, password: str, device_id):
     }
 
 
-def refresh_session(refresh_token: str, device_id):
+def _legacy_refresh_session(refresh_token: str, device_id):
     require_test_mode()
     did = _valid_device_id(device_id)
     if not isinstance(refresh_token, str) or len(refresh_token) > 300:
@@ -213,8 +225,8 @@ def refresh_session(refresh_token: str, device_id):
             rejected = True
         elif not hmac.compare_digest(row["current_refresh_hash"],
                                      hashlib.sha256(refresh_token.encode()).digest()):
-            db.execute(text("UPDATE org_auth_sessions SET revoked_at=UTC_TIMESTAMP() "
-                            "WHERE session_id=:sid"), {"sid": sid})
+            # A malformed/stale credential is rejected; it cannot revoke an
+            # active registration merely by knowing its session UUID.
             rejected = True
         elif db.execute(ACTIVE_SESSION_SQL, {"sid": sid}).mappings().first() is None:
             raise_if_expired_license(db, sid)
@@ -237,6 +249,92 @@ def refresh_session(refresh_token: str, device_id):
         "expires_in": ACCESS_TTL_SECONDS,
         "device_id": did,
     }
+
+
+
+# A registered installation renews its login while current device, license,
+# tenant, branch and user grants remain active. Access tokens still expire in
+# 15 minutes. Explicit session revocation is never overridden.
+DEVICE_SESSION_SQL = text(str(ACTIVE_SESSION_SQL).replace(
+    'd.platform AS registered_platform',
+    'd.platform AS registered_platform,d.installation_instance_id,'
+    'd.install_key_digest,l.activation_key_digest,l.valid_until'
+).replace('  AND s.session_expires_at>UTC_TIMESTAMP()\n', '').replace(
+    '  AND s.refresh_expires_at>UTC_TIMESTAMP()\n', ''))
+
+
+def refresh_session(refresh_token: str, device_id, *, installation_instance_id=None,
+                    refresh_request_id=None, installation_proof=None, license_proof=None):
+    optional = (installation_instance_id, refresh_request_id, installation_proof, license_proof)
+    if all(value is None for value in optional):
+        return _legacy_refresh_session(refresh_token, device_id)
+    require_test_mode()
+    did = _valid_device_id(device_id)
+    try:
+        if not isinstance(refresh_token, str) or not 38 <= len(refresh_token) <= 300:
+            raise ValueError()
+        sid = str(UUID(refresh_token.split('.', 1)[0]))
+        instance = str(UUID(installation_instance_id))
+        request_id = str(UUID(refresh_request_id))
+        for proof in (installation_proof, license_proof):
+            if not isinstance(proof, str) or len(proof) != 64 or len(bytes.fromhex(proof)) != 32:
+                raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise ApiError(400, 'INVALID_REFRESH_REQUEST', 'A complete registered-device refresh request is required') from None
+
+    message = json.dumps(['kallah-device-refresh-v2', str(did), instance,
+                          request_id, refresh_token], separators=(',', ':')).encode('utf-8')
+    # The same old token + unpredictable request ID produces the same successor.
+    # Only its digest is stored; no refresh token or raw activation key is logged
+    # or added to the schema. A retry cannot advance the token twice.
+    successor_bytes = hmac.new(required('APP_SECRET_KEY').encode('utf-8'),
+        b'kallah-refresh-successor-v2\x00' + message, hashlib.sha256).digest()
+    successor = sid + '.' + base64.urlsafe_b64encode(successor_bytes).decode('ascii').rstrip('=')
+    successor_hash = hashlib.sha256(successor.encode('utf-8')).digest()
+    presented_hash = hashlib.sha256(refresh_token.encode('utf-8')).digest()
+    now = _now()
+    with get_engine().begin() as db:
+        row = db.execute(text('SELECT device_id,current_refresh_hash,revoked_at,refresh_expires_at,session_expires_at '
+                              'FROM org_auth_sessions WHERE session_id=:sid FOR UPDATE'),
+                         {'sid': sid}).mappings().first()
+        if row is None or row['device_id'] != did or row['revoked_at'] is not None:
+            raise ApiError(401, 'INVALID_SESSION', 'Session is inactive or invalid')
+        current = hmac.compare_digest(bytes(row['current_refresh_hash']), presented_hash)
+        retry = hmac.compare_digest(bytes(row['current_refresh_hash']), successor_hash)
+        if not current and not retry:
+            # An invalid credential cannot revoke someone else's active session.
+            raise ApiError(401, 'INVALID_SESSION', 'Session is inactive or invalid')
+        actor = db.execute(DEVICE_SESSION_SQL, {'sid': sid}).mappings().first()
+        if actor is None:
+            raise ApiError(403, 'DEVICE_ACCESS_INACTIVE', 'Device, license or user access is inactive')
+        if actor['installation_instance_id'] != instance:
+            raise ApiError(403, 'INSTALLATION_MISMATCH', 'Device installation does not match its registration')
+        for digest_key, supplied in (('install_key_digest', installation_proof),
+                                     ('activation_key_digest', license_proof)):
+            digest = actor[digest_key]
+            if digest is None or not hmac.compare_digest(
+                    hmac.new(bytes(digest), message, hashlib.sha256).hexdigest(), supplied):
+                raise ApiError(403, 'ACTIVATION_KEY_CHANGED', 'Activation keys changed; activate this device again')
+        end = actor['valid_until']
+        if end is None or end <= now:
+            raise ApiError(403, 'LICENSE_EXPIRED', 'License has expired')
+        if current:
+            db.execute(text('UPDATE org_auth_sessions SET current_refresh_hash=:hash,'
+                            'last_rotated_at=:now,refresh_expires_at=:end,session_expires_at=:end '
+                            'WHERE session_id=:sid AND revoked_at IS NULL'),
+                       {'hash': successor_hash, 'now': now, 'end': end, 'sid': sid})
+        elif row['refresh_expires_at'] <= now or row['session_expires_at'] <= now:
+            # An offline device may retry after its license was renewed. Keep
+            # the same successor, and renew only the verified eligibility dates.
+            db.execute(text('UPDATE org_auth_sessions SET refresh_expires_at=:end,'
+                            'session_expires_at=:end WHERE session_id=:sid AND revoked_at IS NULL'),
+                       {'end': end, 'sid': sid})
+        # A retry returns the already committed successor. Once that successor
+        # rotates, this request fails and cannot revoke the current login.
+    return {'access_token': _token(sid), 'refresh_token': successor,
+            'token_type': 'Bearer', 'expires_in': ACCESS_TTL_SECONDS,
+            'device_id': did, 'refresh_protocol': 2, 'refresh_request_id': request_id,
+            'license_expires_at': end.replace(tzinfo=timezone.utc).isoformat()}
 
 
 def sign_out(session_id: str) -> None:

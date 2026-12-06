@@ -586,3 +586,88 @@ POS handoff that treated missing row caps as a blocking policy prerequisite.
 - No schema migration is required. Live DEV hosting and physical-device
   acceptance are pending. The 15 broader module graph domains still require
   complete canonical writers and projections before they can be negotiated.
+
+
+## 2026-12-06 - Retain registered-device login across refresh retries (DEV)
+
+Owner preapproved fixing POS activation/session and multi-device sync defects,
+including tests without waiting for further approval. This is the clean DEV
+checkout at D:/My Project/WebApp/api.kallah.in/dev on Dev_v01. Publish/PRD,
+TST, Admin, live SQL, keys, grants, R2 and schema are unchanged. No new repository
+files/dependencies/migrations were introduced.
+
+Problem: a lost refresh response can leave the app holding the previous token;
+legacy retry rejected it and could revoke the active session. Auth-session
+inactivity/absolute expiry also forced activation despite unchanged registration.
+Identical activation retries previously revoked their own first session.
+The exact historical INVALID_SESSION reason on the owner's devices remains
+unconfirmed without hosting session/log metadata.
+
+Changed existing files:
+- app/modules/auth/service.py: optional registered refresh protocol 2 accepts
+  installation_instance_id, refresh_request_id, installation_proof, license_proof.
+  HMAC proofs bind device ID, installation, request UUID and presented token to
+  existing device/license key digests. Current or same-generation retry returns
+  the same deterministic successor; only its hash is stored. Invalid/stale tokens
+  reject without revoking a login. A valid registered request can renew expired
+  auth-session windows after rechecking all current device/license/tenant/branch/
+  user grants, key proofs and finite license expiry. Explicit revoked_at remains
+  authoritative. Access tokens retain their 15-minute TTL. Legacy refresh requests
+  retain the old contract/expiry, with stale-token revocation removed.
+- app/modules/auth/routes.py: forwards those optional protocol fields.
+- app/modules/devices/service.py: same installation/request/actor activation retry
+  in the existing ten-minute window returns its original deterministic initial
+  refresh/session. Different actors use normal reauthentication. A session whose
+  refresh already advanced returns ACTIVATION_ALREADY_COMPLETED instead of
+  reverting or revoking it. Encrypted SQLite key continuity is preserved.
+- .ai/tests/test_device_replacement.py: disposable SQL tests for lost replies,
+  repeated requests, old-generation replay, wrong proofs/installation, key/access
+  changes, expired login renewal, offline retry after date renewal, and explicit
+  session revocation. No live session is reenabled.
+- .ai/tests/test_device_business_identity.py: current branch fields and new
+  initial-refresh helper in its existing synthetic fixture.
+
+POS dependency: App_Kallah_POS v1.0.1 persists the pending refresh UUID in the
+existing secure activation record before network delivery. Retries after timeout
+or restart reuse it until the successor is saved. Raw keys/passwords are not
+sent in refresh requests. POS now checks current online license renewal before
+rejecting an outdated cached expiry; existing offline lease restrictions remain.
+Deploy DEV backend before relying on full retry/registered renewal behavior.
+Old servers ignore the optional fields and retain the old refresh behavior.
+
+Validation: 64 related local tests passed (device replacement, system sync,
+business identity, operational sync), including 14 activation/refresh tests.
+Tests use disposable configuration and databases; no live SQL/DDL. Separate
+synthetic checks verified all eight typed inventory handlers accept POS receipt
+metadata without changing command hash/replay/scoping behavior. POS verification
+is documented in its PROJECT_CONTEXT.md: 84 affected tests, Android debug build,
+in-place emulator installs, retained login, online/offline local bill saves.
+No production or hosted acceptance is implied by local tests or Git push.
+
+Remaining: complete canonical writers/read projections for 15 V2_MODULE_DOMAINS
+(including sales_document) remain absent from sync/service.py and are deliberately
+not advertised. Auth deployment DOES NOT enable Sales replication. Never advertise
+these domains or return echo/partial APPLIED receipts until full domain financial,
+stock, identity and recovery mapping is implemented and tested. Existing hosting
+ops_documents/ops_document_items/fin_payments differ from local pos_sales graphs.
+On-device test bills are safely PENDING/NOT_SYNCED; do not reset queues or delete
+hosting records. Both emulators reopened Dashboard without new credentials after
+APK update; this is not proof of the new backend protocol being live. Moto was
+not connected for final installation. No SSH profile/hosting connector was
+available for deployment; Downloads env DB settings were hosting-local.
+
+DEV-only hosting command (after pushing this commit; no dependency change):
+```bash
+set -euo pipefail
+shopt -s nullglob
+kallah_dev_python=( "$HOME"/virtualenv/api.kallah.in/dev/*/bin/python )
+[[ ${#kallah_dev_python[@]} -eq 1 ]] || { echo 'Select the existing DEV Python executable first.' >&2; exit 1; }
+cd "$HOME/api.kallah.in/dev"
+[[ "$(git branch --show-current)" == Dev_v01 ]] || { echo 'Expected DEV branch Dev_v01.' >&2; exit 1; }
+KALLAH_PYTHON="${kallah_dev_python[0]}" bash Scripts/hosting/deploy.sh --skip-install
+```
+The existing guarded script fast-forward pulls DEV, verifies its dedicated
+virtualenv/environment/DB/R2 identity and restarts only DEV Passenger. No migration
+or production operation is included. Deployment was NOT run in this session.
+Already explicitly revoked historical sessions require normal authorized
+reauthentication/recovery, not a blanket SQL update to clear revoked_at.
