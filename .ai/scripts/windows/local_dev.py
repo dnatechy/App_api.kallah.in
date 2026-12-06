@@ -67,8 +67,9 @@ def main():
     if not 1024 <= port <= 65535:
         raise RuntimeError("Invalid local HTTPS port")
 
-    from app.core.config import configure_local_dev
+    from app.core.config import configure_local_dev, local_db_host, local_db_tls_required
     configure_local_dev(values)
+    expected_host = local_db_host(values.get("KALLAH_LOCAL_DB_HOST"))
     from app import create_app
     from app.core.database import get_engine
     from app.integrations.r2 import bucket_name, check_r2
@@ -76,13 +77,24 @@ def main():
 
     api = create_app()
     if (os.getenv("KALLAH_DEPLOY_ENV") != "dev"
-            or os.getenv("DB_HOST") != "127.0.0.1"
+            or os.getenv("DB_HOST") != expected_host
             or os.getenv("DB_NAME") != "dnatechy_kallah"
             or bucket_name() != "kallah-dev"):
         raise RuntimeError("Unexpected LOCAL DEV resource identity")
     with get_engine().connect() as conn:
         if conn.execute(text("SELECT DATABASE()")).scalar_one() != "dnatechy_kallah":
             raise RuntimeError("Unexpected database")
+        tls = conn.execute(text("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).first()
+        encrypted = bool(tls and tls[1])
+        if local_db_tls_required() and not encrypted:
+            raise RuntimeError("Local DEV MariaDB TLS is required but not active")
+    print(f"LOCAL DEV MariaDB: {expected_host}:{os.getenv('DB_PORT')} / dnatechy_kallah", flush=True)
+    if encrypted:
+        print("MariaDB TLS: active", flush=True)
+    elif expected_host != "127.0.0.1":
+        print("WARNING: MariaDB LAN connection is unencrypted (explicit local opt-in)", flush=True)
+    else:
+        print("MariaDB: loopback connection", flush=True)
     if not check_r2():
         raise RuntimeError("LOCAL DEV R2 preflight failed")
 

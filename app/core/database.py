@@ -10,7 +10,7 @@ from flask import has_request_context, request
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
 
-from app.core.config import required
+from app.core.config import is_local_dev, local_db_host, local_db_tls_required, required
 
 _ALLOWED_ENVS = ("dev", "tst", "prd")
 
@@ -65,14 +65,19 @@ def _get_engine_for_db(db_name: str):
         query={"charset": os.getenv("DB_CHARSET", "utf8mb4")},
     )
     connect_args = {"connect_timeout": 5, "read_timeout": 10, "write_timeout": 10}
-    # Only the local DEV launcher sets this variable. Existing hosting
-    # configuration is untouched; a remote local-debug connection must verify
-    # both the MySQL server certificate and its hostname.
+    # LOCAL DEV uses verified TLS by default over a LAN. The existing
+    # hosted database path remains unchanged; a local-only opt-in may allow
+    # non-TLS traffic on a trusted private network.
     local_ca = os.getenv("KALLAH_LOCAL_DEV_DB_CA")
-    if local_ca:
+    require_local_tls = local_db_tls_required()
+    if is_local_dev():
+        local_db_host(url.host)
         if os.getenv("KALLAH_DEPLOY_ENV") != "dev" or db_name != "dnatechy_kallah":
             raise RuntimeError("Local debug database must be DEV")
-        connect_args["ssl"] = ssl.create_default_context(cafile=local_ca)
+    if local_ca or require_local_tls:
+        if os.getenv("KALLAH_DEPLOY_ENV") != "dev" or db_name != "dnatechy_kallah":
+            raise RuntimeError("Local debug database must be DEV")
+        connect_args["ssl"] = ssl.create_default_context(cafile=local_ca or None)
     engine = create_engine(
         url,
         pool_size=int(os.getenv("DB_POOL_SIZE", "2")),
@@ -88,6 +93,11 @@ def _get_engine_for_db(db_name: str):
     def configure_session(dbapi_connection, _connection_record):
         cursor = dbapi_connection.cursor()
         try:
+            if require_local_tls:
+                cursor.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+                row = cursor.fetchone()
+                if not row or not row[1]:
+                    raise RuntimeError("Local DEV MariaDB TLS is required but not active")
             cursor.execute("SET time_zone = %s", (tz,))
         finally:
             cursor.close()

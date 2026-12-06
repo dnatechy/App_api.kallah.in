@@ -566,11 +566,17 @@ class LocalDevIsolationTests(unittest.TestCase):
                 self.assertEqual(config.hosted_environment_identity(),
                     {"environment": "dev", "api_base_url": "https://local-dev.kallah.invalid/dev"})
 
-    def test_local_configuration_rejects_non_loopback(self):
-        from unittest.mock import patch
+    def test_local_configuration_accepts_only_loopback_or_rfc1918_host(self):
         from app.core import config
+        for address in ("127.0.0.1", "192.168.1.13", "10.1.2.3", "172.16.1.10"):
+            self.assertEqual(config.local_db_host(address), address)
+        for address in ("orient.herosite.pro", "103.102.234.3", "0.0.0.0",
+                        "127.0.0.2", "169.254.1.3", "100.64.1.2", "::1",
+                        "192.168.1.0", "192.168.1.255", "224.1.2.3", "", None):
+            with self.subTest(address=address), self.assertRaises(RuntimeError):
+                config.local_db_host(address)
         with patch.object(config.os, "name", "nt"), patch.object(config, "_hosted_sector", return_value="dev"):
-            with self.assertRaisesRegex(RuntimeError, "127.0.0.1"):
+            with self.assertRaisesRegex(RuntimeError, "private LAN IPv4"):
                 config.configure_local_dev({"KALLAH_LOCAL_DB_HOST": "orient.herosite.pro"})
 
 
@@ -609,6 +615,19 @@ class LocalDevIsolationTests(unittest.TestCase):
             self.assertEqual(selected["R2_ACCESS_KEY_ID"], "dev-access")
             self.assertEqual(selected["R2_SECRET_ACCESS_KEY"], "dev-secret")
             self.assertEqual(selected["R2_ENDPOINT_URL"], values["R2_ENDPOINT_URL"])
+            self.assertFalse(config.local_db_tls_required())
+            lan = {**values, "KALLAH_LOCAL_DB_HOST": "192.168.1.13"}
+            config.configure_local_dev(lan)
+            self.assertEqual(config._LOCAL_DEV_SETTINGS["DB_HOST"], "192.168.1.13")
+            self.assertTrue(config.local_db_tls_required())
+            config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "true"})
+            self.assertFalse(config.local_db_tls_required())
+            self.assertEqual(config._LOCAL_DEV_SETTINGS["R2_BUCKET"], "kallah-dev")
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "yes"})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "true",
+                                            "KALLAH_LOCAL_DB_SSL_CA": "some-ca.pem"})
             for wrong in ("kallah", "kallah-tst", ""):
                 with self.assertRaises(RuntimeError):
                     config.configure_local_dev({**values, "R2_BUCKET_DEV": wrong})

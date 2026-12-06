@@ -1,6 +1,7 @@
 """Minimal environment configuration, lazy DB/R2 access and safe defaults."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from pathlib import Path
@@ -49,14 +50,43 @@ _LOCAL_DEV_SETTINGS: dict | None = None
 _LOCAL_DEV_IDENTITY = "https://local-dev.kallah.invalid/dev"
 
 
+def local_db_host(value: str) -> str:
+    """Only IPv4 loopback or RFC1918 LAN addresses; no DNS/public fallback."""
+    try:
+        address = ipaddress.IPv4Address((value or "").strip())
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError("Local DEV database requires 127.0.0.1 or a private LAN IPv4") from exc
+    networks = tuple(ipaddress.IPv4Network(n) for n in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"
+    ))
+    if address != ipaddress.IPv4Address("127.0.0.1") and not any(address in n for n in networks):
+        raise RuntimeError("Local DEV database requires 127.0.0.1 or a private LAN IPv4")
+    if address != ipaddress.IPv4Address("127.0.0.1") and address.packed[-1] in (0, 255):
+        raise RuntimeError("Local DEV database requires a specific LAN host IPv4")
+    return str(address)
+
+
 def configure_local_dev(values: dict) -> None:
     global _LOCAL_DEV_SETTINGS
     if os.name != "nt" or _hosted_sector(_ROOT) != "dev":
         raise RuntimeError("Local DEV launcher requires Windows DEV checkout")
     if os.environ.get("KALLAH_DEPLOY_ENV") not in (None, "", "dev"):
         raise RuntimeError("Different sector already loaded")
-    if values.get("KALLAH_LOCAL_DB_HOST") != "127.0.0.1":
-        raise RuntimeError("Local DEV database must use 127.0.0.1")
+    host = local_db_host(values.get("KALLAH_LOCAL_DB_HOST"))
+    allow_plaintext = (values.get("KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN") or "false").strip().lower()
+    if allow_plaintext not in ("true", "false"):
+        raise RuntimeError("Invalid local DB plaintext opt-in; use true or false")
+    ca = (values.get("KALLAH_LOCAL_DB_SSL_CA") or "").strip()
+    if ca and allow_plaintext == "true":
+        raise RuntimeError("Local DEV DB CA and plaintext opt-in cannot be combined")
+    if ca:
+        path = Path(ca).expanduser()
+        if not path.is_absolute():
+            path = _ROOT.parent / path
+        if not path.is_file():
+            raise RuntimeError("Missing local DB SSL CA file")
+        ca = str(path)
+    tls_required = bool(ca) or (host != "127.0.0.1" and allow_plaintext != "true")
     selected = {}
     for key in _SCOPED_REQUIRED:
         # Owner-approved: share hosted DEV R2, but never its database or
@@ -95,7 +125,7 @@ def configure_local_dev(values: dict) -> None:
         raise RuntimeError("Local cryptographic secrets must differ")
     for key, default in _SHARED_DEFAULTS.items():
         selected[key] = default
-    selected["DB_HOST"] = "127.0.0.1"
+    selected["DB_HOST"] = host
     selected["DB_PORT"] = (values.get("KALLAH_LOCAL_DB_PORT") or "3306").strip()
     if not selected["DB_PORT"].isdigit() or not 1 <= int(selected["DB_PORT"]) <= 65535:
         raise RuntimeError("Invalid local DB port")
@@ -120,7 +150,8 @@ def configure_local_dev(values: dict) -> None:
         "KALLAH_PHASE1_STOCK_ENABLED": "false",
         "KALLAH_PHASE1_SUPPLIER_ENABLED": "false",
         "KALLAH_PHASE1_QA_ENABLED": "false",
-        "KALLAH_LOCAL_DEV_DB_CA": "",
+        "KALLAH_LOCAL_DEV_DB_CA": ca,
+        "KALLAH_LOCAL_DB_TLS_REQUIRED": "true" if tls_required else "false",
         **{key: "" for key in _CHECK_SETTINGS},
     })
     _LOCAL_DEV_SETTINGS = selected
@@ -129,6 +160,11 @@ def configure_local_dev(values: dict) -> None:
 def is_local_dev() -> bool:
     """Process-private marker; never derived from headers or .env."""
     return _LOCAL_DEV_SETTINGS is not None
+
+
+def local_db_tls_required() -> bool:
+    return bool(_LOCAL_DEV_SETTINGS and
+                _LOCAL_DEV_SETTINGS.get("KALLAH_LOCAL_DB_TLS_REQUIRED") == "true")
 
 
 def _hosted_sector(root: Path) -> str | None:
