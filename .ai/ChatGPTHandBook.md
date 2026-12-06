@@ -671,3 +671,141 @@ virtualenv/environment/DB/R2 identity and restarts only DEV Passenger. No migrat
 or production operation is included. Deployment was NOT run in this session.
 Already explicitly revoked historical sessions require normal authorized
 reauthentication/recovery, not a blanket SQL update to clear revoked_at.
+
+
+### 2026-12-06 - Owner-operated cPanel audit and DEV deployment
+
+Owner confirmed /home/dnatechy/api.kallah.in stays on Hosting_v01, with DEV
+child Dev_v01, TST Test_v01, PRD prd_v01, preserved Publish. External SSH is
+provider restricted; owner executes cPanel Terminal commands and returns output.
+Root has an unexpected untracked `t prd; do`; inspect it without execution or
+removal before DEV changes. Do not switch root branches or alter shared .env.
+The following existing-script deployment block audits only DEV, prints schema
+metadata and safe session/log summaries, and verifies public DEV health plus
+unauthenticated endpoint rejection. It does not claim authenticated sync passed.
+The owner reported deploying auth d139c88, but Sales remains PENDING because its
+canonical writer is absent; schema output is needed before the next writer patch.
+No direct hosting access or actual results are available to this local session.
+
+```bash
+set -euo pipefail
+kallah_root=/home/dnatechy/api.kallah.in
+[[ "$HOME" == /home/dnatechy ]] || { echo 'Unexpected hosting account'; exit 1; }
+[[ "$(git -C "$kallah_root" branch --show-current)" == Hosting_v01 ]] || { echo 'Hosting root must remain on Hosting_v01'; exit 1; }
+kallah_root_head=$(git -C "$kallah_root" rev-parse HEAD)
+kallah_env_hash=$(sha256sum -- "$kallah_root/.env")
+git -C "$kallah_root" status --short
+shopt -s nullglob
+kallah_python_candidates=( /home/dnatechy/virtualenv/api.kallah.in/dev/*/bin/python )
+[[ ${#kallah_python_candidates[@]} -eq 1 ]] || { echo 'Expected exactly one existing DEV Python; report its paths'; printf '%s\n' "${kallah_python_candidates[@]}"; exit 1; }
+export KALLAH_PYTHON="${kallah_python_candidates[0]}"
+
+# Inspect the unexpected file. Never execute, delete or move it.
+"$KALLAH_PYTHON" -B - <<'PY'
+from pathlib import Path
+import hashlib,re
+p=Path('/home/dnatechy/api.kallah.in/t prd; do')
+if p.exists() or p.is_symlink():
+    st=p.lstat()
+    print('UNTRACKED_FILE',p.name,'bytes',st.st_size,'mode',oct(st.st_mode))
+    if p.is_symlink() or not p.is_file() or st.st_size>65536:
+        raise SystemExit('Unexpected file requires manual inspection; no deployment performed')
+    raw=p.read_bytes()
+    print('UNTRACKED_SHA256',hashlib.sha256(raw).hexdigest())
+    for line in raw.decode('utf-8',errors='replace').splitlines()[:20]:
+        if re.search(r'password|secret|token|authorization|private|credential|key\s*=|DB_',line,re.I):
+            print('[credential-related line omitted]')
+        else:
+            print(re.sub(r'[A-Za-z0-9_+/=-]{28,}','[long value omitted]',line[:250]))
+else:
+    print('UNTRACKED_FILE_NOT_PRESENT')
+PY
+
+cd "$kallah_root/dev"
+[[ "$(git branch --show-current)" == Dev_v01 ]] || { echo 'Expected independent DEV checkout on Dev_v01'; exit 1; }
+[[ -z "$(git status --porcelain)" ]] || { git status --short; echo 'DEV local changes need review; stopped'; exit 1; }
+# Reuse reviewed environment/venv guards. No root branch switch or SQL migration.
+source .ai/scripts/hosting/common.sh
+require_environment_repo
+guard_environment_install
+"$KALLAH_PYTHON" -B - <<'PY'
+from passenger_wsgi import application
+from app.core.database import get_engine,current_db_env
+from app.core.config import required
+from app.integrations.r2 import bucket_name
+from sqlalchemy import inspect,text
+assert current_db_env()=='dev' and bucket_name()=='kallah-dev','Wrong DEV binding'
+with get_engine().connect() as db:
+    selected=db.execute(text('SELECT DATABASE()')).scalar_one()
+    assert selected==required('DB_NAME'),'Unexpected database'
+    print('DEV_DATABASE',selected,'BUCKET',bucket_name())
+    print('DB_UTC',str(db.execute(text('SELECT UTC_TIMESTAMP()')).scalar_one()))
+    schema=inspect(db)
+    for table in ('ops_documents','ops_document_items','fin_payments','inv_stock_movements',
+                  'inv_stock_balances','fin_cash_sessions','fin_cash_entries',
+                  'crd_obligations','crd_allocations','mst_party_terms','mst_customer_item_prices',
+                  'ops_document_steps','ops_schedules','syn_replica_identity','ops_replica_log',
+                  'org_auth_sessions','org_devices'):
+        if not schema.has_table(table):
+            print('TABLE_MISSING',table)
+            continue
+        print('TABLE',table,[(c['name'],str(c['type']),c['nullable']) for c in schema.get_columns(table)])
+    # Existing test devices only. Never expose session IDs, tokens or key digests.
+    rows=db.execute(text('SELECT device_id,COUNT(*) AS sessions,'
+        'SUM(CASE WHEN revoked_at IS NULL THEN 1 ELSE 0 END) AS unrevoked,'
+        'MAX(created_at) AS latest_created,MAX(last_rotated_at) AS latest_refresh,'
+        'MAX(refresh_expires_at) AS refresh_until,MAX(session_expires_at) AS session_until '
+        'FROM org_auth_sessions WHERE tenant_id=:tid AND branch_id=:bid '
+        'AND device_id IN (2027,2028) GROUP BY device_id'),
+        {'tid':5886507036009367961,'bid':2016}).mappings().all()
+    print('DEVICE_SESSION_METADATA',[dict(row) for row in rows])
+    print('SALES_RECEIPT_COUNTS',[dict(r) for r in db.execute(text(
+        "SELECT result_code,COUNT(*) AS records FROM ops_replica_log "
+        "WHERE tenant_id=:tid AND branch_id=:bid AND aggregate_kind='sales_document' GROUP BY result_code"),
+        {'tid':5886507036009367961,'bid':2016}).mappings()])
+PY
+
+# Pull/preflight/restart DEV through the existing deployment entry only.
+bash Scripts/hosting/deploy.sh --skip-install
+git log -1 --format='DEV_COMMIT %h %s'
+"$KALLAH_PYTHON" -B - <<'PY'
+import json,re
+from pathlib import Path
+from urllib.request import Request,HTTPRedirectHandler,build_opener
+from urllib.error import HTTPError
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs): return None
+opener=build_opener(NoRedirect())
+for path,expected in (('/api/v1/health',200),('/api/v1/sync/v2/capabilities',401),('/api/v1/devices/status',401)):
+    req=Request('https://api.kallah.in/dev'+path,headers={'X-Kallah-Env':'dev','Accept':'application/json'})
+    try:
+        with opener.open(req,timeout=20) as response: code,raw=response.status,response.read(65536)
+    except HTTPError as error: code,raw=error.code,error.read(65536)
+    assert code==expected,(path,code,'unexpected HTTP status')
+    if path.endswith('/health'):
+        data=json.loads(raw)['data']
+        assert data.get('environment')=='dev','Wrong live API environment'
+        print('LIVE_DEV_HEALTH',data)
+    else: print('PROTECTED_ENDPOINT',path,code)
+found=False
+for name in ('stderr.log','passenger.log','log/passenger.log','logs/passenger.log','tmp/stderr.log'):
+    p=Path(name)
+    if not p.is_file() or p.is_symlink(): continue
+    found=True
+    with p.open('rb') as stream:
+        stream.seek(max(0,p.stat().st_size-131072))
+        lines=stream.read().decode('utf-8',errors='replace').splitlines()[-300:]
+    matches=[line for line in lines if re.search(r'INVALID_SESSION|ACTIVATION_|INSTALLATION_MISMATCH|DEVICE_ACCESS_INACTIVE|LICENSE_EXPIRED|auth/refresh|Traceback|ERROR',line,re.I)]
+    print('DEV_LOG',name,'matching_lines',len(matches))
+    for line in matches[-30:]:
+        if re.search(r'authorization|password|refresh_token|access_token|device_key|license_key|secret',line,re.I):
+            print('[credential-related log line omitted]')
+        else: print(re.sub(r'[A-Za-z0-9_+/=-]{28,}','[long value omitted]',line[:400]))
+if not found: print('DEV_LOG_FILES_NOT_FOUND: provide the DEV Passenger log location from cPanel')
+print('E2E_NOT_YET_VERIFIED: capability support, matching receipts and both devices must be checked')
+print('PENDING_RECOVERY: retain queues; do not clear data, change receipt states or replay financial SQL')
+PY
+[[ "$(git -C "$kallah_root" branch --show-current)" == Hosting_v01 && "$(git -C "$kallah_root" rev-parse HEAD)" == "$kallah_root_head" ]] || { echo 'Unexpected root change'; exit 1; }
+[[ "$(sha256sum -- "$kallah_root/.env")" == "$kallah_env_hash" ]] || { echo 'Shared .env changed unexpectedly'; exit 1; }
+echo 'DEV audit/deploy completed; root branch/commit and shared .env unchanged. Return the output for review.'
+```
