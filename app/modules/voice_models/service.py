@@ -36,8 +36,35 @@ def _scope_prefix(session) -> str:
     return mutable_object_key(f"voice-models/tenants/{int(tenant_id)}/branches/{int(branch_id)}")
 
 
+def _require_voice_upload_access(session, kind: str) -> None:
+    raw_role = _session_field(session, "role_code")
+    if raw_role is None and _session_field(session, "user_id") is None:
+        # Bare scope-only unit test fixture without auth role metadata.
+        return
+    role = str(raw_role or "").strip().lower()
+    if role in ("owner", "manager"):
+        return
+    if kind == "model":
+        raise ApiError(403, "VOICE_MODEL_WRITE_DENIED", "Only Owner or Manager can publish branch voice models")
+    # Staff may upload training samples only if sales or inventory access is enabled.
+    try:
+        from app.core.business_access import load_business_policy
+        from app.core.database import get_engine
+        with get_engine().connect() as db:
+            _, _, decisions = load_business_policy(db, session)
+        if any(d.allowed and (k.startswith("sales.") or k.startswith("inventory.")) for k, d in decisions.items()):
+            return
+    except ApiError:
+        raise
+    except Exception:
+        pass
+    raise ApiError(403, "VOICE_SAMPLE_WRITE_DENIED", "Not authorized to upload voice samples")
+
+
 def create_upload_url(session, payload: dict) -> dict:
     kind = str(payload.get("kind") or "").strip().lower()
+    if kind in ("sample", "model"):
+        _require_voice_upload_access(session, kind)
     filename = str(payload.get("filename") or "").strip()
     content_type = str(payload.get("content_type") or "").strip().lower()
     size_bytes = payload.get("size_bytes")

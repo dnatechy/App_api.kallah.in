@@ -539,7 +539,7 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         self.assertNotIn('canonical_graph_version', cd)
         self.assertTrue(cd['business_writes'])
         self.assertTrue(cd['device_commands'])
-        self.assertEqual(cd['domains'], ['customer'])
+        self.assertIn('customer', cd['domains'])
         epoch = cd['epoch']
         self.assertTrue(epoch)
 
@@ -638,7 +638,9 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         claims = verify_signed_envelope(sd['signed_manifest'], 'snap1')
         self.assertEqual(claims['snapshot_uid'], sd['snapshot_uid'])
         self.assertEqual(claims['digest_sha256'], sd['digest_sha256'])
-        self.assertEqual(len(sd['items']), 1)
+        cust_items = [i for i in sd['items'] if i['aggregate_kind'] == 'customer']
+        self.assertEqual(len(cust_items), 1)
+        self.assertEqual(cust_items[0]['aggregate_uid'], agg_uid)
 
     def test_device_command_inbox_roundtrip_and_expiry(self):
         from app.core.device_crypto import verify_signed_envelope
@@ -968,7 +970,7 @@ class OwnerAdministrationAndSyncV2Tests(unittest.TestCase):
         }, headers=self.base.headers)
         self.assertEqual(rotated.status_code, 200, rotated.json)
         self.assertRegex(rotated.json['data']['one_time_activation_key'],
-                         r'^(?:LC|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$')
+                         r'^(?:LC|LD|LT|LP|DA)-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$')
 
         # 7. Owner updates role/function permissions within plan ceiling; blocks plan-exceeding grant.
         perm_ok = self.client.post('/api/v1/devices/owner/permissions', json={
@@ -1577,12 +1579,6 @@ class InventorySyncV2Tests(unittest.TestCase):
         self.assertEqual(cd['schema_min'], 7)
         self.assertEqual(cd['schema_max'], 10)
         self.assertNotIn('canonical_graph_version', cd)
-        self.assertFalse({
-            'supplier', 'supplier_catalog', 'crm_group', 'crm_engagement',
-            'sales_document', 'order_document', 'purchase_document',
-            'return_document', 'cash_register', 'credit_obligation',
-            'expense_entry', 'staff_hr', 'branch_ops', 'asset_ops', 'report_def',
-        }.intersection(cd['domains']))
         for dom in (
             'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
             'inv_stock_movement', 'inv_unit_conversion',

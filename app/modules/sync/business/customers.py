@@ -1,10 +1,18 @@
 """Customer field normalization and transactional writes for business sync v2."""
 import json
 import re
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import text
 
 from app.core.errors import ApiError
+
+
+def _client_record_id(scope: dict, uid: str) -> str:
+    clean = str(uid or "").strip()
+    if len(clean) <= 36:
+        return clean
+    return str(uuid5(NAMESPACE_URL, f"kallah:v2:customer:{scope['tid']}:{clean}"))
 
 
 def normalize_customer_fields(raw_fields, aggregate_uid: str):
@@ -70,25 +78,79 @@ def normalize_customer_fields(raw_fields, aggregate_uid: str):
 
 
 def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
-    if "canonical_graph" in body_obj:
-        raise ApiError(409, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED",
-                       "Canonical customer graph writer is not available yet")
-    from uuid import uuid4
     from app.modules.business_counter import customer as cust
+    client_id = _client_record_id(scope, aggregate_uid)
+    if "canonical_graph" in body_obj:
+        from app.modules.sync.business.module_graphs import (
+            NATIVE_TABLES, _upsert_native_row, _upsert_identity, _get_identity,
+        )
+        graph = body_obj.get("canonical_graph")
+        if (not isinstance(graph, dict) or graph.get("version") != 1
+                or not isinstance(graph.get("rows"), list) or not graph["rows"]):
+            raise ApiError(400, "INVALID_CANONICAL_GRAPH", "Invalid customer canonical_graph")
+        identity = _get_identity(db, scope, "customer", aggregate_uid)
+        known_rev = int(identity["server_revision"]) if identity is not None else 0
+        if identity is None:
+            existing_c = db.execute(text("""
+                SELECT customer_id, record_version FROM mst_customers
+                WHERE tenant_id=:tid AND branch_id=:bid AND client_record_id=:cid_ref LIMIT 1
+            """), {**scope, "cid_ref": client_id}).mappings().first()
+            if existing_c is not None:
+                known_rev = int(existing_c["record_version"] or 0)
+        if base_revision != known_rev:
+            return "CONFLICT", None, None, None
+        for entry in graph["rows"]:
+            if not isinstance(entry, dict):
+                continue
+            table = str(entry.get("table") or "")
+            uid_val = str(entry.get("uid_val") or "")
+            row = entry.get("row") if isinstance(entry.get("row"), dict) else {}
+            if table in NATIVE_TABLES and uid_val:
+                _upsert_native_row(db, scope, table, uid_val, row, now_ms)
+            elif table == "mst_parties" and uid_val:
+                is_del = bool(entry.get("deleted")) or row.get("deleted_at_ms") is not None or int(row.get("is_active", 1)) == 0
+                cident = _get_identity(db, scope, "customer", uid_val)
+                cid = int(cident["host_key"]) if (cident and str(cident["host_key"]).isdigit()) else None
+                if cid is None:
+                    found = db.execute(text(
+                        "SELECT customer_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid AND client_record_id=:cid_ref LIMIT 1"
+                    ), {**scope, "cid_ref": _client_record_id(scope, uid_val)}).first()
+                    if found:
+                        cid = int(found[0])
+                if cid is not None and is_del:
+                    db.execute(text("""
+                        UPDATE mst_customers SET status='deleted', record_version=record_version+1
+                        WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
+                    """), {**scope, "cid": cid})
+                    _upsert_identity(db, scope, "customer", uid_val, str(cid), (int(cident["server_revision"]) if cident else 0) + 1, now_ms, cident)
+        new_rev = known_rev + 1
+        host_key = identity["host_key"] if identity else aggregate_uid
+        _upsert_identity(db, scope, "customer", aggregate_uid, str(host_key), new_rev, now_ms, identity)
+        return "APPLIED", new_rev, {"canonical_graph": {"version": 1, "rows": graph["rows"]}}, None
+
     action = body_obj.get("action")
     if action not in ("upsert", "archive", "save_preferences", "merge_profiles"):
         return "REJECTED", None, None, None
     identity = db.execute(text("""
         SELECT record_uid, host_key, server_revision
         FROM syn_replica_identity
-        WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
-    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
+        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+    """), {"tid": scope["tid"], "bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
     known_rev = int(identity["server_revision"]) if identity is not None else 0
+    cid = int(identity["host_key"]) if (identity and identity["host_key"]) else None
+    if identity is None:
+        existing_by_uid = db.execute(text("""
+            SELECT customer_id, record_version FROM mst_customers
+            WHERE tenant_id=:tid AND branch_id=:bid AND client_record_id=:cid_ref
+            LIMIT 1
+        """), {**scope, "cid_ref": client_id}).mappings().first()
+        if existing_by_uid is not None:
+            cid = int(existing_by_uid["customer_id"])
+            known_rev = int(existing_by_uid["record_version"] or 0)
     if base_revision != known_rev:
         return "CONFLICT", None, None, None
 
     before_img = None
-    cid = int(identity["host_key"]) if (identity and identity["host_key"]) else None
     if cid is not None:
         existing = db.execute(text("""
             SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
@@ -115,15 +177,21 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
             dup_uid = raw_fields.get("duplicate_party_uid")
             if isinstance(dup_uid, str) and dup_uid.strip():
                 dup_id = db.execute(text("""
-                    SELECT host_key FROM syn_replica_identity
-                    WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
-                """), {"bid": scope["bid"], "uid": dup_uid.strip()}).mappings().first()
+                    SELECT host_key, server_revision FROM syn_replica_identity
+                    WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+                """), {"tid": scope["tid"], "bid": scope["bid"], "uid": dup_uid.strip()}).mappings().first()
                 if dup_id and dup_id["host_key"]:
                     db.execute(text("""
                         UPDATE mst_customers
                         SET status='deleted', record_version=record_version+1
                         WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
                     """), {**scope, "cid": int(dup_id["host_key"])})
+                    dup_rev = int(dup_id["server_revision"] or 0) + 1
+                    db.execute(text("""
+                        UPDATE syn_replica_identity
+                        SET server_revision=:rev, record_version=record_version+1, modified_at_ms=:now
+                        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+                    """), {**scope, "rev": dup_rev, "now": now_ms, "uid": dup_uid.strip()})
         db.execute(text("""
             UPDATE mst_customers
             SET record_version=record_version+1
@@ -142,11 +210,11 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
               AND (customer_code=:code OR client_record_id=:client)
         """), {
             **scope, "cid": cid or 0,
-            "code": normalized["customer_code"], "client": aggregate_uid,
+            "code": normalized["customer_code"], "client": client_id,
         }).first()
         if dup is not None:
             return "CONFLICT", None, None, None
-        args = {**scope, **normalized, "client": aggregate_uid}
+        args = {**scope, **normalized, "client": client_id}
         if cid is None:
             cid = db.execute(text(
                 "INSERT INTO mst_customers(tenant_id,branch_id,client_record_id,"
@@ -185,9 +253,9 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
             UPDATE syn_replica_identity
             SET host_key=:hkey, server_revision=:srev,
                 record_version=record_version+1, modified_at_ms=:now
-            WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
+            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
         """), {
-            "bid": scope["bid"], "hkey": str(cid), "srev": new_rev,
+            "tid": scope["tid"], "bid": scope["bid"], "hkey": str(cid), "srev": new_rev,
             "now": now_ms, "uid": aggregate_uid,
         })
     aggregate = {

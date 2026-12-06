@@ -1664,6 +1664,12 @@ def put_branch_settings(session: dict, body: dict) -> dict:
         "admin.business.receipt_template": ("admin.business_settings.receipt_template", "admin.manage"),
         "admin.business.locale_defaults": ("admin.business_settings.settings_validation", "admin.manage"),
         "admin.security.session_policy": ("admin.access_security.session_timeout_policy", "admin.manage"),
+        "inventory.stock_policy": (
+            "inventory.stock_balance.open",
+            "inventory.manage",
+            "admin.business_settings.settings_validation",
+            "admin.manage",
+        ),
     }
     with engine.begin() as db:
         scope, _, decisions = load_business_policy(db, session)

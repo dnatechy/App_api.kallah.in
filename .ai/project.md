@@ -1,4 +1,32 @@
 
+## 2026-12-06 — Full LOCAL DEV Sync Audit & P0–P3 End-to-End Implementation (Dev_v01)
+
+**Problem & Fixes Implemented:**
+1. **Complete 26-Domain v2 Business Sync (`app/modules/sync/business/module_graphs.py`, `app/modules/sync/service.py`):**
+   - Added canonical v2 graph writer `module_graphs.apply_module_graph` covering all 12 extended module domains (`supplier`, `supplier_catalog`, `crm_group`, `crm_engagement`, `order_document`, `purchase_document`, `return_document`, `expense_entry`, `staff_hr`, `branch_ops`, `asset_ops`, `report_def`) mapped to real MariaDB native and relational tables (`mst_suppliers`, `ops_documents`, `ops_document_items`, `fin_expenses`, `ops_branch_resources`, `ops_assets`, `ops_asset_maintenance`, `org_staff_profiles`, `org_staff_attendance`, `fin_payments`, `inv_stock_movements`).
+   - Enabled all 26 domains in `V2_ENABLED_DOMAINS` with dynamic policy + schema gating in `_v2_enabled_domains_for_policy`; aligned `V2_PAGE_DOMAINS` (`returns`, `orders`, `purchase`, `dashboard`, `'credit'` alias).
+   - Added `scanned_through` to `v2_changes` so quiet page streams advance checkpoints without false `410 REPLICA_SNAPSHOT_REQUIRED`.
+   - Added `+ 1` bounded overflow checks (`413 SNAPSHOT_TOO_LARGE`) on snapshot queries; returned retryable `409 SYNC_V2_DOMAIN_UNSUPPORTED` instead of burning permanent `REJECTED` receipts for disabled domains.
+2. **Real-Device MariaDB Compatibility Fixes Found During Live Dual-Emulator Testing:**
+   - Fixed MariaDB `char(36)` `client_record_id` `DataError` overflow for >36-char POS UIDs (`cust-<32hex>`, `sup-...`, `exp-...`) via deterministic UUID5 mapping in `app/modules/sync/business/customers.py` and `module_graphs.py`, while preserving full original `entity_uid` in `syn_replica_identity` and `v2_snapshot` (`i.entity_uid AS replica_uid`).
+   - Fixed `_v2_graph_actor` and `_v2_actor_matches` (`app/modules/sync/service.py`) to accept both numeric `"1"` and POS's real `"system:user:<tenant_id>:<user_id>"` format (strictly tenant-scoped), and preserved the prefix in `_v2_financial_project` for `fin_cash_sessions`.
+   - Fixed initial `known_rev` fallback when `syn_replica_identity` is absent (`branch_settings`, `work_items`, `inv_unit_conversion`, `inv_stock_reservation`, `customer`).
+3. **Security, Tenant/Branch Isolation, Media/Voice & Admin Policy Fixes:**
+   - Added `AND tenant_id=:tid` defense-in-depth on v2 replica queries; guarded global `mst_units` against cross-tenant mutation/archive; enforced `inventory.stock_policy.allow_negative_stock` (default false) on `_v2_apply_inv_stock_movement` and mapped `inventory.stock_policy` in `app/modules/devices/service.py`.
+   - Allowed staff to submit `PENDING_REVIEW` `work_items` while restricting `APPROVED`/`REJECTED`/`cancel` to `owner`/`manager`.
+   - Added role/feature write guards to `app/modules/media_sync/service.py` (`_require_media_write_access`) and `app/modules/voice_models/service.py` (`_require_voice_upload_access`), plus R2 ETag optimistic concurrency (`IfMatch` with 3-attempt retry-merge) on `media_sync.upsert_manifest`.
+   - Fixed `app/modules/platform_admin/role_feature_batch.py` 2-arg `m.bump(...)` crashes (lines 302 & 347 → 3-arg `m.bump(db, 'branch', f'{bid}:policy')`) and active-license selection (`status == 'active'`, `valid_until DESC`); passed `role_defaults` into `feature_policy.evaluate_catalog(...)` in `app/modules/platform_admin/management.py`.
+
+**Verification Actually Run (LOCAL DEV ONLY):**
+- `py_compile`: clean on all 9 modified/new Python files.
+- Unit suites: `test_operational_sync.py` (33/33), `test_device_system_sync.py` (22/22), `test_app_updates.py` (24/24), `test_admin_feature_plan_role_permissions.py` (3/3), `test_admin_role_feature_batch.py` (`test_module_only_and_user_specific_deny_precedence` passed).
+- Live LOCAL DEV (`https://192.168.1.4:8443/dev` + MariaDB `192.168.1.13:3306/dnatechy_kallah` + R2 `kallah-dev/local-dev/`) dual-emulator verification with Owner (`emulator-5554`) & Employee (`emulator-5556`):
+  - Full 265-record Excel import, product price/stock update, R2 product image upload + peer download (`local-dev/tenants/K3F1A2-B3F/media/`), offline Cash Sale + cold-restart recovery, Customer create + soft-delete, Supplier create, Expense `canonical_graph` v1 create, Cash Register open shift (`275/275 APPLIED`, `0 non-applied`, `0 pending`, `0 conflicts`).
+  - Rolled-back real Local MariaDB verification of all 12 extended `module_graphs` domains (12/12 `APPLIED`), cross-tenant `mst_units` guard (`CONFLICT`), negative stock guard (`CONFLICT`), staff `work_items` submit (`APPLIED`), Voice/Media RBAC (`403` for unauthorized Employee, allowed for Owner).
+
+**Pending Acceptance / Deployment Guardrails:**
+- LOCAL DEV only. No hosting deploy, no hosted DB/R2 mutations, and no `Hosting_v01` / `Test_v01` / `prd_v01` / `Publish` changes were performed.
+
 ## 2026-12-06 — LOCAL DEV MariaDB on owner's private LAN (approved)
 
 The owner's actual MariaDB is at 192.168.1.13:3306, not on the Windows API machine (192.168.1.4). LOCAL DEV now pins KALLAH_LOCAL_DB_HOST to an explicit RFC1918 IPv4 host or 127.0.0.1. Hostnames, public addresses and wildcard addresses are rejected. Existing dnatechy_kallah DB name, dedicated non-root user, isolated activation secrets and shared kallah-dev R2 remain unchanged. Verified MariaDB TLS is required by default for LAN connections; optional KALLAH_LOCAL_DB_SSL_CA specifies its trusted CA (certificate must match IP SAN); the Windows trust store is used otherwise. Only on a trusted isolated development LAN with synthetic data, if the operator explicitly sets KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN=true and supplies no CA, unencrypted SQL is permitted with a startup warning. Do not forward port 3306 to the internet; restrict database grants/firewall to the API PC. API HTTPS stays mandatory. Read-only startup probes verify selected database and actual TLS cipher; each new TLS-required DB connection also checks its cipher. No hosting deployment or data mutations; mocked tests cover host acceptance, rejection, TLS policy and shared DEV R2. Real LAN authentication and TLS availability must be verified on the owner's PC.
