@@ -43,3 +43,15 @@ Pending hosting acceptance: execute `deploy.sh --dev` on cPanel, apply the addit
 ## 2026-12-06 — Hosting DEV hotfix pointer (`275c957` -> `ce28700`)
 
 Advanced only the `dev` submodule pointer in `Hosting_v01` to `ce287002b184a5f19e27c003b3d6b4a846548107`, fixing the HTTP 500 `chk_org_auth_max30` constraint violation in `POST /api/v1/auth/refresh` that stalled POS devices 15 minutes after activation. `tst` (`d39014b`), `prd` (`30f3b90`), and `Publish` are untouched. Pending cPanel `bash Scripts/hosting/deploy.sh --dev` deployment and live multi-device sync re-test.
+
+## 2026-12-06 — Hosting TST submodule pointer promotion (`d39014b`/`93f7430` -> `dd8bd0e`)
+
+Promoted all verified `Dev_v01` (`ce28700`) backend changes onto `Test_v01` (`dd8bd0e5db15ac614597474ae46b83f6f152592b`) and advanced only the `tst` submodule pointer in `Hosting_v01`. `dev` (`ce28700`), `prd` (`30f3b90`), and `Publish` remain untouched.
+
+Verification run on `Test_v01` (`dd8bd0e`):
+- `python -m compileall -q app .ai/tests .ai/scripts/maintenance`: passed.
+- Unit suites (`PYTHONPATH=.;.ai/scripts`): `test_app_updates.py` (24/24), `test_pilot_schema_inspection.py` (6/6), `test_device_system_sync.py` (22/22), `test_operational_sync.py` (33/33), `test_dashboard_source_sync.py` (2/2), `test_phase0_sync.py` (12/12) — **99/99 passed**.
+- Read-only Hosting TST preflight (`verify_api.py --environment TST` against `dnatechy_kallah_tst` & `kallah-tst`): `API_IMPORT_OK`, `API_HEALTH_OK`, `API_PROTECTED_DIAGNOSTICS_OK`, `API_ENVIRONMENT_HEADER_OK`, `DATABASE_OK`, `R2_OK`, `API_LOCAL_SMOKE_TEST_OK`.
+- Optional additive TST SQL columns on `dnatechy_kallah_tst`: `ops_document_items.deleted_at_ms` and `mst_customers.deleted_at_ms` (handled dynamically by `_v2_table_cols` when absent; all 86 base + 11 v2 tables already exist).
+
+Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --tst` on cPanel, then test `LT-...` activation and sync on POS/Admin.
