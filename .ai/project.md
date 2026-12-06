@@ -39,3 +39,7 @@ Read-only Hosted DEV preflight verified against `orient.herosite.pro:3306/dnatec
 - POS (`v1.0.1` `59b6a1e`) and Admin (`Dev_v01` `deac6c7`) work against `https://api.kallah.in/dev` without `KALLAH_LOCAL_DEV_*` dart-defines while preserving LOCAL DEV mode.
 
 Pending hosting acceptance: execute `deploy.sh --dev` on cPanel, apply the additive DEV-only SQL statements on `dnatechy_kallah`, and complete manual multi-device and new-device activation sync testing on Hosting DEV.
+
+## 2026-12-06 — Hosting DEV hotfix pointer (`275c957` -> `ce28700`)
+
+Advanced only the `dev` submodule pointer in `Hosting_v01` to `ce287002b184a5f19e27c003b3d6b4a846548107`, fixing the HTTP 500 `chk_org_auth_max30` constraint violation in `POST /api/v1/auth/refresh` that stalled POS devices 15 minutes after activation. `tst` (`d39014b`), `prd` (`30f3b90`), and `Publish` are untouched. Pending cPanel `bash Scripts/hosting/deploy.sh --dev` deployment and live multi-device sync re-test.
