@@ -73,9 +73,10 @@ def read_state(session):
 
 
 def document_lines(db,scope,doc):
+    active=" AND deleted_at_ms IS NULL" if "deleted_at_ms" in sync._v2_table_cols(db,"ops_document_items") else ""
     return [{"product_id":int(r["product_id"]),"name":r["product_name_snapshot"],"unit":r["unit_symbol_snapshot"],
         "quantity":stock.decimal_text(stock.quantity(str(r["quantity"]))),"unit_price_paise":paise(r["unit_price"]),"total_paise":paise(r["line_total"])}
-        for r in db.execute(text("SELECT product_id,product_name_snapshot,unit_symbol_snapshot,quantity,unit_price,line_total FROM ops_document_items WHERE document_id=:doc AND tenant_id=:tid AND branch_id=:bid ORDER BY line_number"),{**scope,"doc":doc}).mappings()]
+        for r in db.execute(text("SELECT product_id,product_name_snapshot,unit_symbol_snapshot,quantity,unit_price,line_total FROM ops_document_items WHERE document_id=:doc AND tenant_id=:tid AND branch_id=:bid"+active+" ORDER BY line_number"),{**scope,"doc":doc}).mappings()]
 
 
 def detail(session,document_id):

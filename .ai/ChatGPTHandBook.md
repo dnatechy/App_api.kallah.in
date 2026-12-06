@@ -833,3 +833,72 @@ PY
 echo 'DEV audit/deploy completed; root branch/commit and shared .env unchanged. Return the output for review.'
 )
 ```
+
+
+## 2026-12-06 — DEV canonical financial sync implementation handover
+
+Owner requested committing current work and handing over before the context limit.
+Live DEV is still owner-verified 19deafcb; the changes below are NOT deployed.
+Hosting_v01, TST, PRD, Publish, shared .env and activation/device keys were not changed.
+
+Implemented in the existing sync service:
+- Canonical sales graphs write ops_documents, ops_document_items, fin_payments,
+  inv_stock_movements and stock balances within the existing command/receipt transaction.
+  Integer totals, scoped UID parents, permissions, immutable posted facts and
+  allocation/evidence limits are checked. Repairable failures leave no rejected receipt.
+- Customer price UIDs resolve customer/product/sale/actor parents; deterministic
+  scope identity, positive prices, versions and soft deletion are validated.
+  The owner's proposed customer price DDL needs no correction or physical SQLite FKs.
+- Cash register/manual entries and customer receivable/payment/direct-settlement
+  rows use existing canonical tables. Cash close checks current canonical balance.
+- Snapshot graphs re-read canonical values; complete sale source graphs are preserved
+  in existing ops_revision_audit under sales_source. Cash, sales and credit snapshot
+  dependencies are ordered. Existing receipt/item-report reads exclude draft tombstones.
+- Reusable migration: .ai/database/migrations/20261206_customer_item_prices.sql.
+  Besides the owner's exact price-table definition, it adds nullable line deleted_at_ms
+  without rewriting existing rows, and CREATE IF NOT EXISTS standalone settlements.
+  The migration is pinned to dnatechy_kallah. It has NOT been executed on hosting.
+
+Validation actually completed:
+- 75 API auth/system/business/inventory/financial tests pass on disposable SQLite
+  with verified DEV column contracts. Eleven financial tests cover two-device API
+  directions, replay, canonical amounts, insufficient-stock retry, final-receipt
+  rollback, scope/total tampering, direct customer settlement, cash close, draft
+  tombstones and customer price identity/version/deletion.
+- POS 61 targeted tests pass (sqlite_system_sync, sales_billing, cash_module,
+  credit_dues_module). APK arm64/x64 debug built and installed using adb install -r
+  on emulator-5554/5556. APK SHA256:
+  455e96ee6d7b640b38161e0e4b8d343565cc26760c3194640e3973fc3265584e.
+- Live unauthenticated DEV health returned HTTP 200; this is the OLD deployed API.
+  Neither pending receipt recovery nor actual cross-device sync has passed yet.
+
+Required continuation (do not mark complete):
+1. Review the canonical graph writer on MariaDB/MySQL, especially scope/action
+   tampering, cash approval/custody, snapshot dependencies, stale shared rows and
+   migration compatibility. SQLite tests do not prove live MySQL behavior.
+2. Explicit repairable holds remain for supplier obligation/payment source mapping,
+   advance/return-credit/write-off/reversal evidence and non-sale payment writers.
+   Do not claim all financial functions or every business table is finished.
+3. Deploy ONLY Dev_v01 using existing pull.sh and shared Python
+   /home/dnatechy/virtualenv/api.kallah.in/3.10/bin/python. The gateway creates a
+   fresh child per request; no shared restart/install or root branch switch.
+   Apply the reviewed DEV migration, inspect the owner's existing price table
+   keys/columns, then verify API health/capabilities and item UID identity mapping.
+4. Keep original device queues/hashes/data. Tablet original pending sale UID
+   a6572ff95c9fd5f2968584a32024f1c1, bill POS-1796523333897651-1fe227,
+   Rs25 cash service BADAM MILK; phone offline bill POS-1796523463394917-6aa14d.
+   Item UID ob-item-e6bdaf01bc5103037e0a7937a01ee465 must resolve through the
+   scoped canonical product identity. Verify existing bodies unchanged, APPLIED
+   receipt uniqueness and both actual bill histories before declaring recovery.
+5. Post-install both sessions stayed active on DEV dashboard (2027 owner/2028
+   employee). Last controller hold was system_sync_unavailable; original pending
+   counts phone 1/tablet 3 (tablet also two branch-item commands). Legacy unresolved
+   queue counts phone 3/tablet 4 need inspection, never deletion or forced ACK.
+   Both devices have validated connectivity; inspect actual request failures.
+6. Flutter attach could not establish its HTTP debugger connection even though
+   native VM WebSocket summary worked. Fresh runtime SQL evaluation failed with
+   code 113 (no compilation service). Temporary private VM URL/log/diagnostic
+   files live in the owner's TEMP directory; never print URLs/tokens/keys.
+7. Verify System, Business and Infrastructure channels; original bills; A ->
+   Hosting -> B and B -> Hosting -> A; offline queue replay; auth refresh/restart.
+   Moto was disconnected and is not verified. No SQLite or hosting data was cleared.
