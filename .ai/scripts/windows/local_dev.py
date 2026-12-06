@@ -16,6 +16,23 @@ ROOT = DEV.parent
 sys.path.insert(0, str(DEV))
 
 
+def dev_only_application(api):
+    def route(environ, start_response):
+        path = environ.get("PATH_INFO", "")
+        if not path.startswith("/dev/api/v1/"):
+            body = json.dumps({"success": False, "error": {
+                "code": "LOCAL_DEV_ONLY", "message": "Local DEV API only"}}).encode()
+            start_response("404 Not Found", [("Content-Type", "application/json"),
+                                             ("Content-Length", str(len(body)))])
+            return [body]
+        scoped = dict(environ)
+        scoped["SCRIPT_NAME"] = "/dev"
+        scoped["PATH_INFO"] = path[4:]
+        return api(scoped, start_response)
+
+    return route
+
+
 def main():
     from dotenv import dotenv_values
     from werkzeug.serving import make_server, WSGIRequestHandler
@@ -124,23 +141,11 @@ def main():
             # Default access logs may contain sensitive query parameters.
             pass
 
-    def route(environ, start_response):
-        path = environ.get("PATH_INFO", "")
-        if not path.startswith("/dev/api/v1/"):
-            body = json.dumps({"success": False, "error": {
-                "code": "LOCAL_DEV_ONLY", "message": "Local DEV API only"}}).encode()
-            start_response("404 Not Found", [("Content-Type", "application/json"),
-                                             ("Content-Length", str(len(body)))])
-            return [body]
-        scoped = dict(environ)
-        scoped["SCRIPT_NAME"] = "/dev"
-        scoped["PATH_INFO"] = path[4:]
-        return api(scoped, start_response)
 
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.minimum_version = ssl.TLSVersion.TLSv1_2
     tls.load_cert_chain(str(cert), str(key))
-    server = make_server(bind, port, route, threaded=True, ssl_context=tls,
+    server = make_server(bind, port, dev_only_application(api), threaded=True, ssl_context=tls,
                          request_handler=QuietHandler)
     print(f"LOCAL DEV READY: https://{bind}:{port}/dev", flush=True)
     print("Remote DEV MySQL TLS and DEV R2 checks passed", flush=True)

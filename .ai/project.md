@@ -1,4 +1,6 @@
 
+Local Windows fixture regressions added to the existing app-update/environment unit suite: DEV-only dispatch, blocked sibling/source URLs, VS Code settings preservation, certificate SAN/idempotence and no .env mutation. These tests use temporary directories and no real DB or R2. CI execution pending at commit.
+
 ### Local Windows setup helper
 
 `.ai/scripts/windows/setup_local_dev.py` prepares API-folder VS Code interpreter/launch configuration from the selected apienv executable and creates private local debug TLS files (loopback, emulator and explicitly supplied LAN IPv4). No hosted config, shared .env or OS CA store changes. Existing certs are reused if valid for requested addresses; changed IP/expiry requires deliberate renewal. Native client debug builds trust the public local CA via the explicit dart define only. Local setup/connection still needs owner verification.

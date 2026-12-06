@@ -477,5 +477,80 @@ class HostedEnvironmentTests(unittest.TestCase):
             self.assertEqual(hosted_environment_identity(), {})
 
 
+
+
+class LocalWindowsDevTests(unittest.TestCase):
+    """No live resources: exercise local setup and DEV-only dispatch in fixtures."""
+
+    @staticmethod
+    def _module(name):
+        import importlib.util
+        from pathlib import Path
+        import sys
+        script = Path(__file__).resolve().parents[1] / "scripts" / "windows" / (name + ".py")
+        spec = importlib.util.spec_from_file_location("test_" + name, script)
+        module = importlib.util.module_from_spec(spec)
+        saved = sys.path[:]
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path[:] = saved
+        return module
+
+    def test_local_router_mounts_dev_and_denies_other_paths(self):
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+        local = self._module("local_dev")
+        seen = []
+
+        def fake(environ, start):
+            seen.append((environ["SCRIPT_NAME"], environ["PATH_INFO"]))
+            start("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
+
+        client = Client(local.dev_only_application(fake), Response)
+        self.assertEqual(client.get("/dev/api/v1/health").status_code, 200)
+        for path in ("/tst/api/v1/health", "/prd/api/v1/health",
+                     "/api/v1/health", "/dev/.env", "/dev/app/core/config.py"):
+            self.assertEqual(client.get(path).status_code, 404)
+        self.assertEqual(seen, [("/dev", "/api/v1/health")])
+
+    def test_local_setup_preserves_settings_and_reuses_tls(self):
+        import ipaddress
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from cryptography import x509
+        local = self._module("setup_local_dev")
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / "api.kallah.in"
+            root.mkdir()
+            (root / ".vscode").mkdir()
+            (root / ".vscode" / "settings.json").write_text(
+                '{"editor.fontSize": 15}', encoding="utf-8")
+            with patch.object(local, "ROOT", root), patch.object(Path, "home", return_value=home):
+                ips = [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("10.0.2.2")]
+                local.setup_vscode()
+                local.setup_vscode()
+                local.setup_tls(ips)
+                ca_path = home / ".kallah-private" / "local-dev-tls" / "ca.pem"
+                first = ca_path.read_bytes()
+                local.setup_tls(ips)
+                self.assertEqual(first, ca_path.read_bytes())
+                self.assertEqual(json.loads((root / ".vscode" / "settings.json").read_text())["editor.fontSize"], 15)
+                launch = json.loads((root / ".vscode" / "launch.json").read_text())
+                self.assertEqual(len(launch["configurations"]), 1)
+                self.assertIn("\u0024{workspaceFolder}/dev/", launch["configurations"][0]["program"])
+                cert = x509.load_pem_x509_certificate((ca_path.parent / "server.pem").read_bytes())
+                sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+                self.assertEqual(set(sans.get_values_for_type(x509.IPAddress)), set(ips))
+                with self.assertRaises(RuntimeError):
+                    local.setup_tls(ips + [ipaddress.ip_address("192.168.1.2")])
+                self.assertEqual(first, ca_path.read_bytes())
+                self.assertFalse((root / ".env").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
