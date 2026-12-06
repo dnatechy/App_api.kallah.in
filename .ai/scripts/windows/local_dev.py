@@ -43,20 +43,6 @@ def main():
     if not config.is_file() or (DEV / ".env").exists():
         raise RuntimeError("Use one private parent .env, not a child .env")
     values = dotenv_values(config, interpolate=False)
-    if values.get("DB_NAME_DEV") != "dnatechy_kallah" or values.get("DB_NAME_ISOLATED_DEV"):
-        raise RuntimeError("Local debug requires the canonical DEV database")
-    if values.get("R2_BUCKET_DEV") != "kallah-dev":
-        raise RuntimeError("Local debug requires the DEV bucket")
-    host = (values.get("DB_HOST") or "").strip()
-    if not host or host.lower() == "localhost":
-        raise RuntimeError("Configure the remote MySQL TLS hostname in local .env")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        address = None
-    if address and (address.is_loopback or address.is_unspecified):
-        raise RuntimeError("Remote database hostname required")
-
     def private_file(name):
         raw = (values.get(name) or "").strip()
         if not raw:
@@ -68,7 +54,6 @@ def main():
             raise RuntimeError("Missing file for " + name)
         return path
 
-    ca = private_file("KALLAH_LOCAL_DB_SSL_CA")
     cert = private_file("KALLAH_LOCAL_TLS_CERT")
     key = private_file("KALLAH_LOCAL_TLS_KEY")
     bind = (values.get("KALLAH_LOCAL_BIND") or "127.0.0.1").strip()
@@ -82,11 +67,8 @@ def main():
     if not 1024 <= port <= 65535:
         raise RuntimeError("Invalid local HTTPS port")
 
-    # Do not inherit an accidentally active sector. The normal hosted config
-    # pins the real DEV credentials, canonical URL and key identity.
-    if os.environ.get("KALLAH_DEPLOY_ENV") not in (None, "", "dev"):
-        raise RuntimeError("Different sector already loaded")
-    os.environ["KALLAH_LOCAL_DEV_DB_CA"] = str(ca)
+    from app.core.config import configure_local_dev
+    configure_local_dev(values)
     from app import create_app
     from app.core.database import get_engine
     from app.integrations.r2 import bucket_name, check_r2
@@ -94,19 +76,24 @@ def main():
 
     api = create_app()
     if (os.getenv("KALLAH_DEPLOY_ENV") != "dev"
+            or os.getenv("DB_HOST") != "127.0.0.1"
             or os.getenv("DB_NAME") != "dnatechy_kallah"
-            or bucket_name() != "kallah-dev"):
-        raise RuntimeError("Unexpected DEV resource identity")
-
-    # Fail closed before opening the listener; read-only probes.
+            or bucket_name() != "kallah-local-dev"):
+        raise RuntimeError("Unexpected LOCAL DEV resource identity")
     with get_engine().connect() as conn:
         if conn.execute(text("SELECT DATABASE()")).scalar_one() != "dnatechy_kallah":
             raise RuntimeError("Unexpected database")
-        row = conn.execute(text("SHOW SESSION STATUS LIKE 'Ssl_cipher'")).first()
-        if not row or not row[1]:
-            raise RuntimeError("MySQL connection is not encrypted")
     if not check_r2():
-        raise RuntimeError("DEV R2 preflight failed")
+        raise RuntimeError("LOCAL DEV R2 preflight failed")
+
+    # Operator enrollment uses existing private interactive CLI and the same
+    # pinned local config, never a hosted database.
+    if len(sys.argv) > 1:
+        if sys.argv[1] != "platform-admin":
+            raise RuntimeError("Use platform-admin operator commands only")
+        with api.app_context():
+            api.cli.main(args=sys.argv[1:], prog_name="local_dev.py")
+        return
 
     # Retain normal Flask auth/error handling. No interactive debugger,
     # automatic reload, browser CORS bypass, raw SQL, body or token logging.
@@ -148,7 +135,7 @@ def main():
     server = make_server(bind, port, dev_only_application(api), threaded=True, ssl_context=tls,
                          request_handler=QuietHandler)
     print(f"LOCAL DEV READY: https://{bind}:{port}/dev", flush=True)
-    print("Remote DEV MySQL TLS and DEV R2 checks passed", flush=True)
+    print("Local MariaDB and isolated kallah-local-dev R2 checks passed", flush=True)
     try:
         server.serve_forever()
     finally:
@@ -165,6 +152,6 @@ if __name__ == "__main__":
         if isinstance(exc, RuntimeError) and str(exc).startswith((
                 "Use ", "Missing ", "Configure ", "Local debug ", "Remote ",
                 "IPv4 ", "Invalid local ", "Different ", "Unexpected ",
-                "MySQL connection ", "DEV R2 ")):
+                "MySQL connection ", "DEV R2 ", "Local DEV ", "LOCAL DEV ", "Invalid local ", "Local credentials ", "Local cryptographic ")):
             print(str(exc), file=sys.stderr)
         raise SystemExit(1)

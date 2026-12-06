@@ -552,5 +552,26 @@ class LocalWindowsDevTests(unittest.TestCase):
                 self.assertFalse((root / ".env").exists())
 
 
+
+class LocalDevIsolationTests(unittest.TestCase):
+    def test_local_identity_is_distinct_and_hosted_identity_unchanged(self):
+        from unittest.mock import patch
+        import os
+        from app.core import config
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "dev"}):
+            with patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+                self.assertEqual(config.hosted_environment_identity()["api_base_url"],
+                                 "https://api.kallah.in/dev")
+            with patch.object(config, "_LOCAL_DEV_SETTINGS", {}):
+                self.assertEqual(config.hosted_environment_identity(),
+                    {"environment": "dev", "api_base_url": "https://local-dev.kallah.invalid/dev"})
+
+    def test_local_configuration_rejects_non_loopback(self):
+        from unittest.mock import patch
+        from app.core import config
+        with patch.object(config.os, "name", "nt"), patch.object(config, "_hosted_sector", return_value="dev"):
+            with self.assertRaisesRegex(RuntimeError, "127.0.0.1"):
+                config.configure_local_dev({"KALLAH_LOCAL_DB_HOST": "orient.herosite.pro"})
+
 if __name__ == "__main__":
     unittest.main()

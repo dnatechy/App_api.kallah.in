@@ -43,6 +43,80 @@ _SHARED_DEFAULTS = {
 }
 
 
+# Process-private configuration, set only by the Windows local launcher.
+# It cannot be activated by a request header or .env flag on hosting.
+_LOCAL_DEV_SETTINGS: dict | None = None
+_LOCAL_DEV_IDENTITY = "https://local-dev.kallah.invalid/dev"
+
+
+def configure_local_dev(values: dict) -> None:
+    global _LOCAL_DEV_SETTINGS
+    if os.name != "nt" or _hosted_sector(_ROOT) != "dev":
+        raise RuntimeError("Local DEV launcher requires Windows DEV checkout")
+    if os.environ.get("KALLAH_DEPLOY_ENV") not in (None, "", "dev"):
+        raise RuntimeError("Different sector already loaded")
+    if values.get("KALLAH_LOCAL_DB_HOST") != "127.0.0.1":
+        raise RuntimeError("Local DEV database must use 127.0.0.1")
+    selected = {}
+    for key in _SCOPED_REQUIRED:
+        value = (values.get("KALLAH_LOCAL_" + key) or "").strip()
+        if not value or value.lower().startswith(("replace_", "replace-", "your_")):
+            raise RuntimeError("Missing KALLAH_LOCAL_" + key)
+        selected[key] = value
+    if selected["DB_NAME"] != "dnatechy_kallah" or selected["R2_BUCKET"] != "kallah-local-dev":
+        raise RuntimeError("Local DEV requires isolated database and kallah-local-dev bucket")
+    if selected["DB_USER"].lower() == "root":
+        raise RuntimeError("Use a dedicated local database user, not root")
+    selected["KALLAH_PLATFORM_ADMIN_ENABLED"] = "true"
+    selected["KALLAH_ADMIN_CODE_SECRET_HEX"] = (values.get("KALLAH_LOCAL_KALLAH_ADMIN_CODE_SECRET_HEX") or "").strip()
+    keys = ("KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX",
+            "KALLAH_LICENSE_KEY_KEK_HEX", "KALLAH_ADMIN_CODE_SECRET_HEX")
+    for key in keys:
+        try:
+            valid = len(bytes.fromhex(selected[key])) == 32
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError("Invalid KALLAH_LOCAL_" + key)
+    if len(selected["APP_SECRET_KEY"]) < 32:
+        raise RuntimeError("Local application secret is too short")
+    for key in (*keys, "APP_SECRET_KEY", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        for suffix in ("", "_DEV", "_TST", "_PRD"):
+            if selected[key] == values.get(key + suffix):
+                raise RuntimeError("Local credentials must differ from hosted credentials")
+    if len({selected[key] for key in keys}) != len(keys):
+        raise RuntimeError("Local cryptographic secrets must differ")
+    for key, default in _SHARED_DEFAULTS.items():
+        selected[key] = default
+    selected["DB_HOST"] = "127.0.0.1"
+    selected["DB_PORT"] = (values.get("KALLAH_LOCAL_DB_PORT") or "3306").strip()
+    if not selected["DB_PORT"].isdigit() or not 1 <= int(selected["DB_PORT"]) <= 65535:
+        raise RuntimeError("Invalid local DB port")
+    endpoint = urlsplit((values.get("KALLAH_LOCAL_R2_ENDPOINT_URL") or "").strip())
+    if (endpoint.scheme != "https" or not endpoint.hostname
+            or not endpoint.hostname.endswith(".r2.cloudflarestorage.com")
+            or endpoint.username or endpoint.password or endpoint.query
+            or endpoint.fragment or endpoint.path not in ("", "/")):
+        raise RuntimeError("Invalid local R2 endpoint")
+    selected["R2_ENDPOINT_URL"] = endpoint.geturl()
+    selected.update({
+        "R2_PUBLIC_BASE_URL": "", "APP_ENV": "production", "APP_DEBUG": "false",
+        "DB_DEFAULT_ENV": "dev", "KALLAH_DEPLOY_ENV": "dev",
+        "KALLAH_DEVICE_TEST_ENABLED": "true",
+        "KALLAH_PHASE01_PILOT_ENABLED": "false",
+        "KALLAH_PHASE01_PILOT_POLICY_FILE": "",
+        "KALLAH_PHASE01_PILOT_POLICY_SHA256": "",
+        "KALLAH_SYNC_PHASE0_ENABLED": "false",
+        "KALLAH_PHASE1_INVENTORY_READ_ENABLED": "false",
+        "KALLAH_PHASE1_STOCK_ENABLED": "false",
+        "KALLAH_PHASE1_SUPPLIER_ENABLED": "false",
+        "KALLAH_PHASE1_QA_ENABLED": "false",
+        "KALLAH_LOCAL_DEV_DB_CA": "",
+        **{key: "" for key in _CHECK_SETTINGS},
+    })
+    _LOCAL_DEV_SETTINGS = selected
+
+
 def _hosted_sector(root: Path) -> str | None:
     # Passenger mounts independently from the approved physical checkout roots.
     if root.parent.name == "api.kallah.in" and root.name in _HOSTED_MAP:
@@ -239,12 +313,16 @@ def hosted_environment_identity() -> dict:
     sector = os.getenv("KALLAH_DEPLOY_ENV")
     if sector not in _HOSTED_MAP:
         return {}
-    return {"environment": sector, "api_base_url": f"https://api.kallah.in/{sector}"}
+    return {"environment": sector, "api_base_url": _LOCAL_DEV_IDENTITY if _LOCAL_DEV_SETTINGS is not None else f"https://api.kallah.in/{sector}"}
 
 
 def load_settings() -> dict:
     sector = _hosted_sector(_ROOT)
-    if sector:
+    if _LOCAL_DEV_SETTINGS is not None:
+        if sector != "dev":
+            raise RuntimeError("Local DEV checkout required")
+        os.environ.update(_LOCAL_DEV_SETTINGS)
+    elif sector:
         _load_hosted_settings(_ROOT, sector)
     else:
         load_dotenv(dotenv_path=_ROOT / ".env", override=False)

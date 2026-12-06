@@ -1,4 +1,8 @@
 
+## 2026-12-06 — LOCAL DEV separated from hosted DEV (approved)
+
+Supersedes remote MySQL local launcher. Windows launcher accepts only loopback 127.0.0.1 / dnatechy_kallah, dedicated non-root DB user, separately scoped KALLAH_LOCAL_* secrets and dedicated kallah-local-dev R2 bucket (owner must create bucket-scoped token). Process-private configure_local_dev is invoked only by Windows launcher, not hosted config or HTTP. API still uses DEV header and LD format, but publishes distinct stable local activation identity https://local-dev.kallah.invalid/dev (identifier, not network address). Existing hosted identity and branches remain unchanged. Local TLS remains required for app traffic; remote DB TLS path is not weakened. Existing platform-admin enroll-phone command can be run via launcher with physically verified phone public key. No business records copied, no hosted SQL or deployment. Local seed catalog and actual devices require operator verification.
+
 Local Windows fixture regressions added to the existing app-update/environment unit suite: DEV-only dispatch, blocked sibling/source URLs, VS Code settings preservation, certificate SAN/idempotence and no .env mutation. These tests use temporary directories and no real DB or R2. CI execution pending at commit.
 
 ### Local Windows setup helper
