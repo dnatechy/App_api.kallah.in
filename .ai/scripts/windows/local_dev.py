@@ -78,7 +78,7 @@ def main():
     if (os.getenv("KALLAH_DEPLOY_ENV") != "dev"
             or os.getenv("DB_HOST") != "127.0.0.1"
             or os.getenv("DB_NAME") != "dnatechy_kallah"
-            or bucket_name() != "kallah-local-dev"):
+            or bucket_name() != "kallah-dev"):
         raise RuntimeError("Unexpected LOCAL DEV resource identity")
     with get_engine().connect() as conn:
         if conn.execute(text("SELECT DATABASE()")).scalar_one() != "dnatechy_kallah":
@@ -135,7 +135,7 @@ def main():
     server = make_server(bind, port, dev_only_application(api), threaded=True, ssl_context=tls,
                          request_handler=QuietHandler)
     print(f"LOCAL DEV READY: https://{bind}:{port}/dev", flush=True)
-    print("Local MariaDB and isolated kallah-local-dev R2 checks passed", flush=True)
+    print("Local MariaDB and shared DEV kallah-dev R2 checks passed", flush=True)
     try:
         server.serve_forever()
     finally:

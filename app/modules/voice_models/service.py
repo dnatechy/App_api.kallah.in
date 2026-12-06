@@ -11,7 +11,7 @@ import re
 from botocore.exceptions import ClientError
 
 from app.core.errors import ApiError
-from app.integrations.r2 import bucket_name, get_r2_client
+from app.integrations.r2 import bucket_name, get_r2_client, mutable_object_key
 
 UPLOAD_TTL_SECONDS = 300
 DOWNLOAD_TTL_SECONDS = 300
@@ -33,7 +33,7 @@ def _scope_prefix(session) -> str:
     branch_id = str(_session_field(session, "branch_id") or "").strip()
     if not tenant_id.isdigit() or not branch_id.isdigit():
         raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
-    return f"voice-models/tenants/{int(tenant_id)}/branches/{int(branch_id)}"
+    return mutable_object_key(f"voice-models/tenants/{int(tenant_id)}/branches/{int(branch_id)}")
 
 
 def create_upload_url(session, payload: dict) -> dict:

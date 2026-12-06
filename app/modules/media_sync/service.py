@@ -15,7 +15,7 @@ import time
 from botocore.exceptions import ClientError
 
 from app.core.errors import ApiError
-from app.integrations.r2 import bucket_name, get_r2_client
+from app.integrations.r2 import bucket_name, get_r2_client, mutable_object_key
 
 UPLOAD_TTL_SECONDS = 300
 DOWNLOAD_TTL_SECONDS = 300
@@ -72,7 +72,7 @@ def _legacy_scope_prefix(session) -> str:
     branch_id = str(_session_field(session, "branch_id") or "").strip()
     if not tenant_id.isdigit() or not branch_id.isdigit():
         raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
-    return f"tenants/{int(tenant_id)}/branches/{int(branch_id)}/media"
+    return mutable_object_key(f"tenants/{int(tenant_id)}/branches/{int(branch_id)}/media")
 
 
 def _scope_prefix(session) -> str:
@@ -82,7 +82,7 @@ def _scope_prefix(session) -> str:
         raise ApiError(403, "INVALID_SCOPE", "Valid tenant and branch session required")
     tenant_code = _safe_code(_session_field(session, "tenant_code"), str(int(tenant_id)))
     branch_code = _safe_code(_session_field(session, "branch_code"), str(int(branch_id)))
-    return f"tenants/{tenant_code}-{branch_code}/media"
+    return mutable_object_key(f"tenants/{tenant_code}-{branch_code}/media")
 
 
 def _device_folder(session) -> str:

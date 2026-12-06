@@ -573,5 +573,81 @@ class LocalDevIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "127.0.0.1"):
                 config.configure_local_dev({"KALLAH_LOCAL_DB_HOST": "orient.herosite.pro"})
 
+
+    def test_local_config_reuses_only_dev_r2(self):
+        from app.core import config
+        values = {
+            "KALLAH_LOCAL_DB_HOST": "127.0.0.1",
+            "KALLAH_LOCAL_DB_NAME": "dnatechy_kallah",
+            "KALLAH_LOCAL_DB_USER": "local_user",
+            "KALLAH_LOCAL_DB_PASSWORD": "test-only-password",
+            "KALLAH_LOCAL_APP_SECRET_KEY": "s" * 32,
+            "KALLAH_LOCAL_KALLAH_SQLITE_KEK_HEX": "01" * 32,
+            "KALLAH_LOCAL_KALLAH_LEASE_PRIVATE_KEY_HEX": "02" * 32,
+            "KALLAH_LOCAL_KALLAH_LICENSE_KEY_KEK_HEX": "03" * 32,
+            "KALLAH_LOCAL_KALLAH_ADMIN_CODE_SECRET_HEX": "04" * 32,
+            "R2_BUCKET_DEV": "kallah-dev",
+            "R2_ACCESS_KEY_ID_DEV": "dev-access",
+            "R2_SECRET_ACCESS_KEY_DEV": "dev-secret",
+            "R2_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+            "R2_BUCKET_TST": "kallah-tst",
+            "R2_ACCESS_KEY_ID_TST": "tst-access",
+            "R2_SECRET_ACCESS_KEY_TST": "tst-secret",
+            "R2_BUCKET_PRD": "kallah",
+            "R2_ACCESS_KEY_ID_PRD": "prd-access",
+            "R2_SECRET_ACCESS_KEY_PRD": "prd-secret",
+            "KALLAH_LOCAL_R2_BUCKET": "ignored-obsolete-bucket",
+        }
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(config.os, "name", "nt"), \
+                patch.object(config, "_hosted_sector", return_value="dev"), \
+                patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+            config.configure_local_dev(values)
+            selected = config._LOCAL_DEV_SETTINGS
+            self.assertEqual(selected["DB_HOST"], "127.0.0.1")
+            self.assertEqual(selected["R2_BUCKET"], "kallah-dev")
+            self.assertEqual(selected["R2_ACCESS_KEY_ID"], "dev-access")
+            self.assertEqual(selected["R2_SECRET_ACCESS_KEY"], "dev-secret")
+            self.assertEqual(selected["R2_ENDPOINT_URL"], values["R2_ENDPOINT_URL"])
+            for wrong in ("kallah", "kallah-tst", ""):
+                with self.assertRaises(RuntimeError):
+                    config.configure_local_dev({**values, "R2_BUCKET_DEV": wrong})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**values, "R2_ACCESS_KEY_ID_DEV": "tst-access"})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**values, "R2_SECRET_ACCESS_KEY_DEV": "prd-secret"})
+
+    def test_shared_bucket_local_mutable_keys_isolated(self):
+        from app.core import config
+        from app.integrations import r2
+        from app.modules.media_sync import service as media
+        from app.modules.voice_models import service as voice
+        session = {"tenant_id": 1, "branch_id": 2, "tenant_code": "T1",
+                   "branch_code": "B2", "device_id": 3}
+        with patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+            hosted_manifest = media._manifest_key(session)
+            hosted_legacy = media._legacy_manifest_key(session)
+            hosted_voice = voice._scope_prefix(session)
+            hosted_branding = r2.branding_key(1, 2, "logo", "00000000-0000-0000-0000-000000000001")
+        with patch.object(config, "_LOCAL_DEV_SETTINGS", {}):
+            self.assertEqual(media._manifest_key(session), "local-dev/" + hosted_manifest)
+            self.assertEqual(media._legacy_manifest_key(session), "local-dev/" + hosted_legacy)
+            self.assertEqual(voice._scope_prefix(session), "local-dev/" + hosted_voice)
+            self.assertEqual(r2.branding_key(1, 2, "logo", "00000000-0000-0000-0000-000000000001"),
+                             "local-dev/" + hosted_branding)
+            with patch.object(media, "get_r2_client", return_value=FakeR2()), \
+                    patch.object(media, "bucket_name", return_value="kallah-dev"):
+                from app.core.errors import ApiError
+                with self.assertRaises(ApiError):
+                    media.create_download_url(session, {"object_key": hosted_manifest})
+                shared = media.create_download_url(session, {"object_key": "catalog/products/example.webp"})
+                self.assertTrue(shared["available"])
+            with patch.object(voice, "get_r2_client", return_value=FakeR2()) as client, \
+                    patch.object(voice, "bucket_name", return_value="kallah-dev"):
+                result = voice.create_upload_url(session, {"kind": "model", "filename": "latest.json",
+                                                           "size_bytes": 100})
+                self.assertEqual(result["object_key"], "local-dev/" + hosted_voice + "/models/latest.json")
+                self.assertEqual(client.return_value.signed[0][1]["Bucket"], "kallah-dev")
+
 if __name__ == "__main__":
     unittest.main()

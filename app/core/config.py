@@ -59,12 +59,19 @@ def configure_local_dev(values: dict) -> None:
         raise RuntimeError("Local DEV database must use 127.0.0.1")
     selected = {}
     for key in _SCOPED_REQUIRED:
-        value = (values.get("KALLAH_LOCAL_" + key) or "").strip()
+        # Owner-approved: share hosted DEV R2, but never its database or
+        # activation/lease/session secrets. Ignore obsolete LOCAL R2 keys.
+        source = f"{key}_DEV" if key.startswith("R2_") else "KALLAH_LOCAL_" + key
+        value = (values.get(source) or "").strip()
         if not value or value.lower().startswith(("replace_", "replace-", "your_")):
-            raise RuntimeError("Missing KALLAH_LOCAL_" + key)
+            raise RuntimeError("Missing " + source)
         selected[key] = value
-    if selected["DB_NAME"] != "dnatechy_kallah" or selected["R2_BUCKET"] != "kallah-local-dev":
-        raise RuntimeError("Local DEV requires isolated database and kallah-local-dev bucket")
+    if selected["DB_NAME"] != "dnatechy_kallah" or selected["R2_BUCKET"] != "kallah-dev":
+        raise RuntimeError("Local DEV requires local MariaDB and existing kallah-dev bucket")
+    for key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        for suffix in ("_TST", "_PRD"):
+            if selected[key] == (values.get(key + suffix) or "").strip():
+                raise RuntimeError("DEV R2 credentials must not be shared with TST or PRD")
     if selected["DB_USER"].lower() == "root":
         raise RuntimeError("Use a dedicated local database user, not root")
     selected["KALLAH_PLATFORM_ADMIN_ENABLED"] = "true"
@@ -80,7 +87,7 @@ def configure_local_dev(values: dict) -> None:
             raise RuntimeError("Invalid KALLAH_LOCAL_" + key)
     if len(selected["APP_SECRET_KEY"]) < 32:
         raise RuntimeError("Local application secret is too short")
-    for key in (*keys, "APP_SECRET_KEY", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+    for key in (*keys, "APP_SECRET_KEY"):
         for suffix in ("", "_DEV", "_TST", "_PRD"):
             if selected[key] == values.get(key + suffix):
                 raise RuntimeError("Local credentials must differ from hosted credentials")
@@ -92,7 +99,9 @@ def configure_local_dev(values: dict) -> None:
     selected["DB_PORT"] = (values.get("KALLAH_LOCAL_DB_PORT") or "3306").strip()
     if not selected["DB_PORT"].isdigit() or not 1 <= int(selected["DB_PORT"]) <= 65535:
         raise RuntimeError("Invalid local DB port")
-    endpoint = urlsplit((values.get("KALLAH_LOCAL_R2_ENDPOINT_URL") or "").strip())
+    for key in ("R2_REGION", "R2_PRESIGNED_URL_TTL_SECONDS", "R2_ACCOUNT_ID"):
+        selected[key] = (values.get(key) or _SHARED_DEFAULTS[key]).strip()
+    endpoint = urlsplit((values.get("R2_ENDPOINT_URL") or "").strip())
     if (endpoint.scheme != "https" or not endpoint.hostname
             or not endpoint.hostname.endswith(".r2.cloudflarestorage.com")
             or endpoint.username or endpoint.password or endpoint.query
@@ -115,6 +124,11 @@ def configure_local_dev(values: dict) -> None:
         **{key: "" for key in _CHECK_SETTINGS},
     })
     _LOCAL_DEV_SETTINGS = selected
+
+
+def is_local_dev() -> bool:
+    """Process-private marker; never derived from headers or .env."""
+    return _LOCAL_DEV_SETTINGS is not None
 
 
 def _hosted_sector(root: Path) -> str | None:
