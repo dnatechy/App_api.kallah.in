@@ -83,10 +83,10 @@ def verify_prd_updates(check):
             status, _ = check(valid, {header: wrong})
             if status != 409:
                 raise SystemExit("PRD update environment mismatch was not rejected")
-    for method in ("POST", "PUT", "DELETE", "OPTIONS"):
-        status, reply = check(valid, method=method)
-        if status != 503 or (reply or {}).get("error", {}).get("code") != "PRD_RELEASE_PENDING":
-            raise SystemExit(f"PRD update {method} was not held")
+    for method in ("POST", "PUT", "DELETE"):
+        status, _ = check(valid, method=method)
+        if status != 405:
+            raise SystemExit(f"PRD update {method} was not rejected with 405 (got {status})")
 
 
 def main(check=probe):
@@ -116,18 +116,17 @@ def main(check=probe):
                 raise SystemExit(f"{env}: routing conflict was not rejected")
         print(f"{env}: direct and common identity OK", flush=True)
     verify_prd_updates(check)
-    for path, headers, payload in (
-        ("/api/v1/app-updates/latest?app=kallah-pos&platform=android", {"X-Kallah-Route": "prd"}, None),
-        ("/api/v1/app-updates/latest?app=kallah-pos&platform=windows", {"X-Kallah-Env": "prd"}, None),
-        ("/prd/api/v1/sync/pull", {}, None),
-        ("/prd/api/v1/sync/push", {"Content-Type": "application/json"}, "{}"),
-        ("/api/v1/devices/activation-check", {"Content-Type": "application/json"},
-         json.dumps({"activation_key": "LP-AAAA-2222"})),
-    ):
-        status, reply = check(path, headers, payload)
-        if status != 503 or (reply or {}).get("error", {}).get("code") != "PRD_RELEASE_PENDING":
-            raise SystemExit("PRD release hold failed")
-    print("PRD business routes held", flush=True)
+    status, _ = check("/prd/api/v1/sync/pull")
+    if status != 401:
+        raise SystemExit(f"PRD unauthenticated sync/pull expected 401, got {status}")
+    status, reply = check(
+        "/api/v1/devices/activation-check",
+        {"Content-Type": "application/json"},
+        json.dumps({"activation_key": "LP-AAAA-2222"}),
+    )
+    if status not in (400, 403):
+        raise SystemExit(f"PRD common LP activation-check expected 400 or 403, got {status}")
+    print("PRD routes active and auth-gated", flush=True)
     print("Gateway routes OK", flush=True)
 
 

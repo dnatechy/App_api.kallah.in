@@ -254,7 +254,8 @@ def application(environ, start_response):
             return error(start_response, "409 Conflict", "ENVIRONMENT_MISMATCH")
         if not direct and not re.fullmatch(r"/(?:api/v1/[A-Za-z0-9_/-]+|check)", path):
             return error(start_response, "400 Bad Request", "INVALID_ROUTE")
-        # Owner-approved public POS releases only. The PRD business hold remains.
+        # Owner-approved PRD release: keep strict query validation on public POS
+        # update lookups and forward all PRD routes to the isolated prd worker.
         if route == "prd":
             public_update = (
                 environ["REQUEST_METHOD"] in ("GET", "HEAD")
@@ -269,11 +270,6 @@ def application(environ, start_response):
                 if (set(args) != {"app", "platform"} or args.get("app") != ["kallah-pos"]
                         or args.get("platform") not in (["android"], ["windows"])):
                     return error(start_response, "400 Bad Request", "INVALID_UPDATE_QUERY")
-            elif not (
-                environ["REQUEST_METHOD"] in ("GET", "HEAD")
-                and path in ("/", "/api/v1/health", "/check", "/api/v1/diagnostics/environment")
-            ):
-                return error(start_response, "503 Service Unavailable", "PRD_RELEASE_PENDING")
         return forward(environ, start_response, route, path, body)
     try:
         legacy = legacy_application()
