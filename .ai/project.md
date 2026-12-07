@@ -55,3 +55,16 @@ Verification run on `Test_v01` (`dd8bd0e`):
 - Optional additive TST SQL columns on `dnatechy_kallah_tst`: `ops_document_items.deleted_at_ms` and `mst_customers.deleted_at_ms` (handled dynamically by `_v2_table_cols` when absent; all 86 base + 11 v2 tables already exist).
 
 Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --tst` on cPanel, then test `LT-...` activation and sync on POS/Admin.
+
+## 2026-12-07 — Hosting PRD submodule pointer promotion (`30f3b90` -> `b46029d`)
+
+Promoted all verified `Test_v01` (`dd8bd0e`, promoted from `Dev_v01` `ce28700`) backend changes onto `prd_v01` (`b46029de8cc46d2752cd9a61488affde401ff46a`) and advanced only the `prd` submodule pointer in `Hosting_v01`. Prior production state remains preserved on `Publish`. `dev` (`ce28700`), `tst` (`dd8bd0e`), and `Publish` remain untouched.
+
+Verification run on `prd_v01` (`b46029d`):
+- `python -m compileall -q app .ai/tests .ai/scripts/maintenance`: passed.
+- Isolated CI unit suites (`PYTHONPATH=.;.ai/scripts`): `test_app_updates.py` (24/24), `test_pilot_schema_inspection.py` (6/6), `test_device_system_sync.py` (22/22), `test_operational_sync.py` (33/33), `test_dashboard_source_sync.py` (2/2), `test_phase0_sync.py` (12/12) — **99/99 passed**.
+- Extra `test_admin_management_regressions.py`: 32/33 passed (1 pre-existing `str` `'2'` vs `int` `2` `display_order` assertion mismatch in `test_module_catalog_metadata_requires_signed_approval`).
+- Read-only Hosting PRD preflight (`verify_api.py --environment PRD` against `dnatechy_kallah_prd` & `kallah`): `API_IMPORT_OK`, `API_HEALTH_OK`, `API_PROTECTED_DIAGNOSTICS_OK`, `API_ENVIRONMENT_HEADER_OK`, `DATABASE_OK`, `R2_OK`, `API_LOCAL_SMOKE_TEST_OK`.
+- Optional additive PRD SQL columns on `dnatechy_kallah_prd`: `ops_document_items.deleted_at_ms` and `mst_customers.deleted_at_ms` (handled dynamically by `_v2_table_cols` when absent; all 86 base + 11 v2 tables already exist).
+
+Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --prd --approve-prd` on cPanel (note: `Hosting_v01` gateway `PRD_RELEASE_PENDING` hold remains active until separately lifted by owner instruction).
