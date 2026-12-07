@@ -4,6 +4,9 @@ SQLite adapts FOR UPDATE/datetime only; MariaDB locking needs the opt-in suite.
 All credentials, keys and registrations below are newly generated test fixtures.
 """
 import unittest
+import hashlib
+import hmac
+import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -99,7 +102,15 @@ class DeviceReplacementTests(unittest.TestCase):
         with self.f.engine.begin() as db:
             db.execute(text('ALTER TABLE org_users ADD COLUMN failed_logins INTEGER DEFAULT 0'))
             db.execute(text('CREATE TABLE org_device_sqlite_keys(device_id INTEGER PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, wrapped_key BLOB, key_fingerprint BLOB)'))
-            db.execute(text('CREATE TABLE org_auth_sessions(session_id TEXT PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, user_id INTEGER, device_id INTEGER, current_refresh_hash BLOB, created_at DATETIME, refresh_expires_at DATETIME, session_expires_at DATETIME, revoked_at DATETIME)'))
+            db.execute(text(
+                'CREATE TABLE org_auth_sessions('
+                'session_id TEXT PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, '
+                'user_id INTEGER, device_id INTEGER, current_refresh_hash BLOB, '
+                'created_at DATETIME, refresh_expires_at DATETIME, '
+                'session_expires_at DATETIME, revoked_at DATETIME, '
+                "CHECK (datetime(session_expires_at) <= datetime(created_at, '+30 days')), "
+                'CHECK (datetime(refresh_expires_at) <= datetime(session_expires_at)))'
+            ))
             db.execute(insert(m.users).values(user_id=1, tenant_id=1,
                 email='owner@example.invalid', status='active',
                 password_hash=generate_password_hash('synthetic-password')))
@@ -121,6 +132,100 @@ class DeviceReplacementTests(unittest.TestCase):
             self.access = auth._token(self.sid)
             db.execute(text('INSERT INTO org_auth_sessions VALUES(:sid,1,1,1,1,:digest,:now,:expiry,:expiry,NULL)'),
                 dict(sid=self.sid, digest=digest, now=self.now, expiry=self.now+timedelta(days=1)))
+
+    def refresh_request(self, token=None, *, instance=None, request_id=None):
+        token = token or self.refresh
+        with self.f.engine.begin() as db:
+            cols = {r[1] for r in db.execute(text('PRAGMA table_info(org_auth_sessions)'))}
+            if 'last_rotated_at' not in cols:
+                db.execute(text('ALTER TABLE org_auth_sessions ADD COLUMN last_rotated_at DATETIME'))
+            device = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
+            license_row = db.execute(select(m.licenses).where(m.licenses.c.license_id == 1)).mappings().one()
+        instance = instance or device['installation_instance_id']
+        request_id = request_id or str(uuid4())
+        message = json.dumps(['kallah-device-refresh-v2', '1', instance, request_id, token],
+                             separators=(',', ':')).encode()
+        return dict(installation_instance_id=instance, refresh_request_id=request_id,
+            installation_proof=hmac.new(bytes(device['install_key_digest']), message, hashlib.sha256).hexdigest(),
+            license_proof=hmac.new(bytes(license_row['activation_key_digest']), message, hashlib.sha256).hexdigest())
+
+    def test_registered_refresh_survives_lost_reply_and_rotation_is_exactly_once(self):
+        request = self.refresh_request()
+        first = auth.refresh_session(self.refresh, 1, **request)
+        with self.f.engine.connect() as db:
+            before = db.execute(text('SELECT * FROM org_auth_sessions WHERE session_id=:sid'), {'sid':self.sid}).mappings().one()
+        for _ in range(3):
+            retry = auth.refresh_session(self.refresh, 1, **request)
+            self.assertEqual(retry['refresh_token'], first['refresh_token'])
+        with self.f.engine.connect() as db:
+            after = db.execute(text('SELECT * FROM org_auth_sessions WHERE session_id=:sid'), {'sid':self.sid}).mappings().one()
+        self.assertEqual(dict(before), dict(after))
+        with self.f.engine.begin() as db:
+            db.execute(text('UPDATE org_auth_sessions SET refresh_expires_at=:end,session_expires_at=:end WHERE session_id=:sid'),
+                       {'sid':self.sid,'end':self.now-timedelta(days=1)})
+        resumed = auth.refresh_session(self.refresh, 1, **request)
+        self.assertEqual(resumed['refresh_token'], first['refresh_token'])
+        self.assertEqual(auth.authenticate_access_token(resumed['access_token'])['device_id'], 1)
+        second = auth.refresh_session(first['refresh_token'], 1,
+                                     **self.refresh_request(first['refresh_token']))
+        self.assertNotEqual(first['refresh_token'], second['refresh_token'])
+        with self.assertRaises(ApiError):
+            auth.refresh_session(self.refresh, 1, **request)
+        with self.assertRaises(ApiError):
+            auth.refresh_session(self.refresh, 1)  # Invalid legacy replay also cannot revoke it.
+        self.assertEqual(auth.authenticate_access_token(second['access_token'])['device_id'], 1)
+        with self.f.engine.connect() as db:
+            self.assertIsNone(db.execute(text('SELECT revoked_at FROM org_auth_sessions WHERE session_id=:sid'), {'sid':self.sid}).scalar_one())
+
+    def test_registered_refresh_renews_expired_login_without_changing_activation_or_sqlite_key(self):
+        request = self.refresh_request()
+        with self.f.engine.begin() as db:
+            db.execute(update(m.licenses).values(valid_until=self.now + timedelta(days=365)))
+            db.execute(text('UPDATE org_auth_sessions SET created_at=:old,refresh_expires_at=:end,session_expires_at=:end WHERE session_id=:sid'),
+                       {'old': self.now - timedelta(days=45), 'end': self.now - timedelta(days=20), 'sid': self.sid})
+            before = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
+        result = auth.refresh_session(self.refresh, 1, **request)
+        self.assertEqual(auth.authenticate_access_token(result['access_token'])['user_id'], 1)
+        with self.f.engine.connect() as db:
+            after = db.execute(select(m.devices).where(m.devices.c.device_id == 1)).mappings().one()
+            key = db.execute(text('SELECT key_fingerprint FROM org_device_sqlite_keys WHERE device_id=1')).scalar_one()
+            sess = db.execute(text('SELECT created_at,refresh_expires_at,session_expires_at FROM org_auth_sessions WHERE session_id=:sid'), {'sid': self.sid}).mappings().one()
+        created = datetime.fromisoformat(str(sess['created_at']))
+        session_exp = datetime.fromisoformat(str(sess['session_expires_at']))
+        refresh_exp = datetime.fromisoformat(str(sess['refresh_expires_at']))
+        self.assertLessEqual(session_exp, created + timedelta(days=30))
+        self.assertLessEqual(refresh_exp, session_exp)
+        self.assertEqual(dict(before), dict(after))
+        self.assertEqual(key, key_fingerprint(self.old_key))
+
+    def test_registered_refresh_rejects_wrong_installation_keys_and_explicit_revocation(self):
+        request = self.refresh_request()
+        for changed in (dict(installation_instance_id=str(uuid4())),
+                        dict(installation_proof='00'*32), dict(license_proof='00'*32),
+                        dict(refresh_request_id='invalid')):
+            with self.subTest(changed=list(changed)):
+                with self.assertRaises(ApiError):
+                    auth.refresh_session(self.refresh, 1, **{**request, **changed})
+        with self.f.engine.begin() as db:
+            db.execute(text('UPDATE org_auth_sessions SET revoked_at=:now WHERE session_id=:sid'), {'sid':self.sid, 'now':self.now})
+        with self.assertRaises(ApiError):
+            auth.refresh_session(self.refresh, 1, **request)
+
+    def test_registered_refresh_rechecks_current_device_license_and_user_grants(self):
+        request = self.refresh_request()
+        for table, field, value in (('org_devices','status','disabled'),
+                                    ('org_licenses','status','revoked'),
+                                    ('org_users','status','inactive'),
+                                    ('org_user_branches','status','revoked')):
+            with self.subTest(table=table):
+                with self.f.engine.begin() as db:
+                    db.execute(text(f'UPDATE {table} SET {field}=:value'), {'value':value})
+                with self.assertRaises(ApiError):
+                    auth.refresh_session(self.refresh, 1, **request)
+                with self.f.engine.begin() as db:
+                    db.execute(text(f'UPDATE {table} SET {field}=\'active\''))
+        result = auth.refresh_session(self.refresh, 1, **request)
+        self.assertEqual(result['refresh_protocol'], 2)
 
     def replacement(self):
         request = self.f.stage('replace-device', 'devices', changes={}, phone=True)

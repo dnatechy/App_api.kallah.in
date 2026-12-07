@@ -72,12 +72,13 @@ def _sources(db, scope, kind, start, end):
                   'posted_gross_paise': str(sum(int(r['amount_paise']) for r in records))}
         event = 'document_at'
     elif kind == 'items':
+        active=' AND i.deleted_at_ms IS NULL' if 'deleted_at_ms' in sync._v2_table_cols(db,'ops_document_items') else ''
         rows = db.execute(text("""SELECT i.line_id,i.document_id,i.product_id,i.product_name_snapshot,
             i.unit_symbol_snapshot,i.quantity,i.line_total,d.doc_number,d.document_at
             FROM ops_document_items i JOIN ops_documents d ON d.document_id=i.document_id
               AND d.tenant_id=i.tenant_id AND d.branch_id=i.branch_id
             WHERE i.tenant_id=:tid AND i.branch_id=:bid AND d.doc_type='sale' AND d.doc_status='posted'
-              AND d.document_at>=:start AND d.document_at<:end ORDER BY i.line_id LIMIT :size"""), args).mappings().all()
+              AND d.document_at>=:start AND d.document_at<:end"""+active+" ORDER BY i.line_id LIMIT :size"), args).mappings().all()
         records = []
         for row in rows:
             try:

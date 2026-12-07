@@ -1,3 +1,21 @@
+## 2026-12-07 — Promote verified Test_v01 (`dd8bd0e`) 26-domain v2 sync, auth refresh & RBAC updates to prd_v01
+
+Promoted all reviewed backend changes from `Test_v01` (`dd8bd0e`, promoted from verified `Dev_v01` `ce28700`) onto `prd_v01` (parent `30f3b90`; prior production snapshot remains preserved on `Publish`):
+- Complete 26-domain Business Sync v2 support (`app/modules/sync/business/module_graphs.py`, `app/modules/sync/service.py`, `app/modules/sync/business/customers.py`, `app/modules/business_counter/reports.py`) and customer/item pricing migrations (`.ai/database/migrations/20261205_business_replica_v2.sql`, `20261206_customer_item_prices.sql`).
+- Auth session refresh & device registration hardening (`app/modules/auth/routes.py`, `app/modules/auth/service.py`, `app/modules/devices/service.py`): fixed HTTP 500 `chk_org_auth_max30` expiry constraint, device registration preservation across refresh/activation retries, and bound device/license proofs.
+- Media/Voice RBAC hardening (`app/modules/media_sync/service.py`, `app/modules/voice_models/service.py`), Admin policy evaluation alignment (`app/modules/platform_admin/management.py`, `role_feature_batch.py`, `app/modules/phase1/service.py`), LOCAL DEV isolation guards (`app/core/config.py`, `app/core/database.py`, `app/integrations/r2.py`), CI workflow (`.github/workflows/phase0-api.yml` including `prd_v01`), and isolated unit test suites.
+
+**Verification on `prd_v01`:**
+- `python -m compileall -q app .ai/tests .ai/scripts/maintenance`: passed.
+- Isolated CI suites (`PYTHONPATH=.;.ai/scripts`): `test_app_updates.py` (24/24), `test_pilot_schema_inspection.py` (6/6), `test_device_system_sync.py` (22/22), `test_operational_sync.py` (33/33), `test_dashboard_source_sync.py` (2/2), `test_phase0_sync.py` (12/12) — **99/99 passed**.
+- Extra `test_admin_management_regressions.py`: 32/33 passed (1 pre-existing `str` `'2'` vs `int` `2` `display_order` formatting assertion failure in `test_module_catalog_metadata_requires_signed_approval`).
+- Read-only Hosting PRD preflight (`verify_api.py --environment PRD` against `dnatechy_kallah_prd` / `kallah`): `API_IMPORT_OK`, `API_HEALTH_OK`, `API_PROTECTED_DIAGNOSTICS_OK`, `API_ENVIRONMENT_HEADER_OK`, `DATABASE_OK`, `R2_OK`, `API_LOCAL_SMOKE_TEST_OK`.
+- `requirements.txt` matches `Hosting_v01` byte-for-byte.
+
+**Pending Hosting Deployment:**
+- Execute `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --prd --approve-prd` on cPanel to pull `prd_v01` into the `/prd` checkout (note: `Hosting_v01` gateway `PRD_RELEASE_PENDING` hold behavior requires separate explicit owner instruction to lift if `/prd` live traffic is enabled).
+- Optional additive PRD SQL columns (`dnatechy_kallah_prd`): `ops_document_items.deleted_at_ms` and `mst_customers.deleted_at_ms` (handled dynamically by `_v2_table_cols` when absent; all 86 base + 11 v2 tables already exist).
+
 ## 2026-12-05 — Owner-approved temporary shared MySQL account
 
 All three hosted sectors may temporarily use the same MySQL username/password. DB selection remains pinned by server checkout and the three database names remain distinct. The existing suffixed DB_USER/DB_PASSWORD settings still support separate accounts later without code changes. Do not add a new environment file or flag. R2 credentials and application/encryption/signing keys must remain distinct across sectors. A shared DB account is not a database-grant security boundary; separate scoped accounts are recommended when the owner is ready. Source review only; live preflight and real-device tests pending.

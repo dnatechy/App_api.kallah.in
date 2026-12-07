@@ -102,8 +102,9 @@ def _context(db, changes):
     if branch['tenant_status'] != 'active' or branch['branch_status'] != 'active':
         c.fail('BRANCH_INACTIVE', 409, 'Active tenant and branch required')
     license_row = db.execute(select(m.licenses).where(
-        m.licenses.c.tenant_id == tid, m.licenses.c.branch_id == bid
-    ).with_for_update()).mappings().first()
+        m.licenses.c.tenant_id == tid, m.licenses.c.branch_id == bid,
+        m.licenses.c.status == 'active'
+    ).order_by(m.licenses.c.valid_until.desc()).with_for_update()).mappings().first()
     now = m.utc()
     if (not license_row or license_row['status'] != 'active'
             or not license_row['valid_until'] or license_row['valid_until'] <= now
@@ -299,7 +300,7 @@ def execute(db, change):
                 m.permissions.c.role_code == role,
             ))
             changed = r3.rowcount or 0
-        m.bump(db, f'branch:{bid}:policy')
+        m.bump(db, 'branch', f'{bid}:policy')
         return {
             'tenant_id': str(tid), 'branch_id': str(bid),
             'role_code': role, 'mode': mode, 'reset_default': True,
@@ -343,7 +344,7 @@ def execute(db, change):
                     is_allowed=allowed, updated_at=stamp))
                 changed += 1
 
-    m.bump(db, f'branch:{bid}:policy')
+    m.bump(db, 'branch', f'{bid}:policy')
     return {
         'tenant_id': str(tid), 'branch_id': str(bid),
         'role_code': role, 'module_code': changes['module_code'],

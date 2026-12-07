@@ -17,6 +17,10 @@ from sqlalchemy import text
 from app.core.database import get_engine
 from app.core.errors import ApiError
 from app.core import pilot
+from app.modules.sync.business.customers import (
+    apply_customer as _v2_apply_customer,
+    normalize_customer_fields as _normalize_v2_customer_fields,
+)
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 100
@@ -400,7 +404,7 @@ def pull(session, cursor=0, limit=DEFAULT_LIMIT):
 
 V2_CONTRACT_VERSION = 2
 V2_SCHEMA_MIN = 7
-V2_SCHEMA_MAX = 9
+V2_SCHEMA_MAX = 10
 V2_FILTER_VERSION = 1
 V2_MAX_COMMANDS = 20
 V2_MAX_CHANGES = 50
@@ -434,7 +438,11 @@ V2_MODULE_DOMAINS = frozenset({
     "asset_ops",
     "report_def",
 })
-V2_ENABLED_DOMAINS = frozenset({"customer", "branch_settings", "work_items"}) | V2_INVENTORY_DOMAINS | V2_MODULE_DOMAINS
+V2_ENABLED_DOMAINS = (
+    frozenset({"customer", "branch_settings", "work_items"})
+    | V2_INVENTORY_DOMAINS
+    | V2_MODULE_DOMAINS
+)
 V2_PAGE_DOMAINS = {
     "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
     "people": frozenset({"customer", "supplier", "staff_hr"}),
@@ -446,23 +454,26 @@ V2_PAGE_DOMAINS = {
         "inv_stock_reservation",
     }),
     "orders": frozenset({
-        "customer", "branch_settings", "order_document", "inv_unit", "inv_product",
-        "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
+        "customer", "branch_settings", "order_document", "inv_unit", "inv_category",
+        "inv_product", "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
     }),
     "purchase": frozenset({
         "supplier", "supplier_catalog", "purchase_document",
         "branch_settings", "work_items", "inv_unit", "inv_category",
         "inv_product", "inv_branch_item", "inv_stock_movement",
-        "inv_stock_cost",
+        "inv_unit_conversion", "inv_stock_cost",
     }),
     "returns": frozenset({
         "customer", "supplier", "return_document", "sales_document", "cash_register",
-        "branch_settings", "work_items", "inv_unit", "inv_product",
+        "branch_settings", "work_items", "inv_unit", "inv_category", "inv_product",
         "inv_branch_item", "inv_stock_movement", "inv_stock_reservation",
         "inv_stock_cost",
     }),
     "cash": frozenset({
         "cash_register", "sales_document", "expense_entry", "credit_obligation", "branch_settings",
+    }),
+    "credit": frozenset({
+        "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
     }),
     "credit_dues": frozenset({
         "customer", "supplier", "credit_obligation", "cash_register", "sales_document",
@@ -487,7 +498,7 @@ V2_PAGE_DOMAINS = {
     "dashboard": frozenset({
         "customer", "supplier", "sales_document", "order_document", "purchase_document",
         "cash_register", "credit_obligation", "expense_entry",
-        "branch_settings", "work_items", "inv_product",
+        "branch_settings", "work_items", "inv_unit", "inv_category", "inv_product",
         "inv_branch_item", "inv_stock_movement", "inv_stock_cost",
     }),
     "administration": frozenset({"branch_settings", "work_items"}),
@@ -503,13 +514,44 @@ def _v2_now_ms() -> int:
 
 
 def _v2_has_schema(db) -> bool:
+    """Return true only when the complete core v2 transport contract exists.
+
+    Table-name-only checks let a partially applied/manual migration advertise
+    business writes and then fail later inside commands, changes or ACKs.
+    Keep this check limited to shared transport tables; domain tables are
+    negotiated separately by _v2_enabled_domains_for_policy.
+    """
     from sqlalchemy import inspect as sa_inspect
     insp = sa_inspect(db)
-    for table in ("ops_replica_log", "syn_replica_identity", "syn_replica_checkpoints"):
+    required = {
+        "ops_replica_log": {
+            "tenant_id", "branch_id", "record_uid", "installation_uid",
+            "local_seq", "aggregate_kind", "aggregate_uid", "actor_uid",
+            "policy_revision", "base_revision", "result_revision",
+            "result_code", "request_hash", "change_seq", "event_body",
+            "processed_ms", "record_version", "modified_at_ms",
+        },
+        "syn_replica_identity": {
+            "tenant_id", "branch_id", "record_uid", "entity_kind",
+            "entity_uid", "host_key", "server_revision", "record_version",
+            "modified_at_ms",
+        },
+        "syn_replica_checkpoints": {
+            "tenant_id", "branch_id", "record_uid", "installation_uid",
+            "stream_key", "filter_version", "epoch", "applied_seq",
+            "snapshot_uid", "confirmed_ms", "record_version", "modified_at_ms",
+        },
+    }
+    for table, expected in required.items():
         if not insp.has_table(table):
             return False
-    cols = {c["name"] for c in insp.get_columns("org_tenants")}
-    return {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(cols)
+        actual = {column["name"] for column in insp.get_columns(table)}
+        if not expected.issubset(actual):
+            return False
+    if not insp.has_table("org_tenants"):
+        return False
+    tenant_columns = {column["name"] for column in insp.get_columns("org_tenants")}
+    return {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(tenant_columns)
 
 
 def _v2_has_device_commands_table(db) -> bool:
@@ -564,6 +606,19 @@ def _v2_ensure_epoch(db, scope, branch):
     return (row["replica_epoch"] or epoch).strip()
 
 
+def _v2_table_has_columns(insp, table: str, required: set[str]) -> bool:
+    if insp is None:
+        return False
+    try:
+        if not insp.has_table(table):
+            return False
+        actual = {column["name"] for column in insp.get_columns(table)}
+        return required.issubset(actual)
+    except Exception:
+        # A failed/partial schema inspection must never advertise writes.
+        return False
+
+
 def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
     allowed = []
     has_customer_access = any(
@@ -574,14 +629,28 @@ def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
         )
         for k, d in decisions.items()
     )
-    if has_customer_access:
-        allowed.append("customer")
     insp = None
     if db is not None:
         from sqlalchemy import inspect as sa_inspect
         insp = sa_inspect(db)
-    has_branch_settings = bool(insp and insp.has_table("ops_branch_settings"))
-    has_work_items = bool(insp and insp.has_table("ops_work_items"))
+
+    if has_customer_access and _v2_table_has_columns(insp, "mst_customers", {
+        "tenant_id", "branch_id", "client_record_id", "customer_code",
+        "customer_name", "phone_e164", "status", "record_version",
+    }):
+        allowed.append("customer")
+
+    has_branch_settings = _v2_table_has_columns(insp, "ops_branch_settings", {
+        "tenant_id", "branch_id", "record_uid", "setting_code", "owner_scope",
+        "config_version", "value_json", "record_version", "modified_at_ms",
+        "deleted_at_ms",
+    })
+    has_work_items = _v2_table_has_columns(insp, "ops_work_items", {
+        "tenant_id", "branch_id", "record_uid", "source_kind", "source_uid",
+        "action_code", "state", "requested_by", "assignee_uid", "decided_by",
+        "reason", "request_key", "record_version", "modified_at_ms",
+        "deleted_at_ms",
+    })
     has_admin_access = any(
         d.allowed and (k == "admin.view" or k.startswith("admin."))
         for k, d in decisions.items()
@@ -590,61 +659,122 @@ def _v2_enabled_domains_for_policy(decisions, db=None) -> list[str]:
         d.allowed and (k == "inventory.view" or k.startswith("inventory."))
         for k, d in decisions.items()
     )
+
     # Every active branch device needs branch settings (tax, invoice, receipt,
     # session policy, stock policy) for offline billing & POS operation.
     if has_branch_settings:
         allowed.append("branch_settings")
     if has_work_items and (has_admin_access or has_inventory_access):
         allowed.append("work_items")
-    if has_inventory_access and insp is not None:
-        if insp.has_table("mst_units"):
-            allowed.append("inv_unit")
-        if insp.has_table("mst_categories"):
-            allowed.append("inv_category")
-        if insp.has_table("mst_products") and insp.has_table("mst_units") and insp.has_table("mst_categories"):
-            allowed.append("inv_product")
-        if insp.has_table("mst_branch_products") and insp.has_table("mst_products"):
-            allowed.append("inv_branch_item")
-        if (insp.has_table("inv_stock_movements")
-                and insp.has_table("ops_documents")
-                and insp.has_table("ops_document_items")
-                and insp.has_table("mst_branch_products")):
-            allowed.append("inv_stock_movement")
-        if insp.has_table("mst_unit_conversions"):
-            allowed.append("inv_unit_conversion")
-        if insp.has_table("inv_stock_reservations"):
-            allowed.append("inv_stock_reservation")
-        if insp.has_table("inv_stock_cost_entries"):
-            allowed.append("inv_stock_cost")
-    # Enable canonical business module domains strictly gated by tenant/role policy
-    # (requires full v2 schema with ops_branch_settings + ops_replica_log)
-    if has_branch_settings and (insp is None or insp.has_table("ops_replica_log")):
-        def _has_any(*prefixes):
-            return any(
-                d.allowed and any(k == px or k.startswith(f"{px}.") for px in prefixes)
-                for k, d in decisions.items()
-            )
 
-        module_domain_gates = {
-            "supplier": ("suppliers", "supplier", "purchase"),
-            "supplier_catalog": ("suppliers", "supplier", "purchase"),
-            "crm_group": ("customers",),
-            "crm_engagement": ("customers",),
-            "sales_document": ("sales", "sale"),
-            "order_document": ("orders", "order"),
-            "purchase_document": ("purchase", "purchases"),
-            "return_document": ("returns", "return"),
-            "cash_register": ("cash", "sales", "sale"),
-            "credit_obligation": ("credit", "credit_dues", "customers", "suppliers"),
-            "expense_entry": ("expenses", "expense"),
-            "staff_hr": ("employees", "employee", "staff"),
-            "branch_ops": ("branches", "branch"),
-            "asset_ops": ("assets", "asset"),
-            "report_def": ("reports", "report"),
-        }
-        for dom, prefixes in module_domain_gates.items():
-            if _has_any(*prefixes):
-                allowed.append(dom)
+    if has_inventory_access:
+        if _v2_table_has_columns(insp, "mst_units", {
+            "unit_id", "unit_code", "unit_name", "unit_symbol",
+            "quantity_decimals", "status",
+        }):
+            allowed.append("inv_unit")
+        if _v2_table_has_columns(insp, "mst_categories", {
+            "category_id", "category_code", "category_name",
+            "parent_category_id", "sort_order", "status",
+        }):
+            allowed.append("inv_category")
+        if (
+            _v2_table_has_columns(insp, "mst_products", {
+                "product_id", "product_code", "product_name", "product_type",
+                "barcode", "description", "category_id", "unit_id",
+                "track_stock", "status",
+            })
+            and "inv_unit" in allowed
+            and "inv_category" in allowed
+        ):
+            allowed.append("inv_product")
+        if (
+            _v2_table_has_columns(insp, "mst_branch_products", {
+                "tenant_id", "branch_id", "product_id", "selling_price",
+                "cost_price_paise", "reorder_level_milli", "is_available",
+                "record_version",
+            })
+            and "inv_product" in allowed
+        ):
+            allowed.append("inv_branch_item")
+        if (
+            _v2_table_has_columns(insp, "inv_stock_movements", {
+                "movement_id", "document_id", "document_line_id", "tenant_id",
+                "branch_id", "product_id", "movement_type", "quantity_change",
+            })
+            and _v2_table_has_columns(insp, "ops_documents", {
+                "document_id", "tenant_id", "branch_id", "doc_type",
+                "doc_number", "request_key", "doc_status", "created_by_user_id",
+            })
+            and _v2_table_has_columns(insp, "ops_document_items", {
+                "line_id", "document_id", "tenant_id", "branch_id",
+                "line_number", "product_id", "product_name_snapshot",
+                "unit_symbol_snapshot", "quantity",
+            })
+            and _v2_table_has_columns(insp, "inv_stock_balances", {
+                "tenant_id", "branch_id", "product_id", "on_hand_qty",
+                "balance_version",
+            })
+            and "inv_branch_item" in allowed
+        ):
+            allowed.append("inv_stock_movement")
+        if _v2_table_has_columns(insp, "mst_unit_conversions", {
+            "tenant_id", "branch_id", "record_uid", "item_uid",
+            "from_unit_uid", "to_unit_uid", "numerator", "denominator",
+            "effective_ms", "record_version", "modified_at_ms",
+        }):
+            allowed.append("inv_unit_conversion")
+        if _v2_table_has_columns(insp, "inv_stock_reservations", {
+            "tenant_id", "branch_id", "record_uid", "item_uid",
+            "source_line_uid", "bucket", "qty_milli", "state",
+            "expires_ms", "record_version", "modified_at_ms",
+        }):
+            allowed.append("inv_stock_reservation")
+        if _v2_table_has_columns(insp, "inv_stock_cost_entries", {
+            "tenant_id", "branch_id", "record_uid", "movement_uid",
+            "layer_ref", "item_uid", "qty_delta_milli",
+            "value_delta_paise", "event_ms", "record_version",
+            "modified_at_ms",
+        }):
+            allowed.append("inv_stock_cost")
+
+    if _v2_financial_ready(insp) and any(
+        d.allowed and k.startswith("sales.") for k, d in decisions.items()
+    ):
+        allowed.append("sales_document")
+    for domain, prefix, table in [
+        ("cash_register", "cash.", "fin_cash_sessions"),
+        ("credit_obligation", "credit.", "crd_obligations"),
+    ]:
+        if (
+            _v2_financial_ready(insp, domain)
+            and _v2_table_has_columns(insp, table, {"tenant_id", "branch_id"})
+            and any(d.allowed and k.startswith(prefix) for k, d in decisions.items())
+        ):
+            allowed.append(domain)
+
+    # Extended module domains gated by both policy and real hosting table readiness.
+    extended_specs = (
+        ("supplier", ("suppliers.", "supplier."), "mst_suppliers", {"tenant_id", "supplier_code"}),
+        ("supplier_catalog", ("suppliers.", "supplier."), "sup_catalog_lines", {"tenant_id", "branch_id", "record_uid"}),
+        ("crm_group", ("customers.", "customer."), "crm_groups", {"tenant_id", "branch_id", "record_uid"}),
+        ("crm_engagement", ("customers.", "customer."), "crm_interactions", {"tenant_id", "branch_id", "record_uid"}),
+        ("order_document", ("orders.", "order."), "ops_documents", {"tenant_id", "branch_id", "doc_type"}),
+        ("purchase_document", ("purchase.", "purchases."), "ops_documents", {"tenant_id", "branch_id", "doc_type"}),
+        ("return_document", ("returns.", "return."), "ops_documents", {"tenant_id", "branch_id", "doc_type"}),
+        ("expense_entry", ("expenses.", "expense."), "fin_expenses", {"tenant_id", "branch_id", "expense_code"}),
+        ("staff_hr", ("employees.", "employee.", "staff."), "hrm_staff_leave_entries", {"tenant_id", "branch_id", "record_uid"}),
+        ("branch_ops", ("branches.", "branch."), "ops_document_steps", {"tenant_id", "branch_id", "record_uid"}),
+        ("asset_ops", ("assets.", "asset."), "ops_branch_resources", {"tenant_id", "branch_id", "record_uid"}),
+        ("report_def", ("reports.", "report."), "rpt_definitions", {"tenant_id", "branch_id", "record_uid"}),
+    )
+    for domain, prefixes, table, req_cols in extended_specs:
+        if (
+            _v2_table_has_columns(insp, table, req_cols)
+            and any(d.allowed and any(k.startswith(p) for p in prefixes) for k, d in decisions.items())
+        ):
+            allowed.append(domain)
+
     return sorted(d for d in set(allowed) if d in V2_ENABLED_DOMAINS)
 
 
@@ -731,207 +861,10 @@ def v2_capabilities(session: dict) -> dict:
             "epoch": epoch,
             "filter_version": V2_FILTER_VERSION,
             "domains": domains,
+            **({"canonical_graph_version": 1} if set(domains) & _V2_FINANCIAL_DOMAINS else {}),
             "business_writes": bool(domains and has_signing_key),
-            "canonical_graph_version": 1,
             "device_commands": bool(has_cmd and has_signing_key),
         }
-
-
-def _normalize_v2_customer_fields(raw_fields, aggregate_uid: str):
-    """Accept both canonical 8-field customer payloads and ModuleFoundation party envelopes."""
-    if not isinstance(raw_fields, dict):
-        return raw_fields
-    if "row" not in raw_fields and "table" not in raw_fields and "customer_code" in raw_fields:
-        return raw_fields
-    row = raw_fields.get("row") if isinstance(raw_fields.get("row"), dict) else {}
-    raw_code = raw_fields.get("customer_code")
-    if not isinstance(raw_code, str) or not raw_code.strip():
-        clean_uid = re.sub(r"[^A-Za-z0-9]", "", str(aggregate_uid or ""))
-        raw_code = f"CUST-{clean_uid[:12].upper()}" if clean_uid else "CUST-LOCAL"
-    raw_name = raw_fields.get("customer_name") or row.get("party_name")
-    raw_phone = raw_fields.get("phone_e164") or row.get("phone")
-    phone_val = None
-    if isinstance(raw_phone, str) and raw_phone.strip():
-        compact = re.sub(r"[\s\-()]+", "", raw_phone.strip())
-        if re.fullmatch(r"[0-9]{10}", compact):
-            phone_val = f"+91{compact}"
-        elif re.fullmatch(r"[1-9][0-9]{6,14}", compact):
-            phone_val = f"+{compact}"
-        else:
-            phone_val = compact
-    raw_addr = raw_fields.get("address_line")
-    if raw_addr is None:
-        raw_addr = row.get("address_json")
-    addr_val = None
-    if isinstance(raw_addr, str) and raw_addr.strip():
-        addr_str = raw_addr.strip()
-        if addr_str.startswith("{"):
-            try:
-                parsed = json.loads(addr_str)
-                if isinstance(parsed, dict):
-                    addr_str = str(
-                        parsed.get("text")
-                        or parsed.get("line1")
-                        or parsed.get("address")
-                        or ""
-                    ).strip()
-            except Exception:
-                pass
-        addr_str = re.sub(r"[\x00-\x1f]+", " ", addr_str).strip()
-        addr_val = addr_str[:255] if addr_str else None
-    raw_gst = raw_fields.get("gstin")
-    if raw_gst is None:
-        raw_gst = row.get("tax_number")
-    gst_val = None
-    if isinstance(raw_gst, str) and raw_gst.strip():
-        gst_val = raw_gst.strip().upper()
-    raw_status = str(raw_fields.get("status") or "active").strip().lower()
-    status_val = "disabled" if raw_status in ("inactive", "disabled") else "active"
-    return {
-        "customer_code": str(raw_code).strip()[:50],
-        "customer_name": str(raw_name).strip()[:140] if isinstance(raw_name, str) else raw_name,
-        "contact_name": raw_fields.get("contact_name") if isinstance(raw_fields.get("contact_name"), str) else None,
-        "phone_e164": phone_val,
-        "email": raw_fields.get("email") if isinstance(raw_fields.get("email"), str) else None,
-        "address_line": addr_val,
-        "gstin": gst_val,
-        "status": status_val,
-    }
-
-
-def _v2_apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
-    if "canonical_graph" in body_obj:
-        _v2_projection_required("Canonical customer graph writer is not available yet")
-    from uuid import uuid4
-    from app.modules.business_counter import customer as cust
-    action = body_obj.get("action")
-    if action not in ("upsert", "archive", "save_preferences", "merge_profiles"):
-        return "REJECTED", None, None, None
-    identity = db.execute(text("""
-        SELECT record_uid, host_key, server_revision
-        FROM syn_replica_identity
-        WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
-    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
-
-    before_img = None
-    cid = int(identity["host_key"]) if (identity and identity["host_key"]) else None
-    if cid is not None:
-        existing = db.execute(text("""
-            SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
-                   phone_e164,email,address_line,gstin,status,record_version
-            FROM mst_customers
-            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
-        """), {**scope, "cid": cid}).mappings().first()
-        if existing is not None:
-            before_img = dict(existing)
-
-    if action == "archive":
-        if cid is None or before_img is None:
-            return "REJECTED", None, None, None
-        db.execute(text("""
-            UPDATE mst_customers
-            SET status='deleted', record_version=record_version+1
-            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
-        """), {**scope, "cid": cid})
-    elif action in ("save_preferences", "merge_profiles"):
-        if cid is None or before_img is None:
-            return "REJECTED", None, None, None
-        if action == "merge_profiles":
-            raw_fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
-            dup_uid = raw_fields.get("duplicate_party_uid")
-            if isinstance(dup_uid, str) and dup_uid.strip():
-                dup_id = db.execute(text("""
-                    SELECT host_key FROM syn_replica_identity
-                    WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
-                """), {"bid": scope["bid"], "uid": dup_uid.strip()}).mappings().first()
-                if dup_id and dup_id["host_key"]:
-                    db.execute(text("""
-                        UPDATE mst_customers
-                        SET status='deleted', record_version=record_version+1
-                        WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
-                    """), {**scope, "cid": int(dup_id["host_key"])})
-        db.execute(text("""
-            UPDATE mst_customers
-            SET record_version=record_version+1
-            WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
-        """), {**scope, "cid": cid})
-    else:
-        raw_fields = _normalize_v2_customer_fields(body_obj.get("fields"), aggregate_uid)
-        try:
-            normalized = cust.fields(raw_fields)
-        except ApiError:
-            return "REJECTED", None, None, None
-        dup = db.execute(text("""
-            SELECT customer_id FROM mst_customers
-            WHERE tenant_id=:tid AND branch_id=:bid
-              AND customer_id<>:cid
-              AND (customer_code=:code OR client_record_id=:client)
-        """), {
-            **scope, "cid": cid or 0,
-            "code": normalized["customer_code"], "client": aggregate_uid,
-        }).first()
-        if dup is not None:
-            return "CONFLICT", None, None, None
-        args = {**scope, **normalized, "client": aggregate_uid}
-        if cid is None:
-            cid = db.execute(text(
-                "INSERT INTO mst_customers(tenant_id,branch_id,client_record_id,"
-                + ",".join(cust.FIELDS)
-                + ",record_version,marketing_opt_in) VALUES(:tid,:bid,:client,"
-                + ",".join(":" + f for f in cust.FIELDS)
-                + ",1,0)"
-            ), args).lastrowid
-        else:
-            db.execute(text(
-                "UPDATE mst_customers SET client_record_id=:client,"
-                + ",".join(f + "=:" + f for f in cust.FIELDS)
-                + ",record_version=record_version+1 "
-                "WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid"
-            ), {**args, "cid": cid})
-
-    updated = db.execute(text("""
-        SELECT customer_id,client_record_id,customer_code,customer_name,contact_name,
-               phone_e164,email,address_line,gstin,status,record_version
-        FROM mst_customers
-        WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
-    """), {**scope, "cid": cid}).mappings().one()
-    new_rev = known_rev + 1
-    if identity is None:
-        db.execute(text("""
-            INSERT INTO syn_replica_identity
-            (tenant_id,branch_id,record_uid,entity_kind,entity_uid,host_key,
-             server_revision,record_version,modified_at_ms)
-            VALUES (:tid,:bid,:ruid,'customer',:uid,:hkey,:srev,1,:now)
-        """), {
-            **scope, "ruid": str(uuid4()), "uid": aggregate_uid,
-            "hkey": str(cid), "srev": new_rev, "now": now_ms,
-        })
-    else:
-        db.execute(text("""
-            UPDATE syn_replica_identity
-            SET host_key=:hkey, server_revision=:srev,
-                record_version=record_version+1, modified_at_ms=:now
-            WHERE branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
-        """), {
-            "bid": scope["bid"], "hkey": str(cid), "srev": new_rev,
-            "now": now_ms, "uid": aggregate_uid,
-        })
-    aggregate = {
-        "customer_uid": aggregate_uid,
-        "customer_code": updated["customer_code"],
-        "customer_name": updated["customer_name"],
-        "contact_name": updated["contact_name"],
-        "phone_e164": updated["phone_e164"],
-        "email": updated["email"],
-        "address_line": updated["address_line"],
-        "gstin": updated["gstin"],
-        "status": updated["status"],
-        "deleted": updated["status"] == "deleted",
-    }
-    return "APPLIED", new_rev, aggregate, before_img
 
 
 def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
@@ -946,11 +879,8 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
     identity = db.execute(text("""
         SELECT record_uid, host_key, server_revision
         FROM syn_replica_identity
-        WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
-    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
+        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+    """), {"tid": scope["tid"], "bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
 
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     existing = db.execute(text("""
@@ -960,6 +890,13 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
           AND owner_scope='BRANCH' AND setting_code=:code
         LIMIT 1
     """), {**scope, "code": setting_code}).mappings().first()
+    known_rev = (
+        int(identity["server_revision"])
+        if identity is not None
+        else (int(existing["config_version"]) if existing is not None else 0)
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     if existing is None:
         host_uid = aggregate_uid[:128]
@@ -1016,11 +953,8 @@ def _v2_apply_work_items(db, scope, aggregate_uid, body_obj, base_revision, now_
     identity = db.execute(text("""
         SELECT record_uid, host_key, server_revision
         FROM syn_replica_identity
-        WHERE branch_id=:bid AND entity_kind='work_items' AND entity_uid=:uid
-    """), {"bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
+        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='work_items' AND entity_uid=:uid
+    """), {"tid": scope["tid"], "bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
 
     existing = db.execute(text("""
         SELECT record_uid, source_kind, source_uid, action_code, state,
@@ -1029,6 +963,13 @@ def _v2_apply_work_items(db, scope, aggregate_uid, body_obj, base_revision, now_
         WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
         LIMIT 1
     """), {**scope, "ruid": aggregate_uid}).mappings().first()
+    known_rev = (
+        int(identity["server_revision"])
+        if identity is not None
+        else (int(existing["record_version"]) if existing is not None else 0)
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
 
     if action == "cancel":
@@ -1153,10 +1094,29 @@ def _v2_decimal_to_milli(val) -> int:
 
 def _v2_get_identity(db, branch_id: int, kind: str, uid: str):
     return db.execute(text("""
-        SELECT record_uid, host_key, server_revision
+        SELECT tenant_id, record_uid, host_key, server_revision
         FROM syn_replica_identity
         WHERE branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
     """), {"bid": branch_id, "kind": kind, "uid": uid}).mappings().first()
+
+
+def _v2_inventory_revision(db, scope, kind, uid, identity, host_key,
+                           snapshot_uid, snapshot_revision):
+    if identity is not None:
+        return int(identity["server_revision"])
+    if host_key is None:
+        return None if uid.startswith("host:") else 0
+    claimed = db.execute(text("""
+        SELECT 1 FROM syn_replica_identity
+        WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND host_key=:key
+    """), {**scope, "kind": kind, "key": str(host_key)}).first()
+    if claimed is not None:
+        return None
+    # The snapshot projects older canonical rows before an identity exists.
+    # Their server-derived UID must accept the revision sent in that snapshot.
+    if uid.startswith("host:"):
+        return snapshot_revision if uid == snapshot_uid else None
+    return 0
 
 
 def _v2_upsert_identity(db, scope: dict, kind: str, uid: str, host_key: str, new_rev: int, now_ms: int, existing):
@@ -1176,9 +1136,9 @@ def _v2_upsert_identity(db, scope: dict, kind: str, uid: str, host_key: str, new
             UPDATE syn_replica_identity
             SET host_key=:hkey, server_revision=:srev,
                 record_version=record_version+1, modified_at_ms=:now
-            WHERE branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
+            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind=:kind AND entity_uid=:uid
         """), {
-            "bid": scope["bid"], "kind": kind, "uid": uid,
+            "tid": scope["tid"], "bid": scope["bid"], "kind": kind, "uid": uid,
             "hkey": host_key, "srev": new_rev, "now": now_ms,
         })
 
@@ -1235,9 +1195,6 @@ def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_unit", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     code = str(fields.get("unit_code") or "").strip()[:20]
     name = str(fields.get("unit_name") or "").strip()[:60]
@@ -1266,6 +1223,13 @@ def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms
             uid_int = int(by_code["unit_id"])
             before_img = dict(by_code)
 
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_unit", aggregate_uid, identity, uid_int,
+        f"host:unit:{uid_int}", 1,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
+
     status_str = "active" if is_active == 1 else "inactive"
     if uid_int is None:
         uid_int = db.execute(text("""
@@ -1273,6 +1237,18 @@ def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms
             VALUES (:code, :name, :sym, :prec, :st)
         """), {"code": code, "name": name, "sym": symbol, "prec": prec, "st": status_str}).lastrowid
     else:
+        # Multi-tenant guard: never let one tenant archive or mutate a global unit
+        # actively mapped to another tenant.
+        other_tenant = db.execute(text("""
+            SELECT 1 FROM syn_replica_identity
+            WHERE entity_kind='inv_unit' AND host_key=:hkey AND tenant_id<>:tid
+            LIMIT 1
+        """), {"hkey": str(uid_int), "tid": scope["tid"]}).first()
+        if other_tenant is not None and (
+            deleted or is_active == 0 or before_img is None
+            or before_img.get("unit_name") != name or int(before_img.get("quantity_decimals", prec)) != prec
+        ):
+            return "CONFLICT", None, None, None
         dup = db.execute(text(
             "SELECT unit_id FROM mst_units WHERE unit_code=:code AND unit_id<>:id"
         ), {"code": code, "id": uid_int}).first()
@@ -1316,9 +1292,6 @@ def _v2_apply_inv_category(db, scope, aggregate_uid, body_obj, base_revision, no
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_category", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     code = str(fields.get("category_code") or "").strip()[:40]
     name = str(fields.get("name") or "").strip()[:120]
@@ -1349,6 +1322,13 @@ def _v2_apply_inv_category(db, scope, aggregate_uid, body_obj, base_revision, no
         if by_code is not None:
             cid = int(by_code["category_id"])
             before_img = dict(by_code)
+
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_category", aggregate_uid, identity, cid,
+        f"host:cat:{cid}", 1,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
 
     parent_id = None
     if parent_uid or parent_code:
@@ -1428,15 +1408,17 @@ def _v2_resolve_unit_id(db, branch_id: int, unit_uid: str | None, unit_code: str
     return None
 
 
-def _v2_resolve_product_id(db, branch_id: int, item_uid: str | None, item_code: str | None) -> int | None:
+def _v2_resolve_product_id(db, scope: dict, item_uid: str | None, item_code: str | None) -> int | None:
     if item_uid:
-        ident = _v2_get_identity(db, branch_id, "inv_product", item_uid)
+        ident = _v2_get_identity(db, scope["bid"], "inv_product", item_uid)
         if ident and str(ident["host_key"] or "").isdigit():
             return int(ident["host_key"])
     if item_code:
-        row = db.execute(text(
-            "SELECT product_id FROM mst_products WHERE product_code=:code LIMIT 1"
-        ), {"code": item_code}).first()
+        row = db.execute(text("""
+            SELECT p.product_id FROM mst_products p
+            JOIN mst_branch_products bp ON bp.product_id=p.product_id
+            WHERE bp.tenant_id=:tid AND bp.branch_id=:bid AND p.product_code=:code
+        """), {**scope, "code": item_code}).first()
         if row is not None:
             return int(row[0])
     return None
@@ -1446,9 +1428,6 @@ def _v2_apply_inv_product(db, scope, aggregate_uid, body_obj, base_revision, now
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_product", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     item_code = str(fields.get("item_code") or "").strip()[:50]
     item_name = str(fields.get("item_name") or "").strip()[:180]
@@ -1489,8 +1468,22 @@ def _v2_apply_inv_product(db, scope, aggregate_uid, body_obj, base_revision, now
             "category_id, unit_id, track_stock, status FROM mst_products WHERE product_code=:code"
         ), {"code": item_code}).mappings().first()
         if by_code is not None:
-            pid = int(by_code["product_id"])
+            candidate = int(by_code["product_id"])
+            branch_link = db.execute(text("""
+                SELECT 1 FROM mst_branch_products
+                WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid
+            """), {**scope, "pid": candidate}).first()
+            if branch_link is None:
+                return "CONFLICT", None, None, None
+            pid = candidate
             before_img = dict(by_code)
+
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_product", aggregate_uid, identity, pid,
+        f"host:item:{pid}", 1,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
 
     if barcode is not None:
         bc_dup = db.execute(text(
@@ -1551,9 +1544,6 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_branch_item", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
-    if base_revision != known_rev:
-        return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
     item_uid = str(fields.get("item_uid") or "").strip() or None
     item_code = str(fields.get("item_code") or "").strip() or None
@@ -1567,7 +1557,7 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
             or type(reorder_milli) is not int or reorder_milli < 0):
         return "REJECTED", None, None, None
 
-    pid = _v2_resolve_product_id(db, scope["bid"], item_uid, item_code)
+    pid = _v2_resolve_product_id(db, scope, item_uid, item_code)
     if pid is None:
         return "REJECTED", None, None, None
 
@@ -1577,6 +1567,16 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
         "SELECT branch_id, product_id, selling_price, is_available, record_version "
         "FROM mst_branch_products WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"
     ), {**scope, "pid": pid}).mappings().first()
+    host_key = f"{scope['bid']}:{pid}"
+    if identity is not None and identity["host_key"] != host_key:
+        return "CONFLICT", None, None, None
+    known_rev = _v2_inventory_revision(
+        db, scope, "inv_branch_item", aggregate_uid, identity,
+        host_key if existing is not None else None, f"host:bi:{host_key}",
+        int(existing["record_version"] or 1) if existing is not None else 0,
+    )
+    if base_revision != known_rev:
+        return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     sell_str = _v2_paise_to_decimal_str(sell_paise)
 
@@ -1628,7 +1628,6 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
             """), {**scope, "pid": pid})
 
     new_rev = known_rev + 1
-    host_key = f"{scope['bid']}:{pid}"
     _v2_upsert_identity(db, scope, "inv_branch_item", aggregate_uid, host_key, new_rev, now_ms, identity)
     aggregate = {
         "branch_item_uid": aggregate_uid,
@@ -1670,7 +1669,7 @@ def _v2_apply_inv_stock_movement(db, scope, aggregate_uid, body_obj, base_revisi
     if reason in ("SALE", "PURCHASE_RETURN", "TRANSFER_OUT") and delta >= 0:
         return "REJECTED", None, None, None
 
-    pid = _v2_resolve_product_id(db, scope["bid"], item_uid, item_code)
+    pid = _v2_resolve_product_id(db, scope, item_uid, item_code)
     if pid is None:
         return "REJECTED", None, None, None
     prod = db.execute(text("""
@@ -1718,6 +1717,23 @@ def _v2_apply_inv_stock_movement(db, scope, aggregate_uid, body_obj, base_revisi
 
     if expected_balance is not None:
         if type(expected_balance) is not int or expected_balance != current_milli:
+            return "CONFLICT", None, None, None
+
+    if current_milli + delta < 0:
+        allow_neg = False
+        if sa_inspect(db).has_table("ops_branch_settings"):
+            sp = db.execute(text("""
+                SELECT value_json FROM ops_branch_settings
+                WHERE tenant_id=:tid AND branch_id=:bid
+                  AND owner_scope='BRANCH' AND setting_code='inventory.stock_policy'
+                  AND deleted_at_ms IS NULL LIMIT 1
+            """), scope).scalar()
+            if sp:
+                try:
+                    allow_neg = bool(json.loads(sp).get("allow_negative_stock"))
+                except Exception:
+                    allow_neg = False
+        if not allow_neg:
             return "CONFLICT", None, None, None
 
     doc_type_map = {
@@ -1827,7 +1843,15 @@ def _v2_apply_inv_unit_conversion(db, scope, aggregate_uid, body_obj, base_revis
     if body_obj.get("action") not in ("upsert", "archive"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_unit_conversion", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
+    existing = db.execute(text("""
+        SELECT record_uid, item_uid, from_unit_uid, to_unit_uid, numerator, denominator, effective_ms, record_version
+        FROM mst_unit_conversions WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+    """), {**scope, "ruid": aggregate_uid}).mappings().first()
+    known_rev = (
+        int(identity["server_revision"])
+        if identity is not None
+        else (int(existing["record_version"]) if existing is not None else 0)
+    )
     if base_revision != known_rev:
         return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
@@ -1844,10 +1868,6 @@ def _v2_apply_inv_unit_conversion(db, scope, aggregate_uid, body_obj, base_revis
             or type(eff_ms) is not int):
         return "REJECTED", None, None, None
 
-    existing = db.execute(text("""
-        SELECT record_uid, item_uid, from_unit_uid, to_unit_uid, numerator, denominator, effective_ms
-        FROM mst_unit_conversions WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
-    """), {**scope, "ruid": aggregate_uid}).mappings().first()
     before_img = dict(existing) if existing is not None else None
     del_ms = now_ms if deleted else None
     if existing is None:
@@ -1889,7 +1909,15 @@ def _v2_apply_inv_stock_reservation(db, scope, aggregate_uid, body_obj, base_rev
     if body_obj.get("action") not in ("upsert", "release", "consume"):
         return "REJECTED", None, None, None
     identity = _v2_get_identity(db, scope["bid"], "inv_stock_reservation", aggregate_uid)
-    known_rev = int(identity["server_revision"]) if identity is not None else 0
+    existing = db.execute(text("""
+        SELECT record_uid, item_uid, source_line_uid, bucket, qty_milli, state, expires_ms, record_version
+        FROM inv_stock_reservations WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+    """), {**scope, "ruid": aggregate_uid}).mappings().first()
+    known_rev = (
+        int(identity["server_revision"])
+        if identity is not None
+        else (int(existing["record_version"]) if existing is not None else 0)
+    )
     if base_revision != known_rev:
         return "CONFLICT", None, None, None
     fields = body_obj.get("fields") if isinstance(body_obj.get("fields"), dict) else {}
@@ -1910,10 +1938,6 @@ def _v2_apply_inv_stock_reservation(db, scope, aggregate_uid, body_obj, base_rev
             or (expires_ms is not None and type(expires_ms) is not int)):
         return "REJECTED", None, None, None
 
-    existing = db.execute(text("""
-        SELECT record_uid, item_uid, source_line_uid, bucket, qty_milli, state, expires_ms
-        FROM inv_stock_reservations WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
-    """), {**scope, "ruid": aggregate_uid}).mappings().first()
     before_img = dict(existing) if existing is not None else None
     del_ms = now_ms if deleted else None
     if existing is None:
@@ -2403,17 +2427,1706 @@ def _v2_crm_group_snapshot_items(db, scope):
                 else _v2_crm_group_image(row["record_uid"], row)} for row in rows]
 
 
+
+# Canonical financial graphs use the existing Hosting tables. Portable UID
+# references are resolved only within the authenticated tenant and branch.
+_V2_FINANCIAL_DOMAINS = frozenset({"sales_document", "cash_register", "credit_obligation"})
+_V2_GRAPH_UIDS = {
+    "pos_sales": "sale_uid",
+    "pos_sale_lines": "sale_line_uid",
+    "fin_payments": "payment_uid",
+    "inv_stock_movements": "movement_uid",
+    "fin_cash_sessions": "cash_session_uid",
+}
+_V2_GRAPH_NATIVE = {
+    "crd_obligations",
+    "crd_allocations",
+    "mst_party_terms",
+    "mst_customer_item_prices",
+    "ops_document_steps",
+    "ops_schedules",
+    "ops_work_items",
+    "fin_standalone_settlements",
+}
+_V2_GRAPH_ORDER = {
+    name: i
+    for i, name in enumerate(
+        [
+            "fin_cash_sessions",
+            "mst_party_terms",
+            "pos_sales",
+            "pos_sale_lines",
+            "fin_payments",
+            "inv_stock_movements",
+            "ops_document_steps",
+            "ops_schedules",
+            "ops_work_items",
+            "crd_obligations",
+            "fin_standalone_settlements",
+            "crd_allocations",
+            "fin_cash_entries",
+            "mst_customer_item_prices",
+        ]
+    )
+}
+_V2_GRAPH_METADATA = {
+    "last_updated",
+    "sync_status",
+    "row_version",
+    "record_version",
+    "modified_at_ms",
+    "deleted_at_ms",
+}
+
+
+def _v2_graph_uid(value):
+    if not isinstance(value, str) or not V2_IDENTIFIER_RE.fullmatch(value):
+        _v2_projection_required("Invalid stable financial identity")
+    return value
+
+
+def _v2_graph_int(row, key, *, minimum=0, nullable=False):
+    value = row.get(key)
+    if nullable and value is None:
+        return None
+    if type(value) is not int or not minimum <= value <= 99999999999999:
+        _v2_projection_required("Invalid financial integer: " + key)
+    return value
+
+
+def _v2_graph_stamp(value):
+    from datetime import datetime, timezone
+
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= 253402300799000:
+        _v2_projection_required("Invalid financial timestamp")
+    return datetime.fromtimestamp(value // 1000, timezone.utc).replace(tzinfo=None)
+
+
+def _v2_graph_host(db, scope, kind, uid, table, idcol):
+    _v2_graph_uid(uid)
+    identity = _v2_get_identity(db, scope["bid"], kind, uid)
+    if identity and int(identity["tenant_id"]) != int(scope["tid"]):
+        _v2_projection_required("Identity tenant mismatch")
+    host = str(identity["host_key"] or "") if identity else ""
+    if not host.isdigit():
+        # Snapshot UIDs are server assigned, never arbitrary physical IDs.
+        prefixes = {"inv_product": "host:item:", "customer": "host:customer:"}
+        prefix = prefixes.get(kind)
+        if prefix and uid.startswith(prefix) and uid[len(prefix) :].isdigit():
+            host = uid[len(prefix) :]
+    if idcol == "record_uid" and not host:
+        host = uid
+    if not host.isdigit() and kind == "customer":
+        from app.modules.business_counter.customer import legacy_client
+
+        candidates = (
+            db.execute(
+                text(
+                    "SELECT customer_id,client_record_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid LIMIT 10001"
+                ),
+                scope,
+            )
+            .mappings()
+            .all()
+        )
+        if len(candidates) > 10000:
+            _v2_projection_required("Customer identity index required")
+        matches = [
+            c
+            for c in candidates
+            if (c["client_record_id"] or legacy_client(scope, c["customer_id"])) == uid
+        ]
+        if len(matches) == 1:
+            host = str(matches[0]["customer_id"])
+    if not host or (idcol != "record_uid" and not host.isdigit()):
+        _v2_projection_required("Canonical parent missing: " + kind)
+    if table == "mst_products":
+        found = (
+            db.execute(
+                text(
+                    "SELECT p.* FROM mst_products p JOIN mst_branch_products b "
+                    "ON b.product_id=p.product_id WHERE b.tenant_id=:tid AND b.branch_id=:bid AND p.product_id=:id"
+                ),
+                {**scope, "id": host if idcol == "record_uid" else int(host)},
+            )
+            .mappings()
+            .first()
+        )
+    else:
+        branch = "" if table == "org_users" else " AND branch_id=:bid"
+        found = (
+            db.execute(
+                text(f"SELECT * FROM {table} WHERE tenant_id=:tid{branch} AND {idcol}=:id"),
+                {**scope, "id": host if idcol == "record_uid" else int(host)},
+            )
+            .mappings()
+            .first()
+        )
+    if found is None:
+        _v2_projection_required("Canonical parent outside current scope: " + kind)
+    return dict(found)
+
+
+def _v2_actor_matches(scope: dict, value, *, allow_owner_override: bool = False) -> bool:
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    if allow_owner_override and raw.endswith(":owner_override"):
+        raw = raw[:-len(":owner_override")]
+    uid_str = str(scope["uid"])
+    return raw in (uid_str, f"system:user:{scope['tid']}:{uid_str}")
+
+
+def _v2_graph_actor(db, scope, uid):
+    if not isinstance(uid, str):
+        _v2_projection_required("Registered numeric actor identity required")
+    raw = uid.strip()
+    prefix = f"system:user:{scope['tid']}:"
+    if raw.startswith(prefix):
+        raw = raw[len(prefix):]
+    if not raw.isdigit():
+        _v2_projection_required("Registered numeric actor identity required")
+    actor_id = int(raw)
+    user = db.execute(
+        text(
+            "SELECT u.user_id FROM org_users u JOIN org_user_branches b "
+            "ON b.user_id=u.user_id AND b.tenant_id=u.tenant_id WHERE u.tenant_id=:tid "
+            "AND b.branch_id=:bid AND u.user_id=:actor"
+        ),
+        {**scope, "actor": actor_id},
+    ).first()
+    if user is None:
+        _v2_projection_required("Actor is outside current branch access")
+    return actor_id
+
+
+def _v2_financial_ready(insp, domain="sales_document"):
+    required = {
+        "ops_documents": {
+            "document_id",
+            "tenant_id",
+            "branch_id",
+            "doc_type",
+            "doc_number",
+            "request_key",
+            "doc_status",
+            "customer_id",
+            "subtotal_amount",
+            "item_discount_amount",
+            "bill_discount_amount",
+            "tax_amount",
+            "grand_total_amount",
+            "document_at",
+            "posted_at",
+            "record_version",
+            "resource_ref",
+            "client_created_ms",
+        },
+        "ops_document_items": {
+            "line_id",
+            "document_id",
+            "tenant_id",
+            "branch_id",
+            "line_number",
+            "product_id",
+            "product_name_snapshot",
+            "unit_symbol_snapshot",
+            "quantity",
+            "unit_price",
+            "line_subtotal",
+            "line_discount_amount",
+            "tax_rate_pct",
+            "line_tax_amount",
+            "line_total",
+        },
+        "fin_payments": {
+            "payment_id",
+            "document_id",
+            "tenant_id",
+            "branch_id",
+            "payment_request_key",
+            "direction",
+            "payment_method",
+            "payment_status",
+            "amount",
+            "payment_reference",
+            "payment_at",
+            "confirmed_at",
+            "drawer_session_ref",
+        },
+        "inv_stock_movements": {
+            "movement_id",
+            "document_id",
+            "document_line_id",
+            "tenant_id",
+            "branch_id",
+            "product_id",
+            "movement_type",
+            "quantity_change",
+            "client_note",
+        },
+        "inv_stock_balances": {
+            "tenant_id",
+            "branch_id",
+            "product_id",
+            "on_hand_qty",
+            "balance_version",
+        },
+    }
+    native = {
+        "ops_revision_audit": "tenant_id branch_id record_uid aggregate_kind aggregate_uid rev_no actor_uid device_ref operation_uid event_ms before_patch after_patch record_version modified_at_ms",
+        "crd_obligations": "tenant_id branch_id record_uid party_uid side source_kind source_uid principal_paise issue_ms due_ms original_due_ms currency state record_version modified_at_ms deleted_at_ms",
+        "crd_allocations": "tenant_id branch_id record_uid obligation_uid evidence_kind evidence_uid leg_no amount_paise direction effective_ms reversal_of approval_uid record_version modified_at_ms deleted_at_ms",
+        "mst_party_terms": "tenant_id branch_id record_uid party_uid side valid_from_ms terms_days limit_paise state tier preferred_contact_uid approval_uid record_version modified_at_ms deleted_at_ms",
+        "mst_customer_item_prices": "tenant_id branch_id record_uid party_uid item_uid unit_price_paise source_sale_uid actor_uid record_version modified_at_ms deleted_at_ms",
+    }
+    if domain == "cash_register":
+        native = {
+            "fin_cash_sessions": "tenant_id branch_id session_id drawer_code opened_by_user_id closed_by_user_id opening_amount counted_close_amount session_status opened_at closed_at",
+            "fin_cash_entries": "tenant_id branch_id cash_entry_id session_id entry_key entry_kind direction amount source_payment_id entered_by_user_id note entry_at replica_source_kind replica_source_uid replica_leg_no",
+        }
+    elif domain == "credit_obligation":
+        native.pop("mst_customer_item_prices")
+        native["fin_standalone_settlements"] = (
+            "tenant_id branch_id record_uid source_kind source_uid leg_no party_uid user_uid method direction amount_paise state reference_code confirmed_ms record_version modified_at_ms deleted_at_ms"
+        )
+    required.update({t: set(c.split()) for t, c in native.items()})
+    return all(_v2_table_has_columns(insp, t, c) for t, c in required.items())
+
+
+def _v2_financial_graph(body, domain):
+    graph = body.get("canonical_graph")
+    if (
+        not isinstance(graph, dict)
+        or graph.get("version") != 1
+        or not isinstance(graph.get("rows"), list)
+    ):
+        _v2_projection_required("Saved canonical financial graph is required")
+    if not 1 <= len(graph["rows"]) <= 512 or len(json.dumps(graph).encode()) > 512 * 1024:
+        _v2_projection_required("Financial graph exceeds the bounded contract")
+    allowed = {
+        "sales_document": {
+            "fin_cash_sessions",
+            "pos_sales",
+            "pos_sale_lines",
+            "fin_payments",
+            "inv_stock_movements",
+            "crd_obligations",
+            "crd_allocations",
+            "mst_party_terms",
+            "mst_customer_item_prices",
+            "ops_document_steps",
+            "ops_schedules",
+            "ops_work_items",
+            "fin_cash_entries",
+        },
+        "cash_register": {
+            "fin_cash_sessions",
+            "fin_cash_entries",
+            "fin_payments",
+            "ops_document_steps",
+            "ops_work_items",
+        },
+        "credit_obligation": {
+            "crd_obligations",
+            "crd_allocations",
+            "fin_standalone_settlements",
+            "ops_work_items",
+            "ops_document_steps",
+            "mst_party_terms",
+            "fin_payments",
+        },
+    }[domain]
+    seen = set()
+    result = []
+    for entry in graph["rows"]:
+        if not isinstance(entry, dict):
+            _v2_projection_required("Malformed graph entry")
+        table = entry.get("table")
+        uid = entry.get("uid_val")
+        row = entry.get("row")
+        if table not in allowed or entry.get("uid_col") != _V2_GRAPH_UIDS.get(table, "record_uid"):
+            _v2_projection_required("Unregistered financial source")
+        _v2_graph_uid(uid)
+        if not isinstance(row, dict) or row.get(entry["uid_col"]) != uid or (table, uid) in seen:
+            _v2_projection_required("Duplicate or mismatched financial source")
+        if any(
+            k in row
+            for k in (
+                "tenant_id",
+                "tenant_uid",
+                "branch_id",
+                "sale_id",
+                "item_id",
+                "payment_id",
+                "cash_session_id",
+            )
+        ):
+            _v2_projection_required("Financial sources require portable references")
+        if any(v is not None and type(v) not in (str, int, bool) for v in row.values()):
+            _v2_projection_required("Unsupported financial source value")
+        if type(entry.get("deleted")) is not bool or entry["deleted"] != (
+            row.get("deleted_at_ms") is not None
+        ):
+            _v2_projection_required("Invalid financial tombstone")
+        if row.get("deleted_at_ms") is not None:
+            _v2_graph_stamp(row["deleted_at_ms"])
+            if table in (
+                "pos_sales",
+                "fin_payments",
+                "inv_stock_movements",
+                "fin_cash_sessions",
+                "fin_cash_entries",
+                "crd_obligations",
+                "crd_allocations",
+                "fin_standalone_settlements",
+            ):
+                _v2_projection_required("Financial facts require compensating transactions")
+        seen.add((table, uid))
+        result.append(dict(entry))
+    return sorted(result, key=lambda e: _V2_GRAPH_ORDER[e["table"]])
+
+
+def _v2_validate_sale_graph(db, scope, entries, decisions):
+    sales = {e["uid_val"]: e["row"] for e in entries if e["table"] == "pos_sales"}
+    for uid, sale in sales.items():
+        if (
+            sale.get("status") not in ("DRAFT", "POSTED", "VOID")
+            or sale.get("deleted_at_ms") is not None
+        ):
+            _v2_projection_required("Posted sales require compensating transactions")
+        lines = [
+            e["row"]
+            for e in entries
+            if e["table"] == "pos_sale_lines"
+            and e["row"].get("sale_uid") == uid
+            and not e["row"].get("deleted_at_ms")
+        ]
+        if not lines:
+            _v2_projection_required("Complete saved sale lines required")
+        totals = [0, 0, 0, 0]
+        line_nos = set()
+        for line in lines:
+            qty = _v2_graph_int(line, "qty_milli", minimum=1)
+            price = _v2_graph_int(line, "unit_price_paise")
+            discount = _v2_graph_int(line, "discount_paise")
+            tax = _v2_graph_int(line, "tax_paise")
+            base = (qty * price + 500) // 1000
+            total = _v2_graph_int(line, "line_total_paise")
+            n = _v2_graph_int(line, "line_no", minimum=1)
+            if n in line_nos or discount > base or total != base - discount + tax:
+                _v2_projection_required("Sale line totals do not reconcile")
+            line_nos.add(n)
+            for i, v in enumerate((base, discount, tax, total)):
+                totals[i] += v
+            product = _v2_graph_host(
+                db, scope, "inv_product", line.get("item_uid"), "mst_products", "product_id"
+            )
+            movements = [
+                e["row"]
+                for e in entries
+                if e["table"] == "inv_stock_movements"
+                and e["row"].get("sale_line_uid") == line["sale_line_uid"]
+            ]
+            if sale["status"] == "POSTED" and product.get("track_stock"):
+                if (
+                    len(movements) != 1
+                    or movements[0].get("qty_delta_milli") != -qty
+                    or movements[0].get("item_uid") != line["item_uid"]
+                ):
+                    _v2_projection_required("Sale stock legs must exactly match saved lines")
+            elif movements:
+                _v2_projection_required("Unexpected sale stock leg")
+        if totals != [
+            _v2_graph_int(sale, k)
+            for k in ("sub_total_paise", "discount_paise", "tax_paise", "total_paise")
+        ]:
+            _v2_projection_required("Sale header totals do not reconcile")
+        payments = [
+            e["row"]
+            for e in entries
+            if e["table"] == "fin_payments"
+            and e["row"].get("sale_uid") == uid
+            and e["row"].get("payment_status") != "CANCELLED"
+        ]
+        paid = sum(_v2_graph_int(r, "amount_paise", minimum=1) for r in payments)
+        if paid > totals[3] or (sale["status"] != "POSTED" and payments):
+            _v2_projection_required("Payments do not reconcile to the posted sale")
+        if sale.get("customer_uid") is not None:
+            _v2_graph_host(
+                db, scope, "customer", sale["customer_uid"], "mst_customers", "customer_id"
+            )
+        if sale["status"] == "POSTED" and paid < totals[3]:
+            obligations = [
+                e["row"]
+                for e in entries
+                if e["table"] == "crd_obligations" and e["row"].get("source_uid") == uid
+            ]
+            if (
+                not sale.get("customer_uid")
+                or len(obligations) != 1
+                or obligations[0].get("principal_paise") != totals[3]
+            ):
+                _v2_projection_required("Unpaid sale requires its complete receivable")
+
+
+def _v2_graph_mapped_values(db, scope, table, row):
+    money = _v2_paise_to_decimal_str
+    stamp = _v2_graph_stamp
+    if table == "pos_sales":
+        customer = (
+            None
+            if row.get("customer_uid") is None
+            else _v2_graph_host(
+                db, scope, "customer", row["customer_uid"], "mst_customers", "customer_id"
+            )["customer_id"]
+        )
+        return (
+            "ops_documents",
+            "document_id",
+            dict(
+                doc_type="sale",
+                doc_number=row["sale_no"],
+                request_key=_v2_financial_key("sale", row["sale_uid"]),
+                doc_status={"DRAFT": "draft", "POSTED": "posted", "VOID": "cancelled"}[
+                    row["status"]
+                ],
+                customer_id=customer,
+                resource_ref=row.get("resource_uid"),
+                subtotal_amount=money(row["sub_total_paise"]),
+                item_discount_amount=money(row["discount_paise"]),
+                bill_discount_amount="0.00",
+                tax_amount=money(row["tax_paise"]),
+                grand_total_amount=money(row["total_paise"]),
+                document_at=stamp(row["created_at_ms"]),
+                posted_at=stamp(row.get("posted_at_ms")),
+                client_created_ms=row["created_at_ms"],
+            ),
+        )
+    if table == "pos_sale_lines":
+        if row.get("deleted_at_ms") is not None and "deleted_at_ms" not in _v2_table_cols(
+            db, "ops_document_items"
+        ):
+            _v2_projection_required("DEV document item soft-deletion migration required")
+        sale = _v2_graph_host(
+            db, scope, "row:pos_sales", row["sale_uid"], "ops_documents", "document_id"
+        )
+        product = _v2_graph_host(
+            db, scope, "inv_product", row["item_uid"], "mst_products", "product_id"
+        )
+        return (
+            "ops_document_items",
+            "line_id",
+            dict(
+                return_condition="not_applicable",
+                document_id=sale["document_id"],
+                line_number=row["line_no"],
+                product_id=product["product_id"],
+                product_name_snapshot=row["item_name_snapshot"],
+                unit_symbol_snapshot=row["unit_code_snapshot"],
+                quantity=_v2_milli_to_decimal_str(row["qty_milli"]),
+                unit_price=money(row["unit_price_paise"]),
+                line_subtotal=money((row["qty_milli"] * row["unit_price_paise"] + 500) // 1000),
+                line_discount_amount=money(row["discount_paise"]),
+                tax_rate_pct=_v2_milli_to_decimal_str(row.get("tax_rate_milli_pct") or 0),
+                line_tax_amount=money(row["tax_paise"]),
+                line_total=money(row["line_total_paise"]),
+                **(
+                    {"deleted_at_ms": row.get("deleted_at_ms")}
+                    if "deleted_at_ms" in _v2_table_cols(db, "ops_document_items")
+                    else {}
+                ),
+            ),
+        )
+    if table == "fin_payments":
+        if any(row.get(k) is not None for k in ("purchase_uid", "return_uid", "expense_uid")):
+            _v2_projection_required("Source-owned non-sale payment mapping required")
+        sale = _v2_graph_host(
+            db, scope, "row:pos_sales", row["sale_uid"], "ops_documents", "document_id"
+        )
+        if (
+            row.get("direction") != "IN"
+            or row.get("method") not in ("CASH", "UPI", "CARD", "BANK", "OTHER")
+            or row.get("payment_status") not in ("PENDING", "CONFIRMED", "CANCELLED")
+        ):
+            _v2_projection_required("Invalid sale payment state")
+        _v2_graph_int(row, "amount_paise", minimum=1)
+        if row.get("cash_session_uid") is not None:
+            drawer = _v2_graph_host(
+                db,
+                scope,
+                "row:fin_cash_sessions",
+                row["cash_session_uid"],
+                "fin_cash_sessions",
+                "session_id",
+            )
+            if row.get("method") != "CASH":
+                _v2_projection_required("Only cash payments can reference a drawer")
+            if drawer["session_status"] != "open" and row[
+                "occurred_at_ms"
+            ] > _v2_financial_stamp_ms(drawer["closed_at"], None):
+                _v2_projection_required("Cash payment occurred after the canonical drawer closed")
+        return (
+            "fin_payments",
+            "payment_id",
+            dict(
+                document_id=sale["document_id"],
+                payment_request_key=_v2_financial_key("pay", row["payment_uid"]),
+                direction="in",
+                payment_method=row["method"].lower(),
+                payment_status={
+                    "PENDING": "pending",
+                    "CONFIRMED": "confirmed",
+                    "CANCELLED": "void",
+                }[row["payment_status"]],
+                amount=money(row["amount_paise"]),
+                payment_reference=row.get("reference_code"),
+                drawer_session_ref=row.get("cash_session_uid"),
+                payment_at=stamp(row["occurred_at_ms"]),
+                confirmed_at=(
+                    stamp(row["occurred_at_ms"]) if row["payment_status"] == "CONFIRMED" else None
+                ),
+            ),
+        )
+    if table == "inv_stock_movements":
+        if (
+            row.get("reason") != "SALE"
+            or row.get("purchase_line_uid") is not None
+            or row.get("return_line_uid") is not None
+            or type(row.get("qty_delta_milli")) is not int
+            or row["qty_delta_milli"] >= 0
+        ):
+            _v2_projection_required("Invalid sale stock movement")
+        line = _v2_graph_host(
+            db, scope, "row:pos_sale_lines", row["sale_line_uid"], "ops_document_items", "line_id"
+        )
+        product = _v2_graph_host(
+            db, scope, "inv_product", row["item_uid"], "mst_products", "product_id"
+        )
+        if line["product_id"] != product["product_id"]:
+            _v2_projection_required("Stock product does not match sale line")
+        return (
+            "inv_stock_movements",
+            "movement_id",
+            dict(
+                document_id=line["document_id"],
+                document_line_id=line["line_id"],
+                product_id=product["product_id"],
+                movement_type="sale_out",
+                quantity_change=_v2_milli_to_decimal_str(row["qty_delta_milli"]),
+                client_note=row.get("notes"),
+            ),
+        )
+    if table == "fin_cash_sessions":
+        opened = _v2_graph_actor(db, scope, row["opened_by_user_uid"])
+        closed = (
+            None
+            if row.get("closed_by_user_uid") is None
+            else _v2_graph_actor(db, scope, row["closed_by_user_uid"])
+        )
+        if row.get("status") not in ("OPEN", "CLOSED"):
+            _v2_projection_required("Unsupported cash session state")
+        return (
+            table,
+            "session_id",
+            dict(
+                drawer_code=row.get("drawer_code") or "v2-" + row["cash_session_uid"][:36],
+                opened_by_user_id=opened,
+                closed_by_user_id=closed,
+                opening_amount=money(_v2_graph_int(row, "opening_paise")),
+                counted_close_amount=(
+                    None if row.get("closing_paise") is None else money(row["closing_paise"])
+                ),
+                session_status=row["status"].lower(),
+                opened_at=stamp(row["opened_at_ms"]),
+                closed_at=stamp(row.get("closed_at_ms")),
+            ),
+        )
+    if table == "fin_cash_entries":
+        session = _v2_graph_host(
+            db,
+            scope,
+            "row:fin_cash_sessions",
+            row["session_uid"],
+            "fin_cash_sessions",
+            "session_id",
+        )
+        actor = _v2_graph_actor(db, scope, row["actor_uid"])
+        amount = _v2_graph_int(row, "amount_paise", minimum=1)
+        if row.get("direction") not in ("IN", "OUT"):
+            _v2_projection_required("Invalid cash direction")
+        pay = None
+        if row["source_kind"] == "PAYMENT":
+            pay = _v2_graph_host(
+                db, scope, "row:fin_payments", row["source_uid"], "fin_payments", "payment_id"
+            )["payment_id"]
+        return (
+            table,
+            "cash_entry_id",
+            dict(
+                session_id=session["session_id"],
+                entry_key=_v2_financial_key("cash", row["record_uid"]),
+                entry_kind="payment" if pay else "manual_" + row["direction"].lower(),
+                direction=row["direction"].lower(),
+                amount=money(amount),
+                source_payment_id=pay,
+                entered_by_user_id=actor,
+                note=row.get("note"),
+                entry_at=stamp(row["event_ms"]),
+                replica_source_kind=row["source_kind"],
+                replica_source_uid=row["source_uid"],
+                replica_leg_no=row["leg_no"],
+            ),
+        )
+    if table in _V2_GRAPH_NATIVE:
+        _v2_financial_native_validate(db, scope, table, row)
+        columns = _v2_table_cols(db, table)
+        if not columns:
+            _v2_projection_required("Required canonical table missing: " + table)
+        values = {k: v for k, v in row.items() if k not in _V2_GRAPH_METADATA or k in columns}
+        if any(k not in columns for k in values):
+            _v2_projection_required("Canonical column missing for " + table)
+        if "party_uid" in row and row["party_uid"] is not None:
+            _v2_graph_host(db, scope, "customer", row["party_uid"], "mst_customers", "customer_id")
+        if table == "mst_customer_item_prices":
+            _v2_graph_host(db, scope, "inv_product", row["item_uid"], "mst_products", "product_id")
+            sale = _v2_graph_host(
+                db, scope, "row:pos_sales", row["source_sale_uid"], "ops_documents", "document_id"
+            )
+            if sale["doc_status"] != "posted":
+                _v2_projection_required("Customer price requires posted sale evidence")
+            _v2_graph_actor(db, scope, row["actor_uid"])
+            _v2_graph_int(row, "unit_price_paise", minimum=1)
+            expected = (
+                "cprice:"
+                + hashlib.sha256(
+                    json.dumps(
+                        [str(scope["tid"]), str(scope["bid"]), row["party_uid"], row["item_uid"]],
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest()
+            )
+            if row["record_uid"] != expected:
+                _v2_projection_required("Customer price identity does not match its scope")
+        return table, "record_uid", values
+    _v2_projection_required("Canonical writer is not registered for " + table)
+
+
+def _v2_financial_key(kind, uid):
+    return "v2-" + kind + ":" + hashlib.sha256(uid.encode()).hexdigest()
+
+
+def _v2_financial_permission(decisions, key):
+    decision = (decisions or {}).get(key)
+    if decision is None or not decision.allowed:
+        raise ApiError(
+            403, "FEATURE_DENIED", "Financial action is outside current write permissions"
+        )
+
+
+def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key):
+    _v2_financial_permission(decisions, function_key)
+    role = db.execute(
+        text(
+            "SELECT role_code FROM org_user_branches WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid AND status='active'"
+        ),
+        scope,
+    ).scalar_one()
+    supervisor = role in ("owner", "manager")
+    rows = {e["table"] + ":" + e["uid_val"]: e["row"] for e in entries}
+    if not any(
+        e["uid_val"] == uid
+        or any(e["row"].get(k) == uid for k in ("source_uid", "session_uid", "obligation_uid"))
+        for e in entries
+    ):
+        _v2_projection_required("Command root is missing from its saved graph")
+    if domain == "sales_document":
+        writable = {
+            "sales.billing.post_bill",
+            "sales.hold.resume_held_bill",
+            "sales.payments.record_cash_collection",
+            "sales.payments.record_pending_non_cash",
+            "sales.payments.verify_external_payment",
+            "sales.quotation.create_quotation",
+            "sales.quotation.convert_proforma_to_invoice",
+            "sales.hold.create_recurring_schedule",
+            "sales.import.reconcile_imported_payments",
+            "sales.import.confirm_local_history_import",
+        }
+        if function_key not in writable:
+            _v2_projection_required("Sales read permission is not write authority")
+        for entry in entries:
+            table = entry["table"]
+            row = entry["row"]
+            if table == "fin_cash_sessions":
+                actual = _v2_graph_host(
+                    db,
+                    scope,
+                    "row:fin_cash_sessions",
+                    entry["uid_val"],
+                    "fin_cash_sessions",
+                    "session_id",
+                )
+                if (
+                    _v2_decimal_to_paise(actual["opening_amount"]) != row.get("opening_paise")
+                    or actual["session_status"].upper() != row.get("status")
+                    or actual["opened_by_user_id"] != int(row["opened_by_user_uid"])
+                ):
+                    _v2_projection_required("Sales cash context cannot modify register custody")
+            if table == "pos_sales":
+                identity = _v2_get_identity(db, scope["bid"], "row:pos_sales", entry["uid_val"])
+                if not identity or function_key == "sales.billing.post_bill":
+                    _v2_financial_permission(
+                        decisions,
+                        (
+                            "sales.billing.post_bill"
+                            if row["status"] == "POSTED"
+                            else "sales.hold.resume_held_bill"
+                        ),
+                    )
+                if row.get("discount_paise", 0) > 0:
+                    _v2_financial_permission(decisions, "sales.billing.apply_bill_discount")
+            if (
+                table == "fin_payments"
+                and row.get("method") == "CASH"
+                and function_key == "sales.billing.post_bill"
+            ):
+                _v2_financial_permission(decisions, "sales.billing.checkout_cash")
+            if table == "mst_party_terms" and any(
+                row.get(k) for k in ("limit_paise", "terms_days", "approval_uid")
+            ):
+                _v2_projection_required("Sales cannot change customer credit policy")
+            if table == "crd_obligations" and not _v2_get_identity(
+                db, scope["bid"], "row:crd_obligations", entry["uid_val"]
+            ):
+                _v2_financial_permission(decisions, "sales.billing.create_credit_bill")
+            if (
+                table in ("pos_sale_lines", "fin_payments")
+                and "pos_sales:" + str(row.get("sale_uid")) not in rows
+            ):
+                _v2_projection_required("Sale child must include its complete owning sale")
+            if (
+                table == "inv_stock_movements"
+                and "pos_sale_lines:" + str(row.get("sale_line_uid")) not in rows
+            ):
+                _v2_projection_required("Stock leg is not owned by the saved sale graph")
+    else:
+        if not function_key.startswith("cash." if domain == "cash_register" else "credit."):
+            _v2_projection_required("Financial action belongs to another domain")
+        # Read-only catalog keys cannot submit row graphs.
+        if any(
+            part in function_key.split(".")
+            for part in (
+                "overview",
+                "audit",
+                "accounts",
+                "supplier_dues",
+                "due_management",
+                "follow_up",
+            )
+        ):
+            write_suffixes = {
+                "customer_credit_limit",
+                "supplier_credit_limit",
+                "credit_limit_change_request",
+                "payment_claim_status",
+                "due_date_extension_request",
+                "customer_due_reminder",
+                "supplier_due_reminder",
+                "record_payment_promise",
+                "dispute_customer_due",
+                "automatic_reminders",
+            }
+            if function_key.rsplit(".", 1)[-1] not in write_suffixes:
+                _v2_projection_required("Read permission is not financial write authority")
+        for entry in entries:
+            table = entry["table"]
+            row = entry["row"]
+            if domain == "cash_register":
+                if table == "fin_cash_sessions":
+                    if row.get("status") == "OPEN":
+                        _v2_financial_permission(decisions, "cash.register.open_register")
+                        if not _v2_actor_matches(scope, row.get("opened_by_user_uid")):
+                            _v2_projection_required("Cash opener must match submitting actor")
+                    elif function_key not in (
+                        "cash.reconciliation.variance_approval",
+                        "cash.reconciliation.end_of_day_cash_close",
+                        "cash.register.close_register",
+                        "cash.reconciliation.blind_cash_closing",
+                    ) or not _v2_actor_matches(scope, row.get("closed_by_user_uid")):
+                        _v2_projection_required("Cash close requires current supervisor approval")
+                if table == "fin_cash_entries":
+                    source_keys = {
+                        "MANUAL": "manual_cash_in",
+                        "PETTY_CASH": "petty_cash_payout",
+                        "SALE_COLLECTION": "record_sale_collection",
+                        "SUPPLIER_PAYMENT": "make_supplier_payment",
+                        "EXPENSE_PAYMENT": "record_expense_cash_payment",
+                        "SALARY_PAYMENT": "record_salary_cash_payment",
+                        "REFUND_PAYOUT": "record_refund_cash_payout",
+                        "CUSTOMER_ADVANCE": "record_customer_advance",
+                        "CASH_TRANSFER": "@transfer",
+                        "BANK_DEPOSIT": "@transfer",
+                        "INTERBRANCH_CASH": "@transfer",
+                    }
+                    suffix = source_keys.get(row.get("source_kind"))
+                    if suffix is None or function_key != (
+                        "cash.transfers.transfer_approval"
+                        if suffix == "@transfer"
+                        else "cash.payments." + suffix
+                    ):
+                        _v2_projection_required("Cash source requires its exact action permission")
+                    if (
+                        row.get("source_kind") in ("SUPPLIER_PAYMENT", "SALARY_PAYMENT")
+                        or (row.get("source_kind") == "MANUAL" and row.get("direction") == "OUT")
+                        or suffix == "@transfer"
+                    ):
+                        if not supervisor:
+                            _v2_projection_required("Cash payout requires supervisor authority")
+                if table == "fin_cash_entries" and not _v2_actor_matches(scope, row.get("actor_uid")):
+                    _v2_projection_required("Cash entry actor must match the submitting actor")
+                if table == "fin_payments":
+                    _v2_projection_required("Payments must use their owning sales command")
+            if table == "mst_party_terms":
+                _v2_financial_permission(
+                    decisions,
+                    (
+                        "credit.accounts.customer_credit_limit"
+                        if row.get("side") == "CUSTOMER"
+                        else "credit.supplier_dues.supplier_credit_limit"
+                    ),
+                )
+    for entry in entries:
+        table = entry["table"]
+        row = entry["row"]
+        if table in _V2_GRAPH_NATIVE or table == "fin_cash_entries":
+            _v2_graph_int(row, "record_version", minimum=1)
+            _v2_graph_stamp(row.get("modified_at_ms"))
+        for key, value in row.items():
+            if key.endswith("_uid") and value is not None:
+                _v2_graph_uid(value)
+        if table == "ops_work_items":
+            allowed = {
+                "cash_register": {"CASH_SESSION"},
+                "credit_obligation": {
+                    "CREDIT_COLLECTION",
+                    "CREDIT_LIMIT_CHANGE",
+                    "CREDIT_WRITE_OFF",
+                    "DUE_DATE_EXTENSION",
+                },
+            }.get(domain, set())
+            if row.get("source_kind") not in allowed:
+                _v2_projection_required("Work item source is outside command domain")
+            work_keys = {
+                "CASH_SESSION": {
+                    "cash.register.close_register",
+                    "cash.reconciliation.variance_approval",
+                    "cash.reconciliation.end_of_day_cash_close",
+                    "cash.reconciliation.blind_cash_closing",
+                },
+                "CREDIT_COLLECTION": {"credit.collections.record_customer_collection"},
+                "CREDIT_LIMIT_CHANGE": {"credit.accounts.credit_limit_change_request"},
+                "CREDIT_WRITE_OFF": {"credit.settlements.approve_write_off"},
+                "DUE_DATE_EXTENSION": {"credit.due_management.due_date_extension_request"},
+            }
+            if function_key not in work_keys.get(row.get("source_kind"), set()):
+                _v2_projection_required("Work item requires its source action permission")
+            for key in ("requested_by", "decided_by"):
+                if row.get(key) is not None:
+                    actor = row[key]
+                    if (
+                        key == "decided_by"
+                        and isinstance(actor, str)
+                        and actor.endswith(":owner_override")
+                        and _v2_actor_matches(scope, actor, allow_owner_override=True)
+                        and role == "owner"
+                    ):
+                        actor = str(scope["uid"])
+                    _v2_graph_actor(db, scope, actor)
+            if row.get("state") in ("APPROVED", "REJECTED") and (
+                not supervisor
+                or not _v2_actor_matches(
+                    scope, row.get("decided_by"), allow_owner_override=(role == "owner")
+                )
+            ):
+                _v2_projection_required("Approval actor must match submitting actor")
+        if table == "ops_document_steps":
+            steps = {
+                "cash_register": {
+                    "CASH_DRAWER",
+                    "CASH_DRAWER_ASSIGN",
+                    "CASH_TRANSFER",
+                    "BANK_DEPOSIT",
+                    "INTERBRANCH_CASH",
+                    "SHIFT_HANDOVER",
+                    "EMERGENCY_REASSIGN",
+                },
+                "credit_obligation": {
+                    "CRD_CREDIT_LIMIT",
+                    "CRD_SUPPLIER_CLAIM",
+                    "CRD_REMINDER",
+                    "CRD_PROMISE",
+                    "CRD_DISPUTE",
+                    "CRD_AUTO_REMINDER",
+                },
+                "sales_document": {
+                    "QUOTATION",
+                    "PROFORMA",
+                    "PAYMENT_RECONCILIATION",
+                    "SALE_HISTORY_IMPORT",
+                },
+            }
+            if row.get("step_kind") not in steps.get(domain, set()):
+                _v2_projection_required("Operational step is outside command domain")
+            step_keys = {
+                "CASH_DRAWER": {"cash.register.open_register", "cash.register.multiple_drawers"},
+                "CASH_DRAWER_ASSIGN": {"cash.register.assign_cashier"},
+                "CASH_TRANSFER": {
+                    "cash.transfers.drawer_to_manager",
+                    "cash.transfers.transfer_approval",
+                },
+                "BANK_DEPOSIT": {
+                    "cash.transfers.bank_deposit_request",
+                    "cash.transfers.transfer_approval",
+                    "cash.transfers.bank_settlement_verification",
+                },
+                "INTERBRANCH_CASH": {
+                    "cash.transfers.interbranch_cash_handoff",
+                    "cash.transfers.transfer_approval",
+                },
+                "SHIFT_HANDOVER": {"cash.shifts.open", "cash.shifts.handover_receiver_acceptance"},
+                "EMERGENCY_REASSIGN": {"cash.shifts.emergency_reassignment"},
+                "CRD_CREDIT_LIMIT": {
+                    "credit.accounts.customer_credit_limit",
+                    "credit.supplier_dues.supplier_credit_limit",
+                    "credit.accounts.credit_limit_change_request",
+                },
+                "CRD_SUPPLIER_CLAIM": {
+                    "credit.supplier_dues.payment_claim_status",
+                    "credit.settlements.supplier_owner_payment_acceptance",
+                },
+                "CRD_REMINDER": {
+                    "credit.follow_up.customer_due_reminder",
+                    "credit.follow_up.supplier_due_reminder",
+                },
+                "CRD_PROMISE": {"credit.follow_up.record_payment_promise"},
+                "CRD_DISPUTE": {"credit.follow_up.dispute_customer_due"},
+                "CRD_AUTO_REMINDER": {"credit.follow_up.automatic_reminders"},
+                "QUOTATION": {
+                    "sales.quotation.create_quotation",
+                    "sales.quotation.convert_proforma_to_invoice",
+                },
+                "PROFORMA": {
+                    "sales.quotation.create_quotation",
+                    "sales.quotation.convert_proforma_to_invoice",
+                },
+                "PAYMENT_RECONCILIATION": {"sales.import.reconcile_imported_payments"},
+                "SALE_HISTORY_IMPORT": {"sales.import.confirm_local_history_import"},
+            }
+            if function_key not in step_keys.get(row.get("step_kind"), set()):
+                _v2_projection_required("Operational step requires its source action permission")
+            if row.get("staff_uid") is not None:
+                _v2_graph_actor(db, scope, row["staff_uid"])
+        if table in ("crd_allocations", "fin_standalone_settlements", "fin_cash_entries"):
+            _v2_graph_int(row, "amount_paise", minimum=1)
+            _v2_graph_int(row, "leg_no", minimum=1)
+
+
+def _v2_financial_native_validate(db, scope, table, row):
+    if table == "mst_party_terms":
+        if row.get("side") != "CUSTOMER":
+            _v2_projection_required("Canonical supplier identity mapping required")
+        if row.get("terms_days") is not None:
+            _v2_graph_int(row, "terms_days")
+        if row.get("limit_paise") is not None:
+            _v2_graph_int(row, "limit_paise")
+    if table == "crd_obligations":
+        if row.get("side") != "RECEIVABLE" or row.get("source_kind") != "SALE":
+            _v2_projection_required("Credit obligation requires its canonical source writer")
+        sale = _v2_graph_host(
+            db, scope, "row:pos_sales", row["source_uid"], "ops_documents", "document_id"
+        )
+        customer = _v2_graph_host(
+            db, scope, "customer", row["party_uid"], "mst_customers", "customer_id"
+        )
+        if (
+            sale["doc_status"] != "posted"
+            or sale["customer_id"] != customer["customer_id"]
+            or _v2_graph_int(row, "principal_paise", minimum=1)
+            != _v2_decimal_to_paise(sale["grand_total_amount"])
+            or row.get("currency") != "INR"
+        ):
+            _v2_projection_required("Receivable does not match the posted customer invoice")
+    if table == "fin_standalone_settlements":
+        obligation = _v2_graph_host(
+            db, scope, "row:crd_obligations", row["source_uid"], "crd_obligations", "record_uid"
+        )
+        if (
+            row.get("source_kind") != "CUSTOMER_COLLECTION"
+            or row.get("party_uid") != obligation["party_uid"]
+            or row.get("state") != "CONFIRMED"
+            or row.get("direction") != "IN"
+            or row.get("method") not in ("CASH", "UPI", "CARD", "BANK")
+        ):
+            _v2_projection_required("Settlement requires confirmed same-party receivable evidence")
+    if table == "crd_allocations":
+        obligation = _v2_graph_host(
+            db, scope, "row:crd_obligations", row["obligation_uid"], "crd_obligations", "record_uid"
+        )
+        if row.get("direction") != "APPLY" or row.get("reversal_of") is not None:
+            _v2_projection_required(
+                "Allocation reversal requires its canonical compensating source"
+            )
+        if row.get("evidence_kind") == "PAYMENT":
+            payment = _v2_graph_host(
+                db, scope, "row:fin_payments", row["evidence_uid"], "fin_payments", "payment_id"
+            )
+            sale = (
+                db.execute(
+                    text(
+                        "SELECT * FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:id"
+                    ),
+                    {**scope, "id": payment["document_id"]},
+                )
+                .mappings()
+                .first()
+            )
+            customer = _v2_graph_host(
+                db, scope, "customer", obligation["party_uid"], "mst_customers", "customer_id"
+            )
+            if (
+                not sale
+                or sale["doc_status"] != "posted"
+                or sale["customer_id"] != customer["customer_id"]
+                or payment["payment_status"] != "confirmed"
+                or payment["direction"] != "in"
+            ):
+                _v2_projection_required("Allocation requires confirmed same-party payment evidence")
+        elif row.get("evidence_kind") == "SETTLEMENT":
+            settlement = _v2_graph_host(
+                db,
+                scope,
+                "row:fin_standalone_settlements",
+                row["evidence_uid"],
+                "fin_standalone_settlements",
+                "record_uid",
+            )
+            if (
+                settlement["source_uid"] != row["obligation_uid"]
+                or settlement["state"] != "CONFIRMED"
+            ):
+                _v2_projection_required("Allocation settlement evidence does not match receivable")
+        else:
+            _v2_projection_required(
+                "Allocation evidence needs a canonical source; reference text is not evidence"
+            )
+    if row.get("approval_uid") is not None:
+        approval = _v2_graph_host(
+            db, scope, "row:ops_work_items", row["approval_uid"], "ops_work_items", "record_uid"
+        )
+        if approval["state"] != "APPROVED":
+            _v2_projection_required("Financial approval is not approved")
+
+
+def _v2_cash_balance(db, scope, session_uid, drawer):
+    cash = (
+        db.execute(
+            text(
+                "SELECT amount,direction FROM fin_cash_entries WHERE tenant_id=:tid AND branch_id=:bid AND session_id=:sid"
+            ),
+            {**scope, "sid": drawer["session_id"]},
+        )
+        .mappings()
+        .all()
+    )
+    unrepresented = (
+        db.execute(
+            text(
+                "SELECT p.amount,p.direction FROM fin_payments p WHERE p.tenant_id=:tid AND p.branch_id=:bid AND p.drawer_session_ref=:ref AND p.payment_method='cash' AND p.payment_status='confirmed' AND NOT EXISTS(SELECT 1 FROM fin_cash_entries e WHERE e.tenant_id=p.tenant_id AND e.branch_id=p.branch_id AND e.source_payment_id=p.payment_id)"
+            ),
+            {**scope, "ref": session_uid},
+        )
+        .mappings()
+        .all()
+    )
+    return _v2_decimal_to_paise(drawer["opening_amount"]) + sum(
+        _v2_decimal_to_paise(r["amount"]) * (1 if r["direction"] == "in" else -1)
+        for r in cash + unrepresented
+    )
+
+
+def _v2_validate_financial_ledgers(db, scope, entries):
+    # Validate against all canonical rows, including payments made concurrently
+    # by another device; checking only this submitted image is insufficient.
+    for entry in entries:
+        table = entry["table"]
+        row = entry["row"]
+        if table == "pos_sales":
+            sale = _v2_graph_host(
+                db, scope, "row:pos_sales", row["sale_uid"], "ops_documents", "document_id"
+            )
+            deleted_filter = (
+                " AND deleted_at_ms IS NULL"
+                if "deleted_at_ms" in _v2_table_cols(db, "ops_document_items")
+                else ""
+            )
+            lines = (
+                db.execute(
+                    text(
+                        "SELECT line_subtotal,line_discount_amount,line_tax_amount,line_total FROM ops_document_items WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:id"
+                        + deleted_filter
+                    ),
+                    {**scope, "id": sale["document_id"]},
+                )
+                .mappings()
+                .all()
+            )
+            if [
+                sum(_v2_decimal_to_paise(line[k]) for line in lines)
+                for k in ("line_subtotal", "line_discount_amount", "line_tax_amount", "line_total")
+            ] != [
+                _v2_decimal_to_paise(sale[k])
+                for k in (
+                    "subtotal_amount",
+                    "item_discount_amount",
+                    "tax_amount",
+                    "grand_total_amount",
+                )
+            ]:
+                _v2_projection_required("Canonical invoice lines do not reconcile to header")
+            payments = db.execute(
+                text(
+                    "SELECT amount FROM fin_payments WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:id AND payment_status IN ('confirmed','pending')"
+                ),
+                {**scope, "id": sale["document_id"]},
+            ).scalars()
+            if sum(_v2_decimal_to_paise(v) for v in payments) > _v2_decimal_to_paise(
+                sale["grand_total_amount"]
+            ):
+                _v2_projection_required("Canonical payments exceed invoice value")
+        if table == "fin_cash_sessions" and row.get("status") == "CLOSED":
+            drawer = _v2_graph_host(
+                db,
+                scope,
+                "row:fin_cash_sessions",
+                entry["uid_val"],
+                "fin_cash_sessions",
+                "session_id",
+            )
+            balance = _v2_cash_balance(db, scope, entry["uid_val"], drawer)
+            if _v2_decimal_to_paise(drawer["counted_close_amount"]) != balance:
+                approvals = (
+                    db.execute(
+                        text(
+                            "SELECT * FROM ops_work_items WHERE tenant_id=:tid AND branch_id=:bid AND source_kind='CASH_SESSION' AND source_uid=:source AND action_code='CLOSE_COUNT' AND state='APPROVED' AND deleted_at_ms IS NULL"
+                        ),
+                        {**scope, "source": entry["uid_val"]},
+                    )
+                    .mappings()
+                    .all()
+                )
+                if (
+                    len(approvals) != 1
+                    or approvals[0]["amount_paise"] != row.get("closing_paise")
+                    or json.loads(approvals[0]["reason"]).get("expected_paise") != balance
+                ):
+                    _v2_projection_required(
+                        "Cash close balance changed or requires reviewed variance"
+                    )
+        if table == "crd_allocations":
+            allocation_rows = (
+                db.execute(
+                    text(
+                        "SELECT * FROM crd_allocations WHERE tenant_id=:tid AND branch_id=:bid AND deleted_at_ms IS NULL AND (obligation_uid=:ob OR (evidence_kind=:kind AND evidence_uid=:ev))"
+                    ),
+                    {
+                        **scope,
+                        "ob": row["obligation_uid"],
+                        "kind": row["evidence_kind"],
+                        "ev": row["evidence_uid"],
+                    },
+                )
+                .mappings()
+                .all()
+            )
+            used = sum(
+                int(a["amount_paise"]) if a["direction"] == "APPLY" else -int(a["amount_paise"])
+                for a in allocation_rows
+                if a["evidence_kind"] == row["evidence_kind"]
+                and a["evidence_uid"] == row["evidence_uid"]
+            )
+            allocated = sum(
+                int(a["amount_paise"]) if a["direction"] == "APPLY" else -int(a["amount_paise"])
+                for a in allocation_rows
+                if a["obligation_uid"] == row["obligation_uid"]
+            )
+            obligation = _v2_graph_host(
+                db,
+                scope,
+                "row:crd_obligations",
+                row["obligation_uid"],
+                "crd_obligations",
+                "record_uid",
+            )
+            if row["evidence_kind"] == "PAYMENT":
+                evidence = _v2_graph_host(
+                    db, scope, "row:fin_payments", row["evidence_uid"], "fin_payments", "payment_id"
+                )
+                capacity = _v2_decimal_to_paise(evidence["amount"])
+            else:
+                evidence = _v2_graph_host(
+                    db,
+                    scope,
+                    "row:fin_standalone_settlements",
+                    row["evidence_uid"],
+                    "fin_standalone_settlements",
+                    "record_uid",
+                )
+                capacity = int(evidence["amount_paise"])
+            if not 0 <= used <= capacity or not 0 <= allocated <= int(
+                obligation["principal_paise"]
+            ):
+                _v2_projection_required(
+                    "Allocation exceeds canonical receipt or outstanding balance"
+                )
+        if table == "mst_customer_item_prices":
+            if row.get("deleted_at_ms") is not None:
+                continue
+            sale = _v2_graph_host(
+                db, scope, "row:pos_sales", row["source_sale_uid"], "ops_documents", "document_id"
+            )
+            customer = _v2_graph_host(
+                db, scope, "customer", row["party_uid"], "mst_customers", "customer_id"
+            )
+            product = _v2_graph_host(
+                db, scope, "inv_product", row["item_uid"], "mst_products", "product_id"
+            )
+            if sale["customer_id"] != customer["customer_id"]:
+                _v2_projection_required("Price evidence belongs to another customer")
+            source = next(
+                (
+                    e["row"]
+                    for e in entries
+                    if e["table"] == "pos_sale_lines"
+                    and e["row"].get("sale_uid") == row["source_sale_uid"]
+                    and e["row"].get("item_uid") == row["item_uid"]
+                    and e["row"].get("unit_price_paise") == row["unit_price_paise"]
+                    and e["row"].get("customer_price_override") == 1
+                    and e["row"].get("customer_price_version") == row["record_version"] - 1
+                    and e["row"].get("deleted_at_ms") is None
+                ),
+                None,
+            )
+            if source is None:
+                _v2_projection_required("Price version has no matching saved override line")
+
+
+def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
+    table = entry["table"]
+    row = entry["row"]
+    uid = entry["uid_val"]
+    kind = "row:" + table
+    host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
+    identity = _v2_get_identity(db, scope["bid"], kind, uid)
+    previous = None
+    if identity:
+        previous = _v2_graph_host(db, scope, kind, uid, host_table, idcol)
+    elif idcol == "record_uid":
+        previous = (
+            db.execute(
+                text(
+                    f"SELECT * FROM {host_table} WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:id"
+                ),
+                {**scope, "id": uid},
+            )
+            .mappings()
+            .first()
+        )
+    if previous is not None:
+        # Immutable posted facts cannot be changed by another root's graph.
+        immutable = set(values) - {
+            "record_version",
+            "modified_at_ms",
+            "deleted_at_ms",
+            "state",
+            "due_ms",
+            "original_due_ms",
+        }
+        if table == "pos_sales" and previous["doc_status"] == "draft":
+            immutable = {"doc_number", "request_key", "client_created_ms"}
+        if table == "pos_sale_lines":
+            if (
+                row.get("deleted_at_ms") is not None
+                and previous["document_id"] not in draft_documents
+                and previous.get("deleted_at_ms") is None
+            ):
+                _v2_projection_required("Posted line cannot be deleted")
+            parent = db.execute(
+                text(
+                    "SELECT doc_status FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:id"
+                ),
+                {**scope, "id": previous["document_id"]},
+            ).scalar_one()
+            if parent == "draft" or previous["document_id"] in draft_documents:
+                immutable = {"document_id", "line_number"}
+        if table == "fin_payments":
+            immutable -= {"payment_status", "payment_reference", "confirmed_at"}
+        if table == "fin_cash_sessions":
+            if previous["session_status"] == "closed":
+                immutable = set(values)
+            else:
+                immutable -= {
+                    "closed_by_user_id",
+                    "counted_close_amount",
+                    "session_status",
+                    "closed_at",
+                }
+        if table in (
+            "mst_customer_item_prices",
+            "mst_party_terms",
+            "ops_document_steps",
+            "ops_schedules",
+            "ops_work_items",
+        ):
+            immutable = {idcol}
+        if table == "mst_customer_item_prices":
+            immutable |= {"party_uid", "item_uid"}
+            if row.get("deleted_at_ms") is not None:
+                immutable |= {"unit_price_paise", "source_sale_uid", "actor_uid"}
+        from decimal import Decimal
+
+        def same(a, b):
+            if a is None or b is None:
+                return a is b
+            if isinstance(a, Decimal) or isinstance(b, Decimal):
+                return Decimal(str(a)) == Decimal(str(b))
+            if hasattr(a, "isoformat"):
+                a = a.isoformat(sep=" ")
+            if hasattr(b, "isoformat"):
+                b = b.isoformat(sep=" ")
+            if (
+                isinstance(a, str)
+                and isinstance(b, str)
+                and a.replace(".000000", "") == b.replace(".000000", "")
+            ):
+                return True
+            return str(a) == str(b)
+
+        if any(not same(previous.get(k), values[k]) for k in immutable):
+            _v2_projection_required("Canonical immutable source changed: " + table)
+        if (
+            table == "fin_payments"
+            and previous["payment_status"] != "pending"
+            and values["payment_status"] != previous["payment_status"]
+        ):
+            _v2_projection_required("Confirmed payment requires a compensating transaction")
+        if table in _V2_GRAPH_NATIVE:
+            old_version = int(previous.get("record_version") or 1)
+            new_version = int(values.get("record_version") or 1)
+            changed = any(
+                not same(previous.get(k), v)
+                for k, v in values.items()
+                if k not in ("modified_at_ms", "record_version")
+            )
+            if (changed and new_version != old_version + 1) or (
+                not changed and new_version < old_version
+            ):
+                _v2_projection_required("Canonical record version changed: " + table)
+        if values:
+            setters = ",".join(k + "=:" + k for k in values)
+            db.execute(
+                text(
+                    f"UPDATE {host_table} SET {setters} WHERE tenant_id=:tid AND branch_id=:bid AND {idcol}=:hostid"
+                ),
+                {**scope, **values, "hostid": previous[idcol]},
+            )
+        host = previous[idcol]
+    else:
+        if table == "fin_cash_entries":
+            drawer = _v2_graph_host(
+                db,
+                scope,
+                "row:fin_cash_sessions",
+                row["session_uid"],
+                "fin_cash_sessions",
+                "session_id",
+            )
+            if drawer["session_status"] != "open":
+                _v2_projection_required("New cash entry requires an open canonical drawer")
+            if row["direction"] == "OUT" and row["amount_paise"] > _v2_cash_balance(
+                db, scope, row["session_uid"], drawer
+            ):
+                _v2_projection_required("Cash payout exceeds canonical drawer balance")
+            if row["source_kind"] in ("CASH_TRANSFER", "BANK_DEPOSIT", "INTERBRANCH_CASH"):
+                transfer = _v2_graph_host(
+                    db,
+                    scope,
+                    "row:ops_document_steps",
+                    row["source_uid"],
+                    "ops_document_steps",
+                    "record_uid",
+                )
+                if (
+                    transfer["state"] != "APPROVED"
+                    or transfer["charge_paise"] != row["amount_paise"]
+                ):
+                    _v2_projection_required("Cash transfer has no matching approved source")
+        if (
+            entry.get("deleted") or row.get("deleted_at_ms") is not None
+        ) and table != "pos_sale_lines":
+            _v2_projection_required("Missing tombstoned financial source")
+        if table == "pos_sale_lines":
+            if values["document_id"] not in draft_documents:
+                _v2_projection_required("Cannot append lines to a posted invoice")
+        if table == "fin_cash_sessions":
+            if db.execute(
+                text(
+                    "SELECT session_id FROM fin_cash_sessions WHERE tenant_id=:tid AND branch_id=:bid AND session_status='open'"
+                ),
+                scope,
+            ).first():
+                _v2_projection_required("Another canonical cash register is already open")
+        if table == "mst_customer_item_prices" and not _v2_actor_matches(scope, row.get("actor_uid")):
+            _v2_projection_required("New customer price actor must match submitting actor")
+        if table == "pos_sales":
+            values["created_by_user_id"] = scope["uid"]
+            values["record_version"] = 1
+        values = {**values, "tenant_id": scope["tid"], "branch_id": scope["bid"]}
+        columns = ",".join(values)
+        params = ",".join(":" + k for k in values)
+        host = (
+            db.execute(
+                text(f"INSERT INTO {host_table} ({columns}) VALUES ({params})"), values
+            ).lastrowid
+            if idcol != "record_uid"
+            else None
+        )
+        if idcol == "record_uid":
+            db.execute(text(f"INSERT INTO {host_table} ({columns}) VALUES ({params})"), values)
+            host = uid
+        if table == "pos_sales":
+            draft_documents.add(int(host))
+        if table == "inv_stock_movements":
+            pid = values["product_id"]
+            current = db.execute(
+                text(
+                    "SELECT on_hand_qty FROM inv_stock_balances WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"
+                ),
+                {**scope, "pid": pid},
+            ).scalar()
+            after = _v2_decimal_to_milli(current or 0) + row["qty_delta_milli"]
+            if after < 0:
+                _v2_projection_required("Insufficient canonical stock; retained for reconciliation")
+            if current is None:
+                db.execute(
+                    text(
+                        "INSERT INTO inv_stock_balances(tenant_id,branch_id,product_id,on_hand_qty,balance_version) VALUES(:tid,:bid,:pid,:qty,1)"
+                    ),
+                    {**scope, "pid": pid, "qty": _v2_milli_to_decimal_str(after)},
+                )
+            else:
+                db.execute(
+                    text(
+                        "UPDATE inv_stock_balances SET on_hand_qty=:qty,balance_version=balance_version+1 WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid"
+                    ),
+                    {**scope, "pid": pid, "qty": _v2_milli_to_decimal_str(after)},
+                )
+            _v2_upsert_identity(
+                db,
+                scope,
+                "inv_stock_movement",
+                uid,
+                str(host),
+                1,
+                now_ms,
+                _v2_get_identity(db, scope["bid"], "inv_stock_movement", uid),
+            )
+    _v2_upsert_identity(
+        db,
+        scope,
+        kind,
+        uid,
+        str(host),
+        int(identity["server_revision"]) + 1 if identity else 1,
+        now_ms,
+        identity,
+    )
+
+
+def _v2_financial_stamp_ms(actual, source):
+    if actual is None:
+        return None
+    from datetime import datetime, timezone
+
+    value = actual if isinstance(actual, datetime) else datetime.fromisoformat(str(actual))
+    milliseconds = int(value.replace(tzinfo=timezone.utc).timestamp()) * 1000
+    return (
+        source if type(source) is int and source // 1000 == milliseconds // 1000 else milliseconds
+    )
+
+
+def _v2_financial_projection(db, scope, aggregate):
+    import copy
+
+    result = copy.deepcopy(aggregate)
+    projected = []
+    for entry in result["canonical_graph"]["rows"]:
+        table = entry["table"]
+        row = entry["row"]
+        kind = "row:" + table
+        host_table, idcol, expected = _v2_graph_mapped_values(db, scope, table, row)
+        actual = _v2_graph_host(db, scope, kind, entry["uid_val"], host_table, idcol)
+        if (
+            table == "mst_customer_item_prices"
+            and actual["source_sale_uid"] != row["source_sale_uid"]
+        ):
+            continue
+        if table in _V2_GRAPH_NATIVE:
+            entry["row"] = {k: actual[k] for k in row if k in actual}
+        else:
+            # Read financial amounts/state from canonical columns; source-only
+            # precision/UID metadata is retained from the immutable audit image.
+            if table == "pos_sales":
+                for target, source in [
+                    ("sub_total_paise", "subtotal_amount"),
+                    ("discount_paise", "item_discount_amount"),
+                    ("tax_paise", "tax_amount"),
+                    ("total_paise", "grand_total_amount"),
+                ]:
+                    row[target] = _v2_decimal_to_paise(actual[source])
+                row["status"] = {"draft": "DRAFT", "posted": "POSTED", "cancelled": "VOID"}[
+                    actual["doc_status"]
+                ]
+            elif table == "pos_sale_lines":
+                for target, source in [
+                    ("unit_price_paise", "unit_price"),
+                    ("discount_paise", "line_discount_amount"),
+                    ("tax_paise", "line_tax_amount"),
+                    ("line_total_paise", "line_total"),
+                ]:
+                    row[target] = _v2_decimal_to_paise(actual[source])
+                row["qty_milli"] = _v2_decimal_to_milli(actual["quantity"])
+            elif table == "fin_payments":
+                row["amount_paise"] = _v2_decimal_to_paise(actual["amount"])
+                row["payment_status"] = {
+                    "pending": "PENDING",
+                    "confirmed": "CONFIRMED",
+                    "void": "CANCELLED",
+                    "failed": "CANCELLED",
+                }[actual["payment_status"]]
+                row["reference_code"] = actual["payment_reference"]
+            elif table == "inv_stock_movements":
+                row["qty_delta_milli"] = _v2_decimal_to_milli(actual["quantity_change"])
+            elif table == "fin_cash_sessions":
+                row["status"] = actual["session_status"].upper()
+                row["opening_paise"] = _v2_decimal_to_paise(actual["opening_amount"])
+                row["closing_paise"] = (
+                    None
+                    if actual["counted_close_amount"] is None
+                    else _v2_decimal_to_paise(actual["counted_close_amount"])
+                )
+                prefix = f"system:user:{scope['tid']}:"
+                use_sys_uid = isinstance(row.get("opened_by_user_uid"), str) and row["opened_by_user_uid"].startswith(prefix)
+                row["opened_by_user_uid"] = (
+                    f"{prefix}{actual['opened_by_user_id']}"
+                    if use_sys_uid
+                    else str(actual["opened_by_user_id"])
+                )
+                row["closed_by_user_uid"] = (
+                    None
+                    if actual["closed_by_user_id"] is None
+                    else (
+                        f"{prefix}{actual['closed_by_user_id']}"
+                        if use_sys_uid
+                        else str(actual["closed_by_user_id"])
+                    )
+                )
+                row["closed_at_ms"] = _v2_financial_stamp_ms(
+                    actual["closed_at"], row.get("closed_at_ms")
+                )
+            elif table == "fin_cash_entries":
+                row["amount_paise"] = _v2_decimal_to_paise(actual["amount"])
+            row["sync_status"] = "SYNCED"
+        if table == "pos_sale_lines" and "deleted_at_ms" in actual:
+            entry["row"]["deleted_at_ms"] = actual["deleted_at_ms"]
+        entry["deleted"] = entry["row"].get("deleted_at_ms") is not None
+        projected.append(entry)
+    result["canonical_graph"]["rows"] = projected
+    return result
+
+
+def _v2_apply_financial_graph(
+    db, scope, domain, uid, body, base_revision, now_ms, decisions, function_key, operation_uid
+):
+    entries = _v2_financial_graph(body, domain)
+    identity = _v2_get_identity(db, scope["bid"], domain, uid)
+    known = int(identity["server_revision"]) if identity else 0
+    if base_revision != known:
+        return "CONFLICT", None, None, None
+    _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key)
+    _v2_validate_sale_graph(db, scope, entries, decisions)
+    draft_documents = set(
+        db.execute(
+            text(
+                "SELECT document_id FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND doc_status='draft'"
+            ),
+            scope,
+        ).scalars()
+    )
+    for entry in entries:
+        _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents)
+    _v2_validate_financial_ledgers(db, scope, entries)
+    image = _v2_financial_projection(
+        db, scope, {"canonical_graph": {"version": 1, "rows": entries}}
+    )
+    if domain == "sales_document":
+        from uuid import uuid4
+
+        for entry in entries:
+            if entry["table"] != "pos_sales":
+                continue
+            sale_uid = entry["uid_val"]
+            row_identity = _v2_get_identity(db, scope["bid"], "row:pos_sales", sale_uid)
+            db.execute(
+                text(
+                    "INSERT INTO ops_revision_audit (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,record_version,modified_at_ms) VALUES(:tid,:bid,:id,'sales_source',:sale,:rev,:actor,:device,:op,:now,NULL,:body,1,:now)"
+                ),
+                {
+                    **scope,
+                    "id": str(uuid4()),
+                    "sale": sale_uid,
+                    "rev": row_identity["server_revision"],
+                    "actor": str(scope["uid"]),
+                    "device": str(scope["did"]),
+                    "op": operation_uid,
+                    "now": now_ms,
+                    "body": json.dumps(image, separators=(",", ":")),
+                },
+            )
+    _v2_upsert_identity(db, scope, domain, uid, uid, known + 1, now_ms, identity)
+    return "APPLIED", known + 1, image, None
+
+
 def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_obj: dict,
-                            base_revision: int, now_ms: int, *, function_key=None, decisions=None):
-    if "canonical_graph" in body_obj:
-        _v2_projection_required("Canonical graph writer is not available for this source yet")
-    if agg_kind == "crm_group":
+                            base_revision: int, now_ms: int, *, function_key=None, decisions=None, operation_uid=None):
+    if agg_kind in _V2_FINANCIAL_DOMAINS:
+        from sqlalchemy.exc import IntegrityError
+        try:
+            return _v2_apply_financial_graph(db,scope,agg_kind,aggregate_uid,body_obj,base_revision,now_ms,decisions,function_key,operation_uid)
+        except (KeyError,TypeError,ValueError,OverflowError):
+            _v2_projection_required('Saved financial source is incomplete or malformed')
+        except IntegrityError:
+            _v2_projection_required('Canonical financial identity or evidence already exists')
+    if agg_kind == "crm_group" and "canonical_graph" not in body_obj:
         return _v2_apply_crm_group(db, scope, aggregate_uid, body_obj, base_revision, now_ms,
                                    function_key=function_key, decisions=decisions)
-    if agg_kind == "supplier":
+    if agg_kind == "supplier" and "canonical_graph" not in body_obj:
         return _v2_apply_supplier(db, scope, aggregate_uid, body_obj, base_revision, now_ms,
                                   function_key=function_key)
-    _v2_projection_required("This action requires its complete canonical domain transaction")
+    from app.modules.sync.business.module_graphs import apply_module_graph
+    return apply_module_graph(db, scope, agg_kind, aggregate_uid, body_obj, base_revision, now_ms)
 
 
 def v2_commands(session: dict, body: dict) -> dict:
@@ -2490,8 +4203,8 @@ def v2_commands(session: dict, body: dict) -> dict:
             existing = db.execute(text("""
                 SELECT installation_uid, request_hash, result_code
                 FROM ops_replica_log
-                WHERE branch_id=:bid AND record_uid=:op
-            """), {"bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
+                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:op
+            """), {"tid": scope["tid"], "bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
             if existing is not None:
                 if (existing["installation_uid"] != installation_uid
                         or existing["request_hash"] != cmd["request_hash"]):
@@ -2505,8 +4218,8 @@ def v2_commands(session: dict, body: dict) -> dict:
 
             dup_seq = db.execute(text("""
                 SELECT record_uid FROM ops_replica_log
-                WHERE branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
-            """), {"bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
+                WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
+            """), {"tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
             if dup_seq is not None:
                 raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Installation sequence reused")
 
@@ -2514,6 +4227,8 @@ def v2_commands(session: dict, body: dict) -> dict:
             enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
             agg_kind = cmd["aggregate_kind"]
             if agg_kind not in enabled_domains:
+                if agg_kind in (V2_MODULE_DOMAINS | V2_INVENTORY_DOMAINS | {"customer", "branch_settings", "work_items"}) and agg_kind not in V2_ENABLED_DOMAINS:
+                    raise ApiError(409, "SYNC_V2_DOMAIN_UNSUPPORTED", f"Domain {agg_kind} is not enabled on this server yet")
                 status, new_rev, aggregate, before_img = "REJECTED", None, None, None
             elif agg_kind in V2_INVENTORY_DOMAINS:
                 if not _v2_authorize_inventory_command(decisions, session, agg_kind, cmd["function_key"]):
@@ -2559,7 +4274,7 @@ def v2_commands(session: dict, body: dict) -> dict:
                 else:
                     status, new_rev, aggregate, before_img = _v2_apply_module_domain(
                         db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
-                        cmd["base_revision"], now_ms, function_key=cmd["function_key"], decisions=decisions
+                        cmd["base_revision"], now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
                     )
             else:
                 decision = decisions.get(cmd["function_key"])
@@ -2583,7 +4298,9 @@ def v2_commands(session: dict, body: dict) -> dict:
                             db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
                         )
                 elif agg_kind == "work_items":
-                    if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
+                    role_l = str(session.get("role_code") or "").strip().lower()
+                    wi_state = str(((cmd["body_obj"].get("fields") or {}) if isinstance(cmd["body_obj"].get("fields"), dict) else {}).get("state") or "PENDING_REVIEW").strip().upper()
+                    if role_l not in ("owner", "manager") and (cmd["body_obj"].get("action") == "cancel" or wi_state in ("APPROVED", "REJECTED")):
                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                     else:
                         status, new_rev, aggregate, before_img = _v2_apply_work_items(
@@ -2673,6 +4390,7 @@ def v2_changes(session: dict, args) -> dict:
                 "stream": stream,
                 "filter_version": filter_ver,
                 "after": after,
+                "scanned_through": head_seq,
                 "more": False,
                 "changes": [],
             }
@@ -2682,13 +4400,14 @@ def v2_changes(session: dict, args) -> dict:
             SELECT change_seq, aggregate_kind, aggregate_uid, base_revision,
                    result_revision, event_body
             FROM ops_replica_log
-            WHERE branch_id=:bid AND result_code='APPLIED'
+            WHERE tenant_id=:tid AND branch_id=:bid AND result_code='APPLIED'
               AND change_seq>:after AND aggregate_kind IN ({placeholders})
             ORDER BY change_seq ASC
             LIMIT :lim
-        """), {"bid": scope["bid"], "after": after, "lim": limit + 1, **dom_params}).mappings().all()
+        """), {"tid": scope["tid"], "bid": scope["bid"], "after": after, "lim": limit + 1, **dom_params}).mappings().all()
     more = len(rows) > limit
     page = rows[:limit]
+    scanned_through = int(page[-1]["change_seq"]) if (more and page) else head_seq
     changes = [{
         "sequence": int(r["change_seq"]),
         "aggregate_kind": r["aggregate_kind"],
@@ -2704,6 +4423,7 @@ def v2_changes(session: dict, args) -> dict:
         "stream": stream,
         "filter_version": filter_ver,
         "after": after,
+        "scanned_through": scanned_through,
         "more": more,
         "changes": changes,
     }
@@ -2732,10 +4452,10 @@ def v2_checkpoints(session: dict, body: dict) -> dict:
         now_ms = _v2_now_ms()
         existing = db.execute(text("""
             SELECT record_uid FROM syn_replica_checkpoints
-            WHERE branch_id=:bid AND installation_uid=:inst
+            WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst
               AND stream_key=:stream AND filter_version=:fver
         """), {
-            "bid": scope["bid"], "inst": installation_uid,
+            "tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid,
             "stream": stream, "fver": filter_ver,
         }).mappings().first()
         if existing is None:
@@ -2754,9 +4474,9 @@ def v2_checkpoints(session: dict, body: dict) -> dict:
                 UPDATE syn_replica_checkpoints
                 SET epoch=:epoch, applied_seq=:seq, confirmed_ms=:now,
                     record_version=record_version+1, modified_at_ms=:now
-                WHERE branch_id=:bid AND record_uid=:ruid
+                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
             """), {
-                "epoch": epoch, "seq": applied_seq, "now": now_ms,
+                "tid": scope["tid"], "epoch": epoch, "seq": applied_seq, "now": now_ms,
                 "bid": scope["bid"], "ruid": existing["record_uid"],
             })
     return {
@@ -2793,10 +4513,11 @@ def v2_snapshot(session: dict, args) -> dict:
                 SELECT c.customer_id, c.client_record_id, c.customer_code, c.customer_name,
                        c.contact_name, c.phone_e164, c.email, c.address_line, c.gstin,
                        c.status, c.record_version,
+                       i.entity_uid AS replica_uid,
                        COALESCE(i.server_revision, c.record_version) AS server_revision
                 FROM mst_customers c
                 LEFT JOIN syn_replica_identity i
-                  ON i.branch_id=c.branch_id AND i.entity_kind='customer'
+                  ON i.tenant_id=c.tenant_id AND i.branch_id=c.branch_id AND i.entity_kind='customer'
                  AND i.host_key=CAST(c.customer_id AS CHAR)
                 WHERE c.tenant_id=:tid AND c.branch_id=:bid
                 ORDER BY c.customer_id ASC
@@ -2805,7 +4526,7 @@ def v2_snapshot(session: dict, args) -> dict:
             if len(rows) > V2_MAX_SNAPSHOT_ITEMS:
                 raise ApiError(413, "SNAPSHOT_TOO_LARGE", "Snapshot exceeds bounded item limit")
             for r in rows:
-                uid = r["client_record_id"] or cust.legacy_client(scope, r["customer_id"])
+                uid = r["replica_uid"] or r["client_record_id"] or cust.legacy_client(scope, r["customer_id"])
                 items.append({
                     "aggregate_kind": "customer",
                     "aggregate_uid": uid,
@@ -2837,7 +4558,9 @@ def v2_snapshot(session: dict, args) -> dict:
                   AND s.owner_scope='BRANCH' AND s.deleted_at_ms IS NULL
                 ORDER BY s.setting_code ASC
                 LIMIT :lim
-            """), {**scope, "lim": 200}).mappings().all()
+            """), {**scope, "lim": 201}).mappings().all()
+            if len(brows) > 200:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "branch_settings snapshot exceeds bounded item limit")
             for r in brows:
                 if r["setting_code"] not in REPLICABLE_BRANCH_SETTING_KEYS:
                     continue
@@ -2873,7 +4596,9 @@ def v2_snapshot(session: dict, args) -> dict:
                   AND w.deleted_at_ms IS NULL
                 ORDER BY w.modified_at_ms DESC
                 LIMIT :lim
-            """), {**scope, "lim": 200}).mappings().all()
+            """), {**scope, "lim": 201}).mappings().all()
+            if len(wrows) > 200:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "work_items snapshot exceeds bounded item limit")
             for r in wrows:
                 items.append({
                     "aggregate_kind": "work_items",
@@ -2906,7 +4631,9 @@ def v2_snapshot(session: dict, args) -> dict:
                   ON i.branch_id=:bid AND i.entity_kind='inv_unit'
                  AND i.host_key=CAST(u.unit_id AS CHAR)
                 ORDER BY u.unit_id ASC LIMIT :lim
-            """), {"bid": scope["bid"], "lim": 500}).mappings().all()
+            """), {"bid": scope["bid"], "lim": 501}).mappings().all()
+            if len(urows) > 500:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "inv_unit snapshot exceeds bounded item limit")
             for r in urows:
                 uid = r["entity_uid"] or f"host:unit:{r['unit_id']}"
                 unit_id_to_uid[int(r["unit_id"])] = uid
@@ -2934,7 +4661,9 @@ def v2_snapshot(session: dict, args) -> dict:
                   ON i.branch_id=:bid AND i.entity_kind='inv_category'
                  AND i.host_key=CAST(c.category_id AS CHAR)
                 ORDER BY COALESCE(c.parent_category_id, 0) ASC, c.category_id ASC LIMIT :lim
-            """), {"bid": scope["bid"], "lim": 1000}).mappings().all()
+            """), {"bid": scope["bid"], "lim": 1001}).mappings().all()
+            if len(crows) > 1000:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "inv_category snapshot exceeds bounded item limit")
             for r in crows:
                 uid = r["entity_uid"] or f"host:cat:{r['category_id']}"
                 cat_id_to_uid[int(r["category_id"])] = uid
@@ -3097,7 +4826,9 @@ def v2_snapshot(session: dict, args) -> dict:
                  AND i.entity_uid=c.record_uid
                 WHERE c.tenant_id=:tid AND c.branch_id=:bid
                 ORDER BY c.modified_at_ms ASC LIMIT :lim
-            """), {**scope, "lim": 1000}).mappings().all()
+            """), {**scope, "lim": 1001}).mappings().all()
+            if len(ucrows) > 1000:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "inv_unit_conversion snapshot exceeds bounded item limit")
             for r in ucrows:
                 items.append({
                     "aggregate_kind": "inv_unit_conversion",
@@ -3125,7 +4856,9 @@ def v2_snapshot(session: dict, args) -> dict:
                  AND i.entity_uid=r.record_uid
                 WHERE r.tenant_id=:tid AND r.branch_id=:bid
                 ORDER BY r.modified_at_ms ASC LIMIT :lim
-            """), {**scope, "lim": 1000}).mappings().all()
+            """), {**scope, "lim": 1001}).mappings().all()
+            if len(srrows) > 1000:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "inv_stock_reservation snapshot exceeds bounded item limit")
             for r in srrows:
                 items.append({
                     "aggregate_kind": "inv_stock_reservation",
@@ -3153,7 +4886,9 @@ def v2_snapshot(session: dict, args) -> dict:
                  AND i.entity_uid=c.record_uid
                 WHERE c.tenant_id=:tid AND c.branch_id=:bid
                 ORDER BY c.event_ms ASC LIMIT :lim
-            """), {**scope, "lim": V2_MAX_SNAPSHOT_ITEMS}).mappings().all()
+            """), {**scope, "lim": V2_MAX_SNAPSHOT_ITEMS + 1}).mappings().all()
+            if len(corows) > V2_MAX_SNAPSHOT_ITEMS:
+                raise ApiError(413, "SNAPSHOT_TOO_LARGE", "inv_stock_cost snapshot exceeds bounded item limit")
             for r in corows:
                 items.append({
                     "aggregate_kind": "inv_stock_cost",
@@ -3170,7 +4905,7 @@ def v2_snapshot(session: dict, args) -> dict:
                         "deleted": r["deleted_at_ms"] is not None,
                     },
                 })
-        mod_domains = [d for d in domains if d in V2_MODULE_DOMAINS]
+        mod_domains = sorted((d for d in domains if d in V2_MODULE_DOMAINS),key=lambda d: {'cash_register':0,'sales_document':1,'credit_obligation':2}.get(d,3))
         if mod_domains:
             for mdom in mod_domains:
                 canonical_uids = set()
@@ -3185,7 +4920,7 @@ def v2_snapshot(session: dict, args) -> dict:
                 mrows = db.execute(text("""
                     SELECT i.entity_uid, i.server_revision,
                            (SELECT l.event_body FROM ops_replica_log l
-                             WHERE l.branch_id=i.branch_id
+                             WHERE l.tenant_id=i.tenant_id AND l.branch_id=i.branch_id
                                AND l.aggregate_kind=i.entity_kind
                                AND l.aggregate_uid=i.entity_uid
                                AND l.result_code='APPLIED'
@@ -3193,11 +4928,26 @@ def v2_snapshot(session: dict, args) -> dict:
                     FROM syn_replica_identity i
                     WHERE i.tenant_id=:tid AND i.branch_id=:bid AND i.entity_kind=:kind
                     ORDER BY i.modified_at_ms ASC LIMIT :lim
-                """), {**scope, "kind": mdom, "lim": 500}).mappings().all()
+                """), {**scope, "kind": mdom, "lim": V2_MAX_SNAPSHOT_ITEMS + 1}).mappings().all()
+                if len(mrows) > V2_MAX_SNAPSHOT_ITEMS:
+                    raise ApiError(413, "SNAPSHOT_TOO_LARGE", f"{mdom} snapshot exceeds bounded item limit")
                 for r in mrows:
                     if str(r["entity_uid"]) in canonical_uids:
                         continue
-                    if mdom in {"supplier", "crm_group"}:
+                    raw = r["event_body"]
+                    if not raw:
+                        if mdom in {"supplier", "crm_group"}:
+                            items.append({
+                                "aggregate_kind": mdom, "aggregate_uid": str(r["entity_uid"]),
+                                "revision": int(r["server_revision"]),
+                                "aggregate": {"unavailable": "canonical_" + mdom + "_source_missing"},
+                            })
+                        continue
+                    try:
+                        agg_obj = json.loads(raw)
+                    except Exception:
+                        continue
+                    if mdom in {"supplier", "crm_group"} and not (isinstance(agg_obj, dict) and "canonical_graph" in agg_obj):
                         # Old echo-only receipts are historical evidence, not a
                         # canonical master. Keep the incomplete source visible.
                         items.append({
@@ -3206,14 +4956,15 @@ def v2_snapshot(session: dict, args) -> dict:
                             "aggregate": {"unavailable": "canonical_" + mdom + "_source_missing"},
                         })
                         continue
-                    raw = r["event_body"]
-                    if not raw:
-                        continue
-                    try:
-                        agg_obj = json.loads(raw)
-                    except Exception:
-                        continue
                     if isinstance(agg_obj, dict):
+                        if mdom=='sales_document':
+                            sale_uid=next((e.get('uid_val') for e in agg_obj.get('canonical_graph',{}).get('rows',[]) if e.get('table')=='pos_sales'),None)
+                            if sale_uid and sale_uid!=str(r['entity_uid']): continue
+                            source=db.execute(text("SELECT after_patch FROM ops_revision_audit WHERE tenant_id=:tid AND branch_id=:bid AND aggregate_kind='sales_source' AND aggregate_uid=:sale ORDER BY rev_no DESC LIMIT 1"),{**scope,'sale':sale_uid}).scalar()
+                            if source: agg_obj=json.loads(source)
+                        if mdom in _V2_FINANCIAL_DOMAINS:
+                            try: agg_obj = _v2_financial_projection(db,scope,agg_obj)
+                            except (ApiError,KeyError,ValueError): agg_obj = {'unavailable':'canonical_financial_source_missing'}
                         items.append({
                             "aggregate_kind": mdom,
                             "aggregate_uid": str(r["entity_uid"]),

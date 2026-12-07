@@ -56,6 +56,20 @@ def r2_error(code):
 
 class AppUpdateTests(unittest.TestCase):
     def setUp(self):
+        # Isolate unit tests from whichever hosted mount happens to run them.
+        from app.core import config
+
+        self.test_root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.test_root.cleanup)
+        isolated_root = Path(self.test_root.name) / "app-root"
+        isolated_root.mkdir()
+        self.root_patch = patch.object(config, "_ROOT", isolated_root)
+        self.root_patch.start()
+        self.addCleanup(self.root_patch.stop)
+        self.environment_patch = patch.dict(os.environ, {}, clear=True)
+        self.environment_patch.start()
+        self.addCleanup(self.environment_patch.stop)
+
         self.r2 = FakeR2()
         self.client_patch = patch.object(service, "get_r2_client", return_value=self.r2)
         self.bucket_patch = patch.object(service, "bucket_name", return_value="kallah")
@@ -228,11 +242,15 @@ class MonitoringDashboardTests(unittest.TestCase):
         from werkzeug.security import generate_password_hash
         from app.modules.diagnostics import routes
 
+        from app.core import config
+
         env = {"KALLAH_DEPLOY_ENV": "dev", "CHECK_USERNAME": "diagnostic",
                "CHECK_PASSWORD_HASH": generate_password_hash("test-password"),
                "CHECK_SESSION_SECRET": "s" * 32}
         local_report = {"environment": "dev", "api": "ok"}
-        with patch.dict(os.environ, env), \
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, env, clear=True), \
                 patch.object(routes, "_environment_snapshot", return_value=local_report) as local, \
                 patch.object(routes, "_remote_snapshot", side_effect=lambda env, secret: {
                     "environment": env, "api": "unavailable",
@@ -308,7 +326,7 @@ class HostedEnvironmentTests(unittest.TestCase):
                 config._load_hosted_settings(root, "tst")
                 self.assertEqual(database._resolve_db_name("tst"), "dnatechy_kallah_tst")
                 self.assertEqual(bucket_name(), "kallah-tst")
-                for duplicate_key in ("DB_USER", "DB_PASSWORD", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
+                for duplicate_key in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "APP_SECRET_KEY", "KALLAH_SQLITE_KEK_HEX", "KALLAH_LEASE_PRIVATE_KEY_HEX", "KALLAH_LICENSE_KEY_KEK_HEX"):
                     values[f"{duplicate_key}_PRD"] = values[f"{duplicate_key}_TST"]
                     path.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
                     with self.assertRaisesRegex(RuntimeError, f"Shared isolated credential is not allowed: {duplicate_key}"):
@@ -376,18 +394,23 @@ class HostedEnvironmentTests(unittest.TestCase):
                     app.test_client().get("/", headers={"X-Kallah-Env": "dev"}).status_code,
                     409,
                 )
-                values["DB_USER_DEV"] = values["DB_USER_PRD"]
+                # MySQL DB username/password sharing is an explicitly approved
+                # temporary hosting arrangement; R2 credentials must remain isolated.
+                values["R2_ACCESS_KEY_ID_DEV"] = values["R2_ACCESS_KEY_ID_PRD"]
                 (root.parent / ".env").write_text(
                     "".join(f"{key}={value}\n" for key, value in values.items())
                 )
-                with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: DB_USER"):
+                with self.assertRaisesRegex(RuntimeError, "Shared isolated credential is not allowed: R2_ACCESS_KEY_ID"):
                     config._load_hosted_settings(root, "prd")
 
     def test_route_marked_license_is_rejected_before_database_access(self):
         from app.core.config import license_key_prefix
         from app.modules.devices import service as devices
 
-        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}):
+        from app.core import config
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}, clear=True):
             self.assertEqual(license_key_prefix(), "LT")
             with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as engine:
                 response = create_app({"TESTING": True}).test_client().post(
@@ -400,29 +423,41 @@ class HostedEnvironmentTests(unittest.TestCase):
                 engine.assert_not_called()
 
     def test_all_marked_licenses_match_only_their_own_mount(self):
+        from app.core import config
         from app.core.config import hosted_environment_identity, license_key_environment, license_key_prefix
         from app.modules.devices import service as devices
-        for sector, prefix in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
-            with self.subTest(sector=sector), patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": sector}):
-                self.assertEqual(license_key_prefix(), prefix)
-                self.assertEqual(license_key_environment(prefix + "-ABCD-2345"), sector)
-                self.assertIsNone(license_key_environment("LC-ABCD-2345"))
-                self.assertEqual(hosted_environment_identity()["api_base_url"], "https://api.kallah.in/" + sector)
-                client = create_app({"TESTING": True}).test_client()
-                for other in {"LD", "LT", "LP"} - {prefix}:
-                    with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as db:
-                        response = client.post("/api/v1/devices/activation-check", json={
-                            "email": "test@example.invalid", "password": "test-password",
-                            "platform": "android", "activation_key": other + "-ABCD-2345",
-                            "installation_key": "DA-ABCD-2345",
-                        })
-                        self.assertEqual(response.status_code, 409)
-                        db.assert_not_called()
+
+        # Exercise the server-pinned identity without inheriting the actual DEV
+        # Passenger root or its credentials from the machine running this suite.
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            config, "_ROOT", Path(folder) / "app-root"
+        ):
+            for sector, prefix in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
+                with self.subTest(sector=sector), patch.dict(
+                    os.environ, {"KALLAH_DEPLOY_ENV": sector}, clear=True
+                ):
+                    self.assertEqual(license_key_prefix(), prefix)
+                    self.assertEqual(license_key_environment(prefix + "-ABCD-2345"), sector)
+                    self.assertIsNone(license_key_environment("LC-ABCD-2345"))
+                    self.assertEqual(hosted_environment_identity()["api_base_url"], "https://api.kallah.in/" + sector)
+                    client = create_app({"TESTING": True}).test_client()
+                    for other in {"LD", "LT", "LP"} - {prefix}:
+                        with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as db:
+                            response = client.post("/api/v1/devices/activation-check", json={
+                                "email": "test@example.invalid", "password": "test-password",
+                                "platform": "android", "activation_key": other + "-ABCD-2345",
+                                "installation_key": "DA-ABCD-2345",
+                            })
+                            self.assertEqual(response.status_code, 409)
+                            db.assert_not_called()
 
     def test_phase2_identity_comes_from_server_not_request(self):
+        from app.core import config
         from app.core.config import hosted_environment_identity
         from app.modules.devices import service as devices
-        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}, clear=True):
             app = create_app({"TESTING": True})
             client = app.test_client()
             expected = {"environment": "tst", "api_base_url": "https://api.kallah.in/tst"}
@@ -441,6 +476,197 @@ class HostedEnvironmentTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(hosted_environment_identity(), {})
 
+
+
+
+class LocalWindowsDevTests(unittest.TestCase):
+    """No live resources: exercise local setup and DEV-only dispatch in fixtures."""
+
+    @staticmethod
+    def _module(name):
+        import importlib.util
+        from pathlib import Path
+        import sys
+        script = Path(__file__).resolve().parents[1] / "scripts" / "windows" / (name + ".py")
+        spec = importlib.util.spec_from_file_location("test_" + name, script)
+        module = importlib.util.module_from_spec(spec)
+        saved = sys.path[:]
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path[:] = saved
+        return module
+
+    def test_local_router_mounts_dev_and_denies_other_paths(self):
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+        local = self._module("local_dev")
+        seen = []
+
+        def fake(environ, start):
+            seen.append((environ["SCRIPT_NAME"], environ["PATH_INFO"]))
+            start("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
+
+        client = Client(local.dev_only_application(fake), Response)
+        self.assertEqual(client.get("/dev/api/v1/health").status_code, 200)
+        for path in ("/tst/api/v1/health", "/prd/api/v1/health",
+                     "/api/v1/health", "/dev/.env", "/dev/app/core/config.py"):
+            self.assertEqual(client.get(path).status_code, 404)
+        self.assertEqual(seen, [("/dev", "/api/v1/health")])
+
+    def test_local_setup_preserves_settings_and_reuses_tls(self):
+        import ipaddress
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from cryptography import x509
+        local = self._module("setup_local_dev")
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / "api.kallah.in"
+            root.mkdir()
+            (root / ".vscode").mkdir()
+            (root / ".vscode" / "settings.json").write_text(
+                '{"editor.fontSize": 15}', encoding="utf-8")
+            with patch.object(local, "ROOT", root), patch.object(Path, "home", return_value=home):
+                ips = [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("10.0.2.2")]
+                local.setup_vscode()
+                local.setup_vscode()
+                local.setup_tls(ips)
+                ca_path = home / ".kallah-private" / "local-dev-tls" / "ca.pem"
+                first = ca_path.read_bytes()
+                local.setup_tls(ips)
+                self.assertEqual(first, ca_path.read_bytes())
+                self.assertEqual(json.loads((root / ".vscode" / "settings.json").read_text())["editor.fontSize"], 15)
+                launch = json.loads((root / ".vscode" / "launch.json").read_text())
+                self.assertEqual(len(launch["configurations"]), 1)
+                self.assertIn("\u0024{workspaceFolder}/dev/", launch["configurations"][0]["program"])
+                cert = x509.load_pem_x509_certificate((ca_path.parent / "server.pem").read_bytes())
+                sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+                self.assertEqual(set(sans.get_values_for_type(x509.IPAddress)), set(ips))
+                with self.assertRaises(RuntimeError):
+                    local.setup_tls(ips + [ipaddress.ip_address("192.168.1.2")])
+                self.assertEqual(first, ca_path.read_bytes())
+                self.assertFalse((root / ".env").exists())
+
+
+
+class LocalDevIsolationTests(unittest.TestCase):
+    def test_local_identity_is_distinct_and_hosted_identity_unchanged(self):
+        from unittest.mock import patch
+        import os
+        from app.core import config
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "dev"}):
+            with patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+                self.assertEqual(config.hosted_environment_identity()["api_base_url"],
+                                 "https://api.kallah.in/dev")
+            with patch.object(config, "_LOCAL_DEV_SETTINGS", {}):
+                self.assertEqual(config.hosted_environment_identity(),
+                    {"environment": "dev", "api_base_url": "https://local-dev.kallah.invalid/dev"})
+
+    def test_local_configuration_accepts_only_loopback_or_rfc1918_host(self):
+        from app.core import config
+        for address in ("127.0.0.1", "192.168.1.13", "10.1.2.3", "172.16.1.10"):
+            self.assertEqual(config.local_db_host(address), address)
+        for address in ("orient.herosite.pro", "103.102.234.3", "0.0.0.0",
+                        "127.0.0.2", "169.254.1.3", "100.64.1.2", "::1",
+                        "192.168.1.0", "192.168.1.255", "224.1.2.3", "", None):
+            with self.subTest(address=address), self.assertRaises(RuntimeError):
+                config.local_db_host(address)
+        with patch.object(config.os, "name", "nt"), patch.object(config, "_hosted_sector", return_value="dev"):
+            with self.assertRaisesRegex(RuntimeError, "private LAN IPv4"):
+                config.configure_local_dev({"KALLAH_LOCAL_DB_HOST": "orient.herosite.pro"})
+
+
+    def test_local_config_reuses_only_dev_r2(self):
+        from app.core import config
+        values = {
+            "KALLAH_LOCAL_DB_HOST": "127.0.0.1",
+            "KALLAH_LOCAL_DB_NAME": "dnatechy_kallah",
+            "KALLAH_LOCAL_DB_USER": "local_user",
+            "KALLAH_LOCAL_DB_PASSWORD": "test-only-password",
+            "KALLAH_LOCAL_APP_SECRET_KEY": "s" * 32,
+            "KALLAH_LOCAL_KALLAH_SQLITE_KEK_HEX": "01" * 32,
+            "KALLAH_LOCAL_KALLAH_LEASE_PRIVATE_KEY_HEX": "02" * 32,
+            "KALLAH_LOCAL_KALLAH_LICENSE_KEY_KEK_HEX": "03" * 32,
+            "KALLAH_LOCAL_KALLAH_ADMIN_CODE_SECRET_HEX": "04" * 32,
+            "R2_BUCKET_DEV": "kallah-dev",
+            "R2_ACCESS_KEY_ID_DEV": "dev-access",
+            "R2_SECRET_ACCESS_KEY_DEV": "dev-secret",
+            "R2_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+            "R2_BUCKET_TST": "kallah-tst",
+            "R2_ACCESS_KEY_ID_TST": "tst-access",
+            "R2_SECRET_ACCESS_KEY_TST": "tst-secret",
+            "R2_BUCKET_PRD": "kallah",
+            "R2_ACCESS_KEY_ID_PRD": "prd-access",
+            "R2_SECRET_ACCESS_KEY_PRD": "prd-secret",
+            "KALLAH_LOCAL_R2_BUCKET": "ignored-obsolete-bucket",
+        }
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(config.os, "name", "nt"), \
+                patch.object(config, "_hosted_sector", return_value="dev"), \
+                patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+            config.configure_local_dev(values)
+            selected = config._LOCAL_DEV_SETTINGS
+            self.assertEqual(selected["DB_HOST"], "127.0.0.1")
+            self.assertEqual(selected["R2_BUCKET"], "kallah-dev")
+            self.assertEqual(selected["R2_ACCESS_KEY_ID"], "dev-access")
+            self.assertEqual(selected["R2_SECRET_ACCESS_KEY"], "dev-secret")
+            self.assertEqual(selected["R2_ENDPOINT_URL"], values["R2_ENDPOINT_URL"])
+            self.assertFalse(config.local_db_tls_required())
+            lan = {**values, "KALLAH_LOCAL_DB_HOST": "192.168.1.13"}
+            config.configure_local_dev(lan)
+            self.assertEqual(config._LOCAL_DEV_SETTINGS["DB_HOST"], "192.168.1.13")
+            self.assertTrue(config.local_db_tls_required())
+            config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "true"})
+            self.assertFalse(config.local_db_tls_required())
+            self.assertEqual(config._LOCAL_DEV_SETTINGS["R2_BUCKET"], "kallah-dev")
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "yes"})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "true",
+                                            "KALLAH_LOCAL_DB_SSL_CA": "some-ca.pem"})
+            for wrong in ("kallah", "kallah-tst", ""):
+                with self.assertRaises(RuntimeError):
+                    config.configure_local_dev({**values, "R2_BUCKET_DEV": wrong})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**values, "R2_ACCESS_KEY_ID_DEV": "tst-access"})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**values, "R2_SECRET_ACCESS_KEY_DEV": "prd-secret"})
+
+    def test_shared_bucket_local_mutable_keys_isolated(self):
+        from app.core import config
+        from app.integrations import r2
+        from app.modules.media_sync import service as media
+        from app.modules.voice_models import service as voice
+        session = {"tenant_id": 1, "branch_id": 2, "tenant_code": "T1",
+                   "branch_code": "B2", "device_id": 3}
+        with patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+            hosted_manifest = media._manifest_key(session)
+            hosted_legacy = media._legacy_manifest_key(session)
+            hosted_voice = voice._scope_prefix(session)
+            hosted_branding = r2.branding_key(1, 2, "logo", "00000000-0000-0000-0000-000000000001")
+        with patch.object(config, "_LOCAL_DEV_SETTINGS", {}):
+            self.assertEqual(media._manifest_key(session), "local-dev/" + hosted_manifest)
+            self.assertEqual(media._legacy_manifest_key(session), "local-dev/" + hosted_legacy)
+            self.assertEqual(voice._scope_prefix(session), "local-dev/" + hosted_voice)
+            self.assertEqual(r2.branding_key(1, 2, "logo", "00000000-0000-0000-0000-000000000001"),
+                             "local-dev/" + hosted_branding)
+            with patch.object(media, "get_r2_client", return_value=FakeR2()), \
+                    patch.object(media, "bucket_name", return_value="kallah-dev"):
+                from app.core.errors import ApiError
+                with self.assertRaises(ApiError):
+                    media.create_download_url(session, {"object_key": hosted_manifest})
+                shared = media.create_download_url(session, {"object_key": "catalog/products/example.webp"})
+                self.assertTrue(shared["available"])
+            with patch.object(voice, "get_r2_client", return_value=FakeR2()) as client, \
+                    patch.object(voice, "bucket_name", return_value="kallah-dev"):
+                result = voice.create_upload_url(session, {"kind": "model", "filename": "latest.json",
+                                                           "size_bytes": 100})
+                self.assertEqual(result["object_key"], "local-dev/" + hosted_voice + "/models/latest.json")
+                self.assertEqual(client.return_value.signed[0][1]["Bucket"], "kallah-dev")
 
 if __name__ == "__main__":
     unittest.main()

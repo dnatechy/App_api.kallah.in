@@ -3,7 +3,7 @@ import json
 import unittest
 from datetime import timedelta
 import test_platform_admin as security
-from sqlalchemy import insert, update, select, func
+from sqlalchemy import insert, update, select, func, event
 from werkzeug.security import check_password_hash, generate_password_hash
 from app.modules.platform_admin import management as m, tables as t, crypto as c
 
@@ -46,6 +46,40 @@ class ManagementRegressionTests(unittest.TestCase):
         with self.f.engine.begin() as db:
             db.execute(insert(m.devices).values(device_id=did,tenant_id=1,branch_id=1,license_id=1,
                 install_key_digest=bytes([did])*32,platform='android',status=status,updated_at=m.utc()))
+
+    def test_permission_catalog_listing_batches_revisions_without_changing_hashes(self):
+        with self.f.engine.begin() as db:
+            db.execute(insert(m.features), [
+                dict(feature_id=1000+i, feature_code=f'qa.batch.revision.{i}',
+                     feature_name=f'Batch regression {i}', feature_group='qa',
+                     is_system_owner_only=0, status='active')
+                for i in range(51)
+            ])
+            db.execute(insert(t.versions), [
+                dict(resource_key='features:1000', revision=7),
+                dict(resource_key='features:1050', revision=9),
+            ])
+            statements = []
+            def capture(conn, cursor, statement, parameters, context, executemany):
+                if 'org_admin_record_versions' in statement.lower():
+                    statements.append(statement)
+            event.listen(db, 'before_cursor_execute', capture)
+            try:
+                pages = [
+                    m.listing(db, 'features', {'page': page, 'page_size': 50,
+                        'q': 'qa.batch.revision.'})
+                    for page in (1, 2)
+                ]
+                self.assertEqual(len(statements), 2)
+                self.assertEqual([len(p['items']) for p in pages], [50, 1])
+                self.assertEqual([p['total'] for p in pages], [51, 51])
+            finally:
+                event.remove(db, 'before_cursor_execute', capture)
+            for page in pages:
+                for item in page['items']:
+                    row = db.execute(select(m.features).where(
+                        m.features.c.feature_id == int(item['id']))).mappings().one()
+                    self.assertEqual(item, m.project(db, 'features', dict(row)))
 
     def test_module_catalog_metadata_requires_signed_approval(self):
         with self.f.engine.begin() as db:
