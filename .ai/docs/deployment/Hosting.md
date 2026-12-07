@@ -77,3 +77,9 @@ Run from ~/api.kallah.in on Hosting_v01:
 - bash Scripts/hosting/deploy.sh --check : public gateway verification only.
 
 Each environment gitlink in the root is a reviewed snapshot, not an automatic pin enforcement during routine independent pulls. Record promoted revisions in GitHub; never commit/push from cPanel. Keep the legacy sibling until the new POS/Admin integration and compatibility retirement are separately accepted.
+
+## PRD public POS downloads (2026-12-07)
+
+Owner approved a narrow exception to the PRD release hold: direct HTTPS GET/HEAD `/prd/api/v1/app-updates/latest` only for exactly one `app=kallah-pos` and one `platform=android` or `platform=windows`. Existing PRD worker configuration must bind the production `kallah` bucket; the two manifests are `app-updates/kallah-pos/android/latest.json` and `app-updates/kallah-pos/windows/latest.json`. Existing service verifies platform-scoped installers and returns PRD identity and a 600-second signed URL if a release exists. No DEV/TST fallback or common URL alias is allowed. Missing or intentionally unpublished production manifests expose no download; never use old DEV release objects as PRD. PRD business routes remain held, and existing health/index/protected monitoring behavior is unchanged.
+
+Deploy the reviewed gateway using `bash Scripts/hosting/deploy.sh --common` during the root maintenance window. Both platform GET/HEAD checks and PRD hold checks are now part of the root verifier; it never prints a signed download URL. An unpublished or missing manifest is allowed, but invalid metadata, storage errors or a missing referenced installer must stop verification. Actual production downloads require uploaded PRD manifests and installers. No Publish or child branch update is required for this gateway change.

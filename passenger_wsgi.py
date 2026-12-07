@@ -8,6 +8,7 @@ import sys
 import tempfile
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import parse_qs
 
 ROOT = Path(__file__).resolve().parent
 LEGACY = ROOT.parent / "kallah-api-legacy"
@@ -253,14 +254,26 @@ def application(environ, start_response):
             return error(start_response, "409 Conflict", "ENVIRONMENT_MISMATCH")
         if not direct and not re.fullmatch(r"/(?:api/v1/[A-Za-z0-9_/-]+|check)", path):
             return error(start_response, "400 Bad Request", "INVALID_ROUTE")
-        # DEV/TST cutover only. PRD retains its checkout and health identity,
-        # but old DEV objects still in the PRD bucket must not be served.
-        # Lift this hold only after a separately approved PRD release.
-        if route == "prd" and not (
-            environ["REQUEST_METHOD"] in ("GET", "HEAD")
-            and path in ("/", "/api/v1/health", "/check", "/api/v1/diagnostics/environment")
-        ):
-            return error(start_response, "503 Service Unavailable", "PRD_RELEASE_PENDING")
+        # Owner-approved public POS releases only. The PRD business hold remains.
+        if route == "prd":
+            public_update = (
+                environ["REQUEST_METHOD"] in ("GET", "HEAD")
+                and environ.get("PATH_INFO") == "/prd/api/v1/app-updates/latest"
+            )
+            if public_update:
+                try:
+                    args = parse_qs(environ.get("QUERY_STRING", ""), keep_blank_values=True,
+                                    strict_parsing=True, max_num_fields=2)
+                except ValueError:
+                    args = {}
+                if (set(args) != {"app", "platform"} or args.get("app") != ["kallah-pos"]
+                        or args.get("platform") not in (["android"], ["windows"])):
+                    return error(start_response, "400 Bad Request", "INVALID_UPDATE_QUERY")
+            elif not (
+                environ["REQUEST_METHOD"] in ("GET", "HEAD")
+                and path in ("/", "/api/v1/health", "/check", "/api/v1/diagnostics/environment")
+            ):
+                return error(start_response, "503 Service Unavailable", "PRD_RELEASE_PENDING")
         return forward(environ, start_response, route, path, body)
     try:
         legacy = legacy_application()
