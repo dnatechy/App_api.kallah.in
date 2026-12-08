@@ -565,3 +565,7 @@ POS handoff that treated missing row caps as a blocking policy prerequisite.
 - POS native build and actual emulator save acceptance are recorded separately
   in App_Kallah_POS/.ai/PROJECT_CONTEXT.md; source/tests are not proof of sync
   acceptance or completed historical conflict reconciliation.
+
+## 2026-12-09 - Deployment Tracker
+
+Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.

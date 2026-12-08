@@ -1,3 +1,7 @@
+## 2026-12-09 - Deployment Tracker
+
+Before any migration, promotion or deployment, read [Deployment Tracker](<Deployment Tracker.md>) plus the existing context/handbook. Follow its current branch map, Tamil/Tanglish file impact approval, one promotion commit per repository and mandatory owner-output confirmation for each hosting/database/API/device layer. The owner authorized this documentation in DEV/TST/PRD only; this does not authorize feature promotion, runtime deployment, shared gateway/.env or Publish changes.
+
 ## Current API routing (2026-12-05)
 
 Hosting_v01 is the common entry point. The child mapping is dev = Dev_v01, tst = Test_v01 and prd = prd_v01. Publish is the preserved legacy snapshot. This mapping supersedes older phase notes below. Production or hosting deployment still requires an explicit owner instruction.
