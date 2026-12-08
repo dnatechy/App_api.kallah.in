@@ -47,3 +47,46 @@ LOCAL DEV connects to a pinned private LAN or loopback MariaDB and reuses R2_BUC
 ## 2026-12-06 — LOCAL DEV MariaDB on owner's private LAN (approved)
 
 The owner's actual MariaDB is at 192.168.1.13:3306, not on the Windows API machine (192.168.1.4). LOCAL DEV now pins KALLAH_LOCAL_DB_HOST to an explicit RFC1918 IPv4 host or 127.0.0.1. Hostnames, public addresses and wildcard addresses are rejected. Existing dnatechy_kallah DB name, dedicated non-root user, isolated activation secrets and shared kallah-dev R2 remain unchanged. Verified MariaDB TLS is required by default for LAN connections; optional KALLAH_LOCAL_DB_SSL_CA specifies its trusted CA (certificate must match IP SAN); the Windows trust store is used otherwise. Only on a trusted isolated development LAN with synthetic data, if the operator explicitly sets KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN=true and supplies no CA, unencrypted SQL is permitted with a startup warning. Do not forward port 3306 to the internet; restrict database grants/firewall to the API PC. API HTTPS stays mandatory. Read-only startup probes verify selected database and actual TLS cipher; each new TLS-required DB connection also checks its cipher. No hosting deployment or data mutations; mocked tests cover host acceptance, rejection, TLS policy and shared DEV R2. Real LAN authentication and TLS availability must be verified on the owner's PC.
+
+
+## 2026-12-08 - DEV common regional names: owner cPanel handoff
+
+Deploy from the existing gateway branch, then apply the additive common-name table to the configured, verified DEV database. This block does not edit the shared .env, change gateway branch, restart nested Passenger apps, rotate keys or delete existing records. If the existing DEV database name was intentionally overridden, this block stops for review instead of applying to an assumed database. Install POS schema11 only after this block passes. Existing old clients do not opt into regional-name domains.
+
+```bash
+set -euo pipefail
+cd /home/dnatechy/api.kallah.in
+[[ "$(git branch --show-current)" == Hosting_v01 ]]
+[[ "$(git -C dev branch --show-current)" == Dev_v01 ]]
+bash Scripts/hosting/deploy.sh --dev
+cd dev
+/home/dnatechy/virtualenv/api.kallah.in/3.10/bin/python -B - <<'PY'
+from pathlib import Path
+from sqlalchemy import inspect, text
+from passenger_wsgi import application
+from app.core.config import required
+from app.core.database import current_db_env, get_engine
+from app.integrations.r2 import bucket_name
+from app.modules.sync.service import V2_SCHEMA_MAX
+with application.app_context():
+    assert current_db_env() == 'dev' and bucket_name() == 'kallah-dev'
+    assert required('DB_NAME') == 'dnatechy_kallah', 'DEV database override: stop and review SQL target'
+    assert V2_SCHEMA_MAX == 11
+    sql = Path('.ai/database/migrations/20261208_regional_names.sql').read_text()
+    sql = '\n'.join(line for line in sql.splitlines() if not line.lstrip().startswith('--'))
+    with get_engine().begin() as db:
+        assert db.execute(text('SELECT DATABASE()')).scalar_one() == 'dnatechy_kallah'
+        for statement in sql.split(';'):
+            statement = statement.strip()
+            if statement and not statement.upper().startswith('USE '):
+                assert statement.startswith('CREATE TABLE IF NOT EXISTS `mst_regional_names`')
+                db.execute(text(statement))
+        columns = {c['name'] for c in inspect(db).get_columns('mst_regional_names')}
+        assert {'tenant_id','branch_id','record_uid','entity_type','entity_uid','entity_host_key','name_field','name','regional_name','regional_language','source_name_hash','translation_origin','actor_uid','record_version','modified_at_ms','deleted_at_ms'} <= columns
+    print('DEV_REGIONAL_SCHEMA_OK; schema_max=11; existing data retained')
+PY
+/home/dnatechy/virtualenv/api.kallah.in/3.10/bin/python -B .ai/scripts/hosting/verify_api.py --environment DEV
+git log -1 --oneline
+```
+
+After owner execution, verify actual devices in both directions. A successful local synthetic test is not evidence that existing hosted sessions or devices have synchronized this feature. No TST, PRD or Publish promotion is authorized.

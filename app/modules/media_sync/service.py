@@ -210,7 +210,7 @@ def _read_manifest_with_etag(client, bucket: str, key: str) -> tuple[dict, str |
 def _validate_font_bytes(data: bytes, extension: str) -> None:
     """Check bounded Unicode SFNT tables before publishing a branch font."""
     def invalid():
-        raise ApiError(400, "INVALID_FONT", "A valid Unicode Tamil TTF/OTF font is required")
+        raise ApiError(400, "INVALID_FONT", "A valid Unicode regional TTF/OTF font is required")
 
     if len(data) < 12 or len(data) > MAX_FONT_BYTES:
         invalid()
@@ -285,7 +285,10 @@ def _validate_font_bytes(data: bytes, extension: str) -> None:
                         return True
         return False
 
-    if not all(has_glyph(code) for code in (0x0b85, 0x0ba4, 0x0bbf, 0x0bcd)):
+    if not any(all(has_glyph(code) for code in script) for script in (
+            (0x0b85, 0x0ba4, 0x0bbf, 0x0bcd), (0x0924, 0x093f, 0x094d),
+            (0x0d24, 0x0d3f, 0x0d4d), (0x0c24, 0x0c3f, 0x0c4d),
+            (0x0ca4, 0x0cbf, 0x0ccd), (0x09a4, 0x09bf, 0x09cd))):
         invalid()
 
 

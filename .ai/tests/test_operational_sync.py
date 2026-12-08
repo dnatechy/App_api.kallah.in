@@ -535,7 +535,7 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         cd = caps.json['data']
         self.assertEqual(cd['contract_version'], 2)
         self.assertEqual(cd['schema_min'], 7)
-        self.assertEqual(cd['schema_max'], 10)
+        self.assertEqual(cd['schema_max'], 11)
         self.assertNotIn('canonical_graph_version', cd)
         self.assertTrue(cd['business_writes'])
         self.assertTrue(cd['device_commands'])
@@ -1577,7 +1577,7 @@ class InventorySyncV2Tests(unittest.TestCase):
         self.assertEqual(caps.status_code, 200, caps.json)
         cd = caps.json['data']
         self.assertEqual(cd['schema_min'], 7)
-        self.assertEqual(cd['schema_max'], 10)
+        self.assertEqual(cd['schema_max'], 11)
         self.assertNotIn('canonical_graph_version', cd)
         for dom in (
             'inv_unit', 'inv_category', 'inv_product', 'inv_branch_item',
@@ -1778,6 +1778,103 @@ class InventorySyncV2Tests(unittest.TestCase):
         self.assertEqual(locked_resp.status_code, 403, locked_resp.json)
 
 
+
+
+    def _regional_setup(self):
+        self.headers_a = {**self.headers_a, 'X-Kallah-Regional-Names':'1'}
+        self.headers_b = {**self.headers_b, 'X-Kallah-Regional-Names':'1'}
+        with self.engine.begin() as db:
+            db.execute(text("""CREATE TABLE mst_regional_names (
+                tenant_id BIGINT NOT NULL, branch_id BIGINT NOT NULL, record_uid TEXT NOT NULL,
+                entity_type TEXT NOT NULL, entity_uid TEXT NOT NULL, entity_host_key TEXT NOT NULL,
+                name_field TEXT NOT NULL, name TEXT NOT NULL, regional_name TEXT NOT NULL,
+                regional_language TEXT NOT NULL, source_name_hash TEXT NOT NULL, translation_origin TEXT NOT NULL,
+                actor_uid TEXT NOT NULL, record_version BIGINT NOT NULL, modified_at_ms BIGINT NOT NULL,
+                deleted_at_ms BIGINT, PRIMARY KEY(tenant_id,branch_id,record_uid),
+                UNIQUE(tenant_id,branch_id,entity_type,entity_uid,name_field,regional_language),
+                UNIQUE(tenant_id,branch_id,entity_type,entity_host_key,name_field,regional_language))"""))
+            db.execute(text("INSERT INTO mst_units(unit_id,unit_code,unit_name,unit_symbol) VALUES(101,'PC','Piece','pc')"))
+            db.execute(text("INSERT INTO mst_categories(category_id,category_code,category_name) VALUES(102,'BAK','Bakery')"))
+            db.execute(text("INSERT INTO mst_products(product_id,product_code,product_name,category_id,unit_id) VALUES(103,'BUN','Bun',102,101),(104,'OTHER','Other',102,101)"))
+            db.execute(text("INSERT INTO mst_branch_products(branch_id,tenant_id,product_id,selling_price) VALUES(11,7,103,'10.00'),(99,8,104,'99.00')"))
+        caps = self.client.get('/api/v1/sync/v2/capabilities', headers=self.headers_a)
+        self.assertEqual(caps.status_code,200,caps.json)
+        self.assertIn('regional_name_product',caps.json['data']['domains'])
+        self.assertEqual(caps.json['data']['schema_max'],11)
+        legacy=self.client.get('/api/v1/sync/v2/capabilities',headers={k:v for k,v in self.headers_a.items() if k!='X-Kallah-Regional-Names'})
+        self.assertNotIn('regional_name_product',legacy.json['data']['domains'])
+        return dict(installation_uid=self.inst_a,tenant_uid='7',branch_uid='11',device_uid='21',epoch=caps.json['data']['epoch'])
+
+    def _regional_fields(self, **patches):
+        import hashlib
+        value = dict(entity_type='PRODUCT',entity_uid='host:item:103',name_field='name',name='Bun',
+            regional_name='\u0baa\u0ba9\u0bcd',regional_language='ta',translation_origin='MANUAL',
+            source_name_hash=hashlib.sha256(b'Bun').hexdigest())
+        value.update(patches)
+        return value
+
+    def test_regional_names_bidirectional_retry_snapshot_archive_and_permissions(self):
+        scope = self._regional_setup()
+        fields = self._regional_fields()
+        kind, fn, uid = 'regional_name_product','inventory.products.create_product','rn-test-1'
+        op = str(uuid4())
+        for _ in range(2):
+            r = self._push(scope,self.headers_a,1,kind,uid,fn,dict(action='upsert',fields=fields),op_uid=op)
+            self.assertEqual(r.status_code,200,r.json)
+            self.assertEqual(r.json['data']['receipts'][0]['status'],'APPLIED',r.json)
+        b = {**scope,'device_uid':'22','installation_uid':self.inst_b}
+        changes = self.client.get('/api/v1/sync/v2/changes',headers=self.headers_b,
+            query_string={**b,'stream':'page:inventory','filter_version':1,'after':0})
+        self.assertEqual(changes.status_code,200,changes.json)
+        self.assertEqual(changes.json['data']['changes'][0]['aggregate']['regional_name'],fields['regional_name'])
+        denied=self._push(b,self.headers_b,1,kind,uid,fn,dict(action='upsert',fields=fields),1,actor='32')
+        self.assertEqual(denied.status_code,200,denied.json)
+        self.assertEqual(denied.json['data']['receipts'][0]['status'],'REJECTED',denied.json)
+        # Grant B the existing exact inventory mutation permission, then B -> A.
+        with self.engine.begin() as db:
+            db.execute(text("INSERT INTO org_tenant_role_permissions VALUES(7,11,32,'employee',8003,1)"))
+        edited={**fields,'regional_name':'\u0baa\u0ba9\u0bcd 2'}
+        r=self._push(b,self.headers_b,2,kind,uid,fn,dict(action='upsert',fields=edited),1,actor='32')
+        self.assertEqual(r.status_code,200,r.json)
+        self.assertEqual(r.json['data']['receipts'][0]['status'],'APPLIED',r.json)
+        changes=self.client.get('/api/v1/sync/v2/changes',headers=self.headers_a,
+            query_string={**scope,'stream':'page:inventory','filter_version':1,'after':1})
+        self.assertEqual(changes.json['data']['changes'][0]['aggregate']['regional_name'],edited['regional_name'])
+        snap=self.client.get('/api/v1/sync/v2/snapshot',headers=self.headers_b,
+            query_string={**b,'stream':'page:inventory','filter_version':1})
+        self.assertEqual(snap.status_code,200,snap.json)
+        rows=snap.json['data']['items']
+        names=[r for r in rows if r['aggregate_kind']==kind]
+        self.assertEqual(len(names),1)
+        self.assertEqual(names[0]['aggregate']['regional_name'],edited['regional_name'])
+        self.assertGreater(next(i for i,r in enumerate(rows) if r['aggregate_kind']==kind),next(i for i,r in enumerate(rows) if r['aggregate_kind']=='inv_product'))
+        r=self._push(scope,self.headers_a,2,kind,uid,fn,dict(action='archive',fields=edited),2)
+        self.assertEqual(r.json['data']['receipts'][0]['status'],'APPLIED',r.json)
+        with self.engine.connect() as db:
+            row=db.execute(text('SELECT * FROM mst_regional_names')).mappings().one()
+            self.assertEqual((row['tenant_id'],row['branch_id'],row['entity_host_key'],row['record_version']),(7,11,'103',3))
+            self.assertIsNotNone(row['deleted_at_ms'])
+            self.assertEqual(db.execute(text('SELECT COUNT(*) FROM mst_regional_names')).scalar(),1)
+
+    def test_regional_names_reject_stale_hash_identity_alias_and_cross_branch_parent(self):
+        from app.modules.sync import service
+        from app.core.errors import ApiError
+        scope=self._regional_setup()
+        local={'tid':7,'bid':11,'uid':31}
+        fields=self._regional_fields()
+        with self.engine.begin() as db:
+            fn=lambda uid, f, rev=0: service._v2_apply_regional_name(db,local,uid,dict(action='upsert',fields=f),rev,1234)
+            self.assertEqual(fn('rn-1',fields)[0],'APPLIED')
+            self.assertEqual(fn('rn-2',fields)[0],'CONFLICT')
+            self.assertEqual(fn('rn-1',fields)[0],'CONFLICT')
+            self.assertEqual(fn('rn-bad',{**fields,'source_name_hash':'0'*64})[0],'REJECTED')
+            self.assertEqual(fn('rn-stale',{**fields,'name':'Old','source_name_hash':__import__('hashlib').sha256(b'Old').hexdigest()})[0],'CONFLICT')
+            with self.assertRaises(ApiError): fn('rn-foreign',{**fields,'entity_uid':'host:item:104'})
+            with self.assertRaises(ApiError): service._v2_validate_regional_snapshot('{"xx":"bad"}')
+            service._v2_validate_regional_snapshot('{"ta":"saved"}')
+        # Inventory-only devices must never receive customer translations.
+        caps=self.client.get('/api/v1/sync/v2/capabilities',headers=self.headers_b)
+        self.assertNotIn('regional_name_customer',caps.json['data']['domains'])
 
 
 class FinancialSyncV2Tests(unittest.TestCase):
