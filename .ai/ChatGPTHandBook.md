@@ -910,3 +910,15 @@ Required continuation (do not mark complete):
 7. Verify System, Business and Infrastructure channels; original bills; A ->
    Hosting -> B and B -> Hosting -> A; offline queue replay; auth refresh/restart.
    Moto was disconnected and is not verified. No SQLite or hosting data was cleared.
+
+
+## 2026-12-08 - DEV branch receipt-font media transfer
+
+Owner explicitly approved offline POS font assets and branch-wide custom font-file sync. API work is confined to Dev_v01 and reuses the existing R2 media routes/manifest; no database migration, dependency, shared .env, Hosting_v01, TST, PRD or Publish change.
+
+- `app/modules/media_sync/service.py`: add receipt_font with font/ttf and font/otf MIME types and a 5 MB cap. Only authenticated owners/managers may upload or publish fonts. All authenticated devices in the same branch can read them. New font originals use the existing environment bucket and tenant/branch/device namespace with a full SHA-256 object suffix. Before manifest publication, validate primary branch font scope, extension, stored length, actual SHA-256 and bounded standalone SFNT Unicode Tamil cmap/table structure. Invalid/unavailable originals remain unpublished; image contracts stay unchanged.
+- `app/modules/media_sync/routes.py`: fonts are returned only when GET /api/v1/media/manifest includes include_receipt_fonts=1. Default omission protects older image-only clients. Existing authentication, conditional manifest merge/retry and signed original-download paths are reused.
+- POS Dev_v01 1.3.8+14 stores only font UID/hash/name and built-in font IDs in the existing branch_settings receipt template. Originals travel through media sync; pending/invalid files retain the previous complete local design. A new immutable scoped UID identifies each imported revision, preventing partial font changes from replacing a working design. The client revalidates both incoming and outgoing bytes and rejects cross-branch UIDs.
+- `.ai/tests/test_app_updates.py`: 31/31 tests passed (24 existing plus 7 receipt-font tests). Covers actual route opt-in, same-branch reads, role/extension/size gates, namespace isolation, full-hash object names and corrupt/hash/Latin-only font rejection against fake R2. Actual bundled Noto Sans/Serif Tamil bytes also passed backend validation; Lato correctly failed the Tamil requirement. POS targeted regression: 122/122 tests passed using real bundled fonts and independent local A/B stores with fake HTTP/R2, offline restart/retry and reverse transfer. These are not live hosting/device acceptance.
+
+Deploy this Dev_v01 commit using `bash Scripts/hosting/deploy.sh --dev` from /home/dnatechy/api.kallah.in on Hosting_v01. The existing script stages/tests the candidate, uses the shared root Python virtualenv, fast-forwards only DEV and verifies gateway isolation. No DDL, shared restart, root branch switch, secret overwrite or manual manifest edit is needed. Hosting deployment and live branch custom-font delivery remain unverified until the owner executes the consolidated commands and supplies output; physical print acceptance also remains pending.

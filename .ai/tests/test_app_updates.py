@@ -668,5 +668,156 @@ class LocalDevIsolationTests(unittest.TestCase):
                 self.assertEqual(result["object_key"], "local-dev/" + hosted_voice + "/models/latest.json")
                 self.assertEqual(client.return_value.signed[0][1]["Bucket"], "kallah-dev")
 
+class ReceiptFontMediaTests(unittest.TestCase):
+    """Fake R2 only; bounded SFNT fixture exercises the server wire validator.
+
+    Real font glyph loading and independent-device file transfer are covered by
+    the companion POS tests using the six licensed receipt font assets.
+    """
+
+    @staticmethod
+    def font_bytes(tamil=True):
+        import struct
+        codes = (0x0b85, 0x0ba4, 0x0bbf, 0x0bcd) if tamil else (65, 66)
+        groups = b"".join(struct.pack(">III", code, code, index + 1) for index, code in enumerate(codes))
+        cmap = struct.pack(">HHHHI", 0, 1, 3, 10, 12) + struct.pack(">HHIII", 12, 0, 16 + len(groups), 0, len(codes)) + groups
+        tables = [(b"head", bytes(54)), (b"maxp", bytes(6)), (b"name", bytes(6)),
+                  (b"glyf", bytes(20)), (b"cmap", cmap)]
+        offset = 12 + len(tables) * 16
+        directory, payload = bytearray(), bytearray()
+        for tag, value in tables:
+            directory.extend(struct.pack(">4sIII", tag, 0, offset, len(value)))
+            padded = value + bytes((-len(value)) % 4)
+            payload.extend(padded)
+            offset += len(padded)
+        return struct.pack(">4sHHHH", b"\x00\x01\x00\x00", len(tables), 0, 0, 0) + directory + payload
+
+    def setUp(self):
+        import hashlib
+        from app.core import config
+        from app.modules.media_sync import service as media
+        self.media = media
+        self.font = self.font_bytes()
+        self.sha = hashlib.sha256(self.font).hexdigest()
+        self.session = {"tenant_id": 1, "branch_id": 2, "tenant_code": "T1", "branch_code": "B2",
+                        "device_id": 3, "user_id": 4, "role_code": "owner"}
+        self.objects = {}
+        self.signed = []
+        owner = self
+
+        class R2:
+            def head_object(self, *, Bucket, Key):
+                if Key not in owner.objects:
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "HeadObject")
+                return {"ContentLength": len(owner.objects[Key])}
+
+            def get_object(self, *, Bucket, Key):
+                if Key not in owner.objects:
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+                value = owner.objects[Key]
+                return {"Body": io.BytesIO(value), "ETag": hashlib.md5(value).hexdigest()}
+
+            def put_object(self, *, Bucket, Key, Body, ContentType, **kwargs):
+                owner.objects[Key] = bytes(Body)
+                return {}
+
+            def generate_presigned_url(self, method, *, Params, ExpiresIn):
+                owner.signed.append((method, Params))
+                return "https://r2.test/" + Params["Key"]
+
+        self.r2 = R2()
+        for patcher in (patch.object(config, "_LOCAL_DEV_SETTINGS", None),
+                        patch.object(media, "get_r2_client", return_value=self.r2),
+                        patch.object(media, "bucket_name", return_value="kallah-dev")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def payload(self, **changes):
+        return {"entity_kind": "receipt_font", "entity_uid": "font-version-1",
+                "entity_name": "Tamil Font", "sha256": self.sha,
+                "extension": "ttf", "size_bytes": len(self.font), **changes}
+
+    def publish(self):
+        upload = self.media.create_upload_url(self.session, self.payload())
+        key = upload["object_key"]
+        self.objects[key] = self.font
+        entry = {"entity_kind": "receipt_font", "entity_uid": "font-version-1", "entity_name": "Tamil Font",
+                 "active_sha256": self.sha, "extension": "ttf", "object_key": key, "updated_at_ms": 1000}
+        self.media.upsert_manifest(self.session, {"entries": [entry]})
+        return entry
+
+    def test_owner_font_upload_uses_font_mime_scoped_key_and_full_hash(self):
+        result = self.media.create_upload_url(self.session, self.payload())
+        self.assertEqual(result["content_type"], "font/ttf")
+        self.assertIn("tenants/T1-B2/media/receipt_font/DEV-3/", result["object_key"])
+        self.assertTrue(result["object_key"].endswith(self.sha + ".ttf"))
+        self.assertEqual(self.signed[0][1]["Bucket"], "kallah-dev")
+        self.assertEqual(self.signed[0][1]["ContentType"], "font/ttf")
+
+    def test_font_upload_rejects_staff_mixed_media_extensions_and_oversize(self):
+        from app.core.errors import ApiError
+        with self.assertRaises(ApiError) as denied:
+            self.media.create_upload_url({**self.session, "role_code": "cashier"}, self.payload())
+        self.assertEqual(denied.exception.status, 403)
+        for changes in ({"extension": "png"}, {"entity_kind": "branch"},
+                        {"size_bytes": self.media.MAX_FONT_BYTES + 1}, {"size_bytes": True}):
+            with self.assertRaises(ApiError):
+                self.media.create_upload_url(self.session, self.payload(**changes))
+        image = self.media.create_upload_url(self.session, self.payload(entity_kind="branch", extension="png"))
+        self.assertEqual(image["content_type"], "image/png")
+
+    def test_fonts_are_opt_in_for_old_clients_and_readable_by_same_branch_devices(self):
+        entry = self.publish()
+        self.assertEqual(self.media.get_manifest(self.session)["entries"], [])
+        other = {**self.session, "device_id": 9, "role_code": "cashier"}
+        self.assertEqual(self.media.get_manifest(other, include_receipt_fonts=True)["entries"][0]["active_sha256"], self.sha)
+        self.assertTrue(self.media.create_download_url(other, {"object_key": entry["object_key"]})["available"])
+        self.assertEqual(self.media.get_manifest(other, since_ms=10**20, include_receipt_fonts=True)["entries"], [])
+
+    def test_other_branches_cannot_read_or_publish_font_objects(self):
+        from app.core.errors import ApiError
+        entry = self.publish()
+        other = {**self.session, "branch_id": 3, "branch_code": "B3"}
+        self.assertEqual(self.media.get_manifest(other, include_receipt_fonts=True)["entries"], [])
+        with self.assertRaises(ApiError) as denied:
+            self.media.create_download_url(other, {"object_key": entry["object_key"]})
+        self.assertEqual(denied.exception.status, 403)
+        with self.assertRaises(ApiError):
+            self.media.upsert_manifest(other, {"entries": [entry]})
+
+    def test_corrupt_font_or_hash_is_never_published(self):
+        from app.core.errors import ApiError
+        entry = self.publish()
+        self.objects[entry["object_key"]] = b"bad" + self.font[3:]
+        with self.assertRaises(ApiError) as invalid:
+            self.media.upsert_manifest(self.session, {"entries": [entry]})
+        self.assertEqual(invalid.exception.code, "INVALID_FONT")
+        import hashlib
+        bad = self.font_bytes(tamil=False)
+        self.objects[entry["object_key"]] = bad
+        with self.assertRaises(ApiError):
+            self.media.upsert_manifest(self.session, {"entries": [{**entry, "active_sha256": hashlib.sha256(bad).hexdigest()}]})
+
+    def test_bounded_table_validator_rejects_bad_offsets_and_wrong_extension(self):
+        import struct
+        from app.core.errors import ApiError
+        invalid = bytearray(self.font)
+        struct.pack_into(">I", invalid, 20, len(invalid) + 10)
+        for data, extension in ((invalid, "ttf"), (self.font, "otf"), (b"bad", "ttf")):
+            with self.assertRaises(ApiError):
+                self.media._validate_font_bytes(data, extension)
+
+    def test_authenticated_manifest_route_passes_capability_opt_in(self):
+        from flask import Flask, g
+        from app.modules.media_sync.routes import media_manifest_get
+        app = Flask("receipt-font-test")
+        for query, expected in (("", False), ("?include_receipt_fonts=1", True)):
+            with app.test_request_context("/api/v1/media/manifest" + query):
+                g.auth_session = self.session
+                with patch.object(self.media, "get_manifest", return_value={"entries": []}) as read:
+                    media_manifest_get.__wrapped__()
+                    self.assertEqual(read.call_args.kwargs["include_receipt_fonts"], expected)
+
+
 if __name__ == "__main__":
     unittest.main()
