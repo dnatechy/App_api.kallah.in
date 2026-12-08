@@ -483,3 +483,7 @@ Hosting deployment and SQL execution remain owner controlled. Use Hosting_v01 Sc
 
 
 DEV verification results (2026-12-08): test_operational_sync 35/35 passed, including the two new regional-name actual-route tests; test_app_updates 31/31 passed in a separate process. These use synthetic disposable databases/fake R2. POS targeted 150-test set: 149 passed, then the corrected optional-column export test passed in isolation; analyzer zero errors/warnings. DEV APK v1.3.9+15 com.dnatechy.kallahpos.dev was built and aapt checked (SHA256 8fd173486b2d42b41e46dd1ef1be07fe507c1934c8f64ce5dd4d09a8815022c8). It has not been installed: Moto retains DEV v1.3.8+14. Windows compilation is blocked by the printing plugin's PDFium dependency download. No live deployment, SQL execution, device name sync or physical print acceptance has been claimed.
+
+## 2026-12-09 - Deployment Tracker
+
+Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.
