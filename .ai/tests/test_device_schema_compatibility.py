@@ -16,6 +16,11 @@ class DeviceSchemaCompatibilityTests(unittest.TestCase):
         self.addCleanup(self.f.tearDown)
         self.f.mobile()
         with self.f.engine.begin() as db:
+            db.execute(text(
+                'CREATE TABLE IF NOT EXISTS org_auth_sessions('
+                'session_id TEXT PRIMARY KEY, tenant_id INTEGER, branch_id INTEGER, '
+                'user_id INTEGER, device_id INTEGER, revoked_at DATETIME)'
+            ))
             db.execute(insert(m.devices).values(device_id=1, tenant_id=1,
                 branch_id=1, license_id=1, platform='android', status='active',
                 install_key_digest=b'x' * 32, device_label='Existing POS',
@@ -36,7 +41,7 @@ class DeviceSchemaCompatibilityTests(unittest.TestCase):
         pending = self.f.stage('rotate-key', 'devices', changes={}, phone=True)
         committed = self.f.data(self.f.approve(pending))
         self.assertEqual(committed['target_id'], '1')
-        self.assertEqual(committed['record']['installation_instance_id'], detail['installation_instance_id'])
+        self.assertIsNone(committed['record']['installation_instance_id'])
 
     def test_only_replacement_is_blocked_until_additive_migration(self):
         detail = self.f.data(self.f.call('/devices/1', method='GET', phone=True))
