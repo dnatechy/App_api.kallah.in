@@ -422,6 +422,8 @@ def _upsert_ops_document_item(db, scope: dict, table: str, uid_val: str, row: di
     line_disc = _paise_to_decimal(row.get("discount_paise") or 0)
     line_tax = _paise_to_decimal(row.get("tax_paise") or 0)
     line_tot = _paise_to_decimal(row.get("line_total_paise") or 0)
+    from app.modules.sync.service import _v2_validate_regional_snapshot
+    _v2_validate_regional_snapshot(row.get("regional_names_snapshot_json"))
     pname = str(row.get("item_name_snapshot") or "Item")[:180]
     usym = str(row.get("unit_code_snapshot") or "pcs")[:16]
     del_ms = row.get("deleted_at_ms")

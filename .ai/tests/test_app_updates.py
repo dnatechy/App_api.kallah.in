@@ -668,5 +668,420 @@ class LocalDevIsolationTests(unittest.TestCase):
                 self.assertEqual(result["object_key"], "local-dev/" + hosted_voice + "/models/latest.json")
                 self.assertEqual(client.return_value.signed[0][1]["Bucket"], "kallah-dev")
 
+class ReceiptFontMediaTests(unittest.TestCase):
+    """Fake R2 only; bounded SFNT fixture exercises the server wire validator.
+
+    Real font glyph loading and independent-device file transfer are covered by
+    the companion POS tests using the six licensed receipt font assets.
+    """
+
+    @staticmethod
+    def font_bytes(tamil=True):
+        import struct
+        codes = (0x0b85, 0x0ba4, 0x0bbf, 0x0bcd) if tamil else (65, 66)
+        groups = b"".join(struct.pack(">III", code, code, index + 1) for index, code in enumerate(codes))
+        cmap = struct.pack(">HHHHI", 0, 1, 3, 10, 12) + struct.pack(">HHIII", 12, 0, 16 + len(groups), 0, len(codes)) + groups
+        tables = [(b"head", bytes(54)), (b"maxp", bytes(6)), (b"name", bytes(6)),
+                  (b"glyf", bytes(20)), (b"cmap", cmap)]
+        offset = 12 + len(tables) * 16
+        directory, payload = bytearray(), bytearray()
+        for tag, value in tables:
+            directory.extend(struct.pack(">4sIII", tag, 0, offset, len(value)))
+            padded = value + bytes((-len(value)) % 4)
+            payload.extend(padded)
+            offset += len(padded)
+        return struct.pack(">4sHHHH", b"\x00\x01\x00\x00", len(tables), 0, 0, 0) + directory + payload
+
+    def setUp(self):
+        import hashlib
+        from app.core import config
+        from app.modules.media_sync import service as media
+        self.media = media
+        self.font = self.font_bytes()
+        self.sha = hashlib.sha256(self.font).hexdigest()
+        self.session = {"tenant_id": 1, "branch_id": 2, "tenant_code": "T1", "branch_code": "B2",
+                        "device_id": 3, "user_id": 4, "role_code": "owner"}
+        self.objects = {}
+        self.signed = []
+        owner = self
+
+        class R2:
+            def head_object(self, *, Bucket, Key):
+                if Key not in owner.objects:
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "HeadObject")
+                return {"ContentLength": len(owner.objects[Key])}
+
+            def get_object(self, *, Bucket, Key):
+                if Key not in owner.objects:
+                    raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+                value = owner.objects[Key]
+                return {"Body": io.BytesIO(value), "ETag": hashlib.md5(value).hexdigest()}
+
+            def put_object(self, *, Bucket, Key, Body, ContentType, **kwargs):
+                owner.objects[Key] = bytes(Body)
+                return {}
+
+            def generate_presigned_url(self, method, *, Params, ExpiresIn):
+                owner.signed.append((method, Params))
+                return "https://r2.test/" + Params["Key"]
+
+        self.r2 = R2()
+        for patcher in (patch.object(config, "_LOCAL_DEV_SETTINGS", None),
+                        patch.object(media, "get_r2_client", return_value=self.r2),
+                        patch.object(media, "bucket_name", return_value="kallah-dev")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def payload(self, **changes):
+        return {"entity_kind": "receipt_font", "entity_uid": "font-version-1",
+                "entity_name": "Tamil Font", "sha256": self.sha,
+                "extension": "ttf", "size_bytes": len(self.font), **changes}
+
+    def publish(self):
+        upload = self.media.create_upload_url(self.session, self.payload())
+        key = upload["object_key"]
+        self.objects[key] = self.font
+        entry = {"entity_kind": "receipt_font", "entity_uid": "font-version-1", "entity_name": "Tamil Font",
+                 "active_sha256": self.sha, "extension": "ttf", "object_key": key, "updated_at_ms": 1000}
+        self.media.upsert_manifest(self.session, {"entries": [entry]})
+        return entry
+
+    def test_owner_font_upload_uses_font_mime_scoped_key_and_full_hash(self):
+        result = self.media.create_upload_url(self.session, self.payload())
+        self.assertEqual(result["content_type"], "font/ttf")
+        self.assertIn("tenants/T1-B2/media/receipt_font/DEV-3/", result["object_key"])
+        self.assertTrue(result["object_key"].endswith(self.sha + ".ttf"))
+        self.assertEqual(self.signed[0][1]["Bucket"], "kallah-dev")
+        self.assertEqual(self.signed[0][1]["ContentType"], "font/ttf")
+
+    def test_font_upload_rejects_staff_mixed_media_extensions_and_oversize(self):
+        from app.core.errors import ApiError
+        with self.assertRaises(ApiError) as denied:
+            self.media.create_upload_url({**self.session, "role_code": "cashier"}, self.payload())
+        self.assertEqual(denied.exception.status, 403)
+        for changes in ({"extension": "png"}, {"entity_kind": "branch"},
+                        {"size_bytes": self.media.MAX_FONT_BYTES + 1}, {"size_bytes": True}):
+            with self.assertRaises(ApiError):
+                self.media.create_upload_url(self.session, self.payload(**changes))
+        image = self.media.create_upload_url(self.session, self.payload(entity_kind="branch", extension="png"))
+        self.assertEqual(image["content_type"], "image/png")
+
+    def test_fonts_are_opt_in_for_old_clients_and_readable_by_same_branch_devices(self):
+        entry = self.publish()
+        self.assertEqual(self.media.get_manifest(self.session)["entries"], [])
+        other = {**self.session, "device_id": 9, "role_code": "cashier"}
+        self.assertEqual(self.media.get_manifest(other, include_receipt_fonts=True)["entries"][0]["active_sha256"], self.sha)
+        self.assertTrue(self.media.create_download_url(other, {"object_key": entry["object_key"]})["available"])
+        self.assertEqual(self.media.get_manifest(other, since_ms=10**20, include_receipt_fonts=True)["entries"], [])
+
+    def test_other_branches_cannot_read_or_publish_font_objects(self):
+        from app.core.errors import ApiError
+        entry = self.publish()
+        other = {**self.session, "branch_id": 3, "branch_code": "B3"}
+        self.assertEqual(self.media.get_manifest(other, include_receipt_fonts=True)["entries"], [])
+        with self.assertRaises(ApiError) as denied:
+            self.media.create_download_url(other, {"object_key": entry["object_key"]})
+        self.assertEqual(denied.exception.status, 403)
+        with self.assertRaises(ApiError):
+            self.media.upsert_manifest(other, {"entries": [entry]})
+
+    def test_corrupt_font_or_hash_is_never_published(self):
+        from app.core.errors import ApiError
+        entry = self.publish()
+        self.objects[entry["object_key"]] = b"bad" + self.font[3:]
+        with self.assertRaises(ApiError) as invalid:
+            self.media.upsert_manifest(self.session, {"entries": [entry]})
+        self.assertEqual(invalid.exception.code, "INVALID_FONT")
+        import hashlib
+        bad = self.font_bytes(tamil=False)
+        self.objects[entry["object_key"]] = bad
+        with self.assertRaises(ApiError):
+            self.media.upsert_manifest(self.session, {"entries": [{**entry, "active_sha256": hashlib.sha256(bad).hexdigest()}]})
+
+    def test_bounded_table_validator_rejects_bad_offsets_and_wrong_extension(self):
+        import struct
+        from app.core.errors import ApiError
+        invalid = bytearray(self.font)
+        struct.pack_into(">I", invalid, 20, len(invalid) + 10)
+        for data, extension in ((invalid, "ttf"), (self.font, "otf"), (b"bad", "ttf")):
+            with self.assertRaises(ApiError):
+                self.media._validate_font_bytes(data, extension)
+
+    def test_authenticated_manifest_route_passes_capability_opt_in(self):
+        from flask import Flask, g
+        from app.modules.media_sync.routes import media_manifest_get
+        app = Flask("receipt-font-test")
+        for query, expected in (("", False), ("?include_receipt_fonts=1", True)):
+            with app.test_request_context("/api/v1/media/manifest" + query):
+                g.auth_session = self.session
+                with patch.object(self.media, "get_manifest", return_value={"entries": []}) as read:
+                    media_manifest_get.__wrapped__()
+                    self.assertEqual(read.call_args.kwargs["include_receipt_fonts"], expected)
+
+    def test_route_marked_license_is_rejected_before_database_access(self):
+        from app.core.config import license_key_prefix
+        from app.modules.devices import service as devices
+
+        from app.core import config
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}, clear=True):
+            self.assertEqual(license_key_prefix(), "LT")
+            with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as engine:
+                response = create_app({"TESTING": True}).test_client().post(
+                    "/api/v1/devices/activation-check",
+                    json={"email": "test@example.invalid", "password": "test-password",
+                          "platform": "android", "activation_key": "LD-ABCD-2345",
+                          "installation_key": "DA-ABCD-2345"},
+                )
+                self.assertEqual(response.status_code, 409)
+                engine.assert_not_called()
+
+    def test_all_marked_licenses_match_only_their_own_mount(self):
+        from app.core import config
+        from app.core.config import hosted_environment_identity, license_key_environment, license_key_prefix
+        from app.modules.devices import service as devices
+
+        # Exercise the server-pinned identity without inheriting the actual DEV
+        # Passenger root or its credentials from the machine running this suite.
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            config, "_ROOT", Path(folder) / "app-root"
+        ):
+            for sector, prefix in (("dev", "LD"), ("tst", "LT"), ("prd", "LP")):
+                with self.subTest(sector=sector), patch.dict(
+                    os.environ, {"KALLAH_DEPLOY_ENV": sector}, clear=True
+                ):
+                    self.assertEqual(license_key_prefix(), prefix)
+                    self.assertEqual(license_key_environment(prefix + "-ABCD-2345"), sector)
+                    self.assertIsNone(license_key_environment("LC-ABCD-2345"))
+                    self.assertEqual(hosted_environment_identity()["api_base_url"], "https://api.kallah.in/" + sector)
+                    client = create_app({"TESTING": True}).test_client()
+                    for other in {"LD", "LT", "LP"} - {prefix}:
+                        with patch.object(devices.auth, "require_test_mode"), patch.object(devices, "get_engine") as db:
+                            response = client.post("/api/v1/devices/activation-check", json={
+                                "email": "test@example.invalid", "password": "test-password",
+                                "platform": "android", "activation_key": other + "-ABCD-2345",
+                                "installation_key": "DA-ABCD-2345",
+                            })
+                            self.assertEqual(response.status_code, 409)
+                            db.assert_not_called()
+
+    def test_phase2_identity_comes_from_server_not_request(self):
+        from app.core import config
+        from app.core.config import hosted_environment_identity
+        from app.modules.devices import service as devices
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(config, "_ROOT", Path(folder) / "app-root"), \
+                patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "tst"}, clear=True):
+            app = create_app({"TESTING": True})
+            client = app.test_client()
+            expected = {"environment": "tst", "api_base_url": "https://api.kallah.in/tst"}
+            with patch.object(devices, "activate", return_value={"validated": True}) as check:
+                response = client.post("/api/v1/devices/activation-check", json={"environment": "prd"})
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["data"]["environment"], "tst")
+                self.assertEqual(response.get_json()["data"]["api_base_url"], expected["api_base_url"])
+                check.assert_called_once_with({"environment": "prd"}, check_only=True)
+            with patch.object(devices, "activate", return_value={"activated": True}):
+                response = client.post("/api/v1/devices/activate", json={})
+                self.assertEqual(response.get_json()["data"]["environment"], "tst")
+            self.assertEqual(client.get("/api/v1/health").get_json()["data"]["environment"], "tst")
+            self.assertEqual(client.post("/api/v1/devices/activation-check", json={},
+                headers={"X-Kallah-Env": "prd"}).status_code, 409)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(hosted_environment_identity(), {})
+
+
+
+
+class LocalWindowsDevTests(unittest.TestCase):
+    """No live resources: exercise local setup and DEV-only dispatch in fixtures."""
+
+    @staticmethod
+    def _module(name):
+        import importlib.util
+        from pathlib import Path
+        import sys
+        script = Path(__file__).resolve().parents[1] / "scripts" / "windows" / (name + ".py")
+        spec = importlib.util.spec_from_file_location("test_" + name, script)
+        module = importlib.util.module_from_spec(spec)
+        saved = sys.path[:]
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path[:] = saved
+        return module
+
+    def test_local_router_mounts_dev_and_denies_other_paths(self):
+        from werkzeug.test import Client
+        from werkzeug.wrappers import Response
+        local = self._module("local_dev")
+        seen = []
+
+        def fake(environ, start):
+            seen.append((environ["SCRIPT_NAME"], environ["PATH_INFO"]))
+            start("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
+
+        client = Client(local.dev_only_application(fake), Response)
+        self.assertEqual(client.get("/dev/api/v1/health").status_code, 200)
+        for path in ("/tst/api/v1/health", "/prd/api/v1/health",
+                     "/api/v1/health", "/dev/.env", "/dev/app/core/config.py"):
+            self.assertEqual(client.get(path).status_code, 404)
+        self.assertEqual(seen, [("/dev", "/api/v1/health")])
+
+    def test_local_setup_preserves_settings_and_reuses_tls(self):
+        import ipaddress
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from cryptography import x509
+        local = self._module("setup_local_dev")
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            root = home / "api.kallah.in"
+            root.mkdir()
+            (root / ".vscode").mkdir()
+            (root / ".vscode" / "settings.json").write_text(
+                '{"editor.fontSize": 15}', encoding="utf-8")
+            with patch.object(local, "ROOT", root), patch.object(Path, "home", return_value=home):
+                ips = [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("10.0.2.2")]
+                local.setup_vscode()
+                local.setup_vscode()
+                local.setup_tls(ips)
+                ca_path = home / ".kallah-private" / "local-dev-tls" / "ca.pem"
+                first = ca_path.read_bytes()
+                local.setup_tls(ips)
+                self.assertEqual(first, ca_path.read_bytes())
+                self.assertEqual(json.loads((root / ".vscode" / "settings.json").read_text())["editor.fontSize"], 15)
+                launch = json.loads((root / ".vscode" / "launch.json").read_text())
+                self.assertEqual(len(launch["configurations"]), 1)
+                self.assertIn("\u0024{workspaceFolder}/dev/", launch["configurations"][0]["program"])
+                cert = x509.load_pem_x509_certificate((ca_path.parent / "server.pem").read_bytes())
+                sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+                self.assertEqual(set(sans.get_values_for_type(x509.IPAddress)), set(ips))
+                with self.assertRaises(RuntimeError):
+                    local.setup_tls(ips + [ipaddress.ip_address("192.168.1.2")])
+                self.assertEqual(first, ca_path.read_bytes())
+                self.assertFalse((root / ".env").exists())
+
+
+
+class LocalDevIsolationTests(unittest.TestCase):
+    def test_local_identity_is_distinct_and_hosted_identity_unchanged(self):
+        from unittest.mock import patch
+        import os
+        from app.core import config
+        with patch.dict(os.environ, {"KALLAH_DEPLOY_ENV": "dev"}):
+            with patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+                self.assertEqual(config.hosted_environment_identity()["api_base_url"],
+                                 "https://api.kallah.in/dev")
+            with patch.object(config, "_LOCAL_DEV_SETTINGS", {}):
+                self.assertEqual(config.hosted_environment_identity(),
+                    {"environment": "dev", "api_base_url": "https://local-dev.kallah.invalid/dev"})
+
+    def test_local_configuration_accepts_only_loopback_or_rfc1918_host(self):
+        from app.core import config
+        for address in ("127.0.0.1", "192.168.1.13", "10.1.2.3", "172.16.1.10"):
+            self.assertEqual(config.local_db_host(address), address)
+        for address in ("orient.herosite.pro", "103.102.234.3", "0.0.0.0",
+                        "127.0.0.2", "169.254.1.3", "100.64.1.2", "::1",
+                        "192.168.1.0", "192.168.1.255", "224.1.2.3", "", None):
+            with self.subTest(address=address), self.assertRaises(RuntimeError):
+                config.local_db_host(address)
+        with patch.object(config.os, "name", "nt"), patch.object(config, "_hosted_sector", return_value="dev"):
+            with self.assertRaisesRegex(RuntimeError, "private LAN IPv4"):
+                config.configure_local_dev({"KALLAH_LOCAL_DB_HOST": "orient.herosite.pro"})
+
+
+    def test_local_config_reuses_only_dev_r2(self):
+        from app.core import config
+        values = {
+            "KALLAH_LOCAL_DB_HOST": "127.0.0.1",
+            "KALLAH_LOCAL_DB_NAME": "dnatechy_kallah",
+            "KALLAH_LOCAL_DB_USER": "local_user",
+            "KALLAH_LOCAL_DB_PASSWORD": "test-only-password",
+            "KALLAH_LOCAL_APP_SECRET_KEY": "s" * 32,
+            "KALLAH_LOCAL_KALLAH_SQLITE_KEK_HEX": "01" * 32,
+            "KALLAH_LOCAL_KALLAH_LEASE_PRIVATE_KEY_HEX": "02" * 32,
+            "KALLAH_LOCAL_KALLAH_LICENSE_KEY_KEK_HEX": "03" * 32,
+            "KALLAH_LOCAL_KALLAH_ADMIN_CODE_SECRET_HEX": "04" * 32,
+            "R2_BUCKET_DEV": "kallah-dev",
+            "R2_ACCESS_KEY_ID_DEV": "dev-access",
+            "R2_SECRET_ACCESS_KEY_DEV": "dev-secret",
+            "R2_ENDPOINT_URL": "https://example.r2.cloudflarestorage.com",
+            "R2_BUCKET_TST": "kallah-tst",
+            "R2_ACCESS_KEY_ID_TST": "tst-access",
+            "R2_SECRET_ACCESS_KEY_TST": "tst-secret",
+            "R2_BUCKET_PRD": "kallah",
+            "R2_ACCESS_KEY_ID_PRD": "prd-access",
+            "R2_SECRET_ACCESS_KEY_PRD": "prd-secret",
+            "KALLAH_LOCAL_R2_BUCKET": "ignored-obsolete-bucket",
+        }
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(config.os, "name", "nt"), \
+                patch.object(config, "_hosted_sector", return_value="dev"), \
+                patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+            config.configure_local_dev(values)
+            selected = config._LOCAL_DEV_SETTINGS
+            self.assertEqual(selected["DB_HOST"], "127.0.0.1")
+            self.assertEqual(selected["R2_BUCKET"], "kallah-dev")
+            self.assertEqual(selected["R2_ACCESS_KEY_ID"], "dev-access")
+            self.assertEqual(selected["R2_SECRET_ACCESS_KEY"], "dev-secret")
+            self.assertEqual(selected["R2_ENDPOINT_URL"], values["R2_ENDPOINT_URL"])
+            self.assertFalse(config.local_db_tls_required())
+            lan = {**values, "KALLAH_LOCAL_DB_HOST": "192.168.1.13"}
+            config.configure_local_dev(lan)
+            self.assertEqual(config._LOCAL_DEV_SETTINGS["DB_HOST"], "192.168.1.13")
+            self.assertTrue(config.local_db_tls_required())
+            config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "true"})
+            self.assertFalse(config.local_db_tls_required())
+            self.assertEqual(config._LOCAL_DEV_SETTINGS["R2_BUCKET"], "kallah-dev")
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "yes"})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**lan, "KALLAH_LOCAL_DB_ALLOW_PLAINTEXT_LAN": "true",
+                                            "KALLAH_LOCAL_DB_SSL_CA": "some-ca.pem"})
+            for wrong in ("kallah", "kallah-tst", ""):
+                with self.assertRaises(RuntimeError):
+                    config.configure_local_dev({**values, "R2_BUCKET_DEV": wrong})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**values, "R2_ACCESS_KEY_ID_DEV": "tst-access"})
+            with self.assertRaises(RuntimeError):
+                config.configure_local_dev({**values, "R2_SECRET_ACCESS_KEY_DEV": "prd-secret"})
+
+    def test_shared_bucket_local_mutable_keys_isolated(self):
+        from app.core import config
+        from app.integrations import r2
+        from app.modules.media_sync import service as media
+        from app.modules.voice_models import service as voice
+        session = {"tenant_id": 1, "branch_id": 2, "tenant_code": "T1",
+                   "branch_code": "B2", "device_id": 3}
+        with patch.object(config, "_LOCAL_DEV_SETTINGS", None):
+            hosted_manifest = media._manifest_key(session)
+            hosted_legacy = media._legacy_manifest_key(session)
+            hosted_voice = voice._scope_prefix(session)
+            hosted_branding = r2.branding_key(1, 2, "logo", "00000000-0000-0000-0000-000000000001")
+        with patch.object(config, "_LOCAL_DEV_SETTINGS", {}):
+            self.assertEqual(media._manifest_key(session), "local-dev/" + hosted_manifest)
+            self.assertEqual(media._legacy_manifest_key(session), "local-dev/" + hosted_legacy)
+            self.assertEqual(voice._scope_prefix(session), "local-dev/" + hosted_voice)
+            self.assertEqual(r2.branding_key(1, 2, "logo", "00000000-0000-0000-0000-000000000001"),
+                             "local-dev/" + hosted_branding)
+            with patch.object(media, "get_r2_client", return_value=FakeR2()), \
+                    patch.object(media, "bucket_name", return_value="kallah-dev"):
+                from app.core.errors import ApiError
+                with self.assertRaises(ApiError):
+                    media.create_download_url(session, {"object_key": hosted_manifest})
+                shared = media.create_download_url(session, {"object_key": "catalog/products/example.webp"})
+                self.assertTrue(shared["available"])
+            with patch.object(voice, "get_r2_client", return_value=FakeR2()) as client, \
+                    patch.object(voice, "bucket_name", return_value="kallah-dev"):
+                result = voice.create_upload_url(session, {"kind": "model", "filename": "latest.json",
+                                                           "size_bytes": 100})
+                self.assertEqual(result["object_key"], "local-dev/" + hosted_voice + "/models/latest.json")
+                self.assertEqual(client.return_value.signed[0][1]["Bucket"], "kallah-dev")
+
 if __name__ == "__main__":
     unittest.main()

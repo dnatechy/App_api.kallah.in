@@ -1,6 +1,6 @@
 """Cloudflare R2 presigned original-image sync and curated catalog search.
 
-R2 object layout (original files ONLY — devices crop & cache thumbnails locally):
+R2 object layout (original media files ONLY — devices crop & cache thumbnails locally):
   tenants/{tenant_code}-{branch_code}/media/{entity_kind}/DEV-{device_id}/{clean_name}_{short8}.{ext}
   tenants/{tenant_code}-{branch_code}/media/manifest.json
   catalog/products/{...}.{ext}
@@ -8,7 +8,9 @@ R2 object layout (original files ONLY — devices crop & cache thumbnails locall
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 import re
 import time
 
@@ -21,6 +23,8 @@ UPLOAD_TTL_SECONDS = 300
 DOWNLOAD_TTL_SECONDS = 300
 CATALOG_TTL_SECONDS = 600
 MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB original limit
+MAX_FONT_BYTES = 5 * 1024 * 1024
+FONT_EXTENSIONS = {"ttf": "font/ttf", "otf": "font/otf"}
 
 ALLOWED_ENTITY_KINDS = frozenset({
     "product",
@@ -32,6 +36,7 @@ ALLOWED_ENTITY_KINDS = frozenset({
     "branch",
     "asset",
     "expense",
+    "receipt_font",
 })
 
 ALLOWED_EXTENSIONS = {
@@ -112,11 +117,12 @@ def _validate_kind(kind: str) -> str:
     return clean
 
 
-def _validate_extension(ext: str) -> tuple[str, str]:
+def _validate_extension(ext: str, entity_kind: str = "") -> tuple[str, str]:
     clean = str(ext or "").strip().lower().lstrip(".")
-    if clean not in ALLOWED_EXTENSIONS:
-        raise ApiError(400, "INVALID_EXTENSION", "Unsupported image extension")
-    return clean, ALLOWED_EXTENSIONS[clean]
+    allowed = FONT_EXTENSIONS if entity_kind == "receipt_font" else ALLOWED_EXTENSIONS
+    if clean not in allowed:
+        raise ApiError(400, "INVALID_EXTENSION", "Unsupported font extension" if entity_kind == "receipt_font" else "Unsupported image extension")
+    return clean, allowed[clean]
 
 
 def _manifest_key(session) -> str:
@@ -147,6 +153,10 @@ def _read_manifest(client, bucket: str, key: str) -> dict:
 def _require_media_write_access(session, entity_kind: str) -> None:
     """Ensure the caller has active branch write authority for media mutations."""
     raw_role = _session_field(session, "role_code")
+    if entity_kind == "receipt_font":
+        if str(raw_role or "").strip().lower() not in ("owner", "manager"):
+            raise ApiError(403, "MEDIA_WRITE_DENIED", "Only an owner or manager may upload receipt fonts")
+        return
     if raw_role is None and _session_field(session, "user_id") is None:
         return
     role = str(raw_role or "").strip().lower()
@@ -197,6 +207,107 @@ def _read_manifest_with_etag(client, bucket: str, key: str) -> tuple[dict, str |
         return {"schema": 1, "entries": {}}, None
 
 
+def _validate_font_bytes(data: bytes, extension: str) -> None:
+    """Check bounded Unicode SFNT tables before publishing a branch font."""
+    def invalid():
+        raise ApiError(400, "INVALID_FONT", "A valid Unicode regional TTF/OTF font is required")
+
+    if len(data) < 12 or len(data) > MAX_FONT_BYTES:
+        invalid()
+    expected = b"OTTO" if extension == "otf" else b"\x00\x01\x00\x00"
+    if data[:4] != expected:
+        invalid()
+    count = struct.unpack_from(">H", data, 4)[0]
+    if not 1 <= count <= 128 or 12 + count * 16 > len(data):
+        invalid()
+    tables = {}
+    for index in range(count):
+        tag, _, offset, length = struct.unpack_from(">4sIII", data, 12 + index * 16)
+        if offset + length > len(data) or tag in tables:
+            invalid()
+        tables[tag] = (offset, length)
+    if not {b"head", b"name", b"maxp", b"cmap"}.issubset(tables) or not {b"glyf", b"CFF ", b"CFF2"}.intersection(tables):
+        invalid()
+    cmap, size = tables[b"cmap"]
+    if size < 4:
+        invalid()
+    records = struct.unpack_from(">H", data, cmap + 2)[0]
+    if 4 + records * 8 > size:
+        invalid()
+    subtables = []
+    for index in range(records):
+        platform, encoding, offset = struct.unpack_from(">HHI", data, cmap + 4 + index * 8)
+        if platform != 0 and not (platform == 3 and encoding in (1, 10)):
+            continue
+        if offset + 2 > size:
+            invalid()
+        subtables.append(cmap + offset)
+
+    def has_glyph(code):
+        for base in subtables:
+            fmt = struct.unpack_from(">H", data, base)[0]
+            if fmt == 4:
+                if base + 16 > cmap + size:
+                    invalid()
+                end = base + struct.unpack_from(">H", data, base + 2)[0]
+                segments = struct.unpack_from(">H", data, base + 6)[0] // 2
+                if segments == 0 or end > cmap + size or base + 16 + segments * 8 > end:
+                    invalid()
+                starts = base + 16 + segments * 2
+                deltas, ranges = starts + segments * 2, starts + segments * 4
+                for index in range(segments):
+                    first = struct.unpack_from(">H", data, starts + index * 2)[0]
+                    last = struct.unpack_from(">H", data, base + 14 + index * 2)[0]
+                    if not first <= code <= last:
+                        continue
+                    delta = struct.unpack_from(">h", data, deltas + index * 2)[0]
+                    distance = struct.unpack_from(">H", data, ranges + index * 2)[0]
+                    if distance == 0:
+                        if (code + delta) & 0xffff:
+                            return True
+                    else:
+                        address = ranges + index * 2 + distance + (code - first) * 2
+                        if address + 2 > end:
+                            invalid()
+                        glyph = struct.unpack_from(">H", data, address)[0]
+                        if glyph and (glyph + delta) & 0xffff:
+                            return True
+            elif fmt == 12:
+                if base + 16 > cmap + size:
+                    invalid()
+                end = base + struct.unpack_from(">I", data, base + 4)[0]
+                groups = struct.unpack_from(">I", data, base + 12)[0]
+                if end > cmap + size or base + 16 + groups * 12 > end:
+                    invalid()
+                for index in range(groups):
+                    first, last, glyph = struct.unpack_from(">III", data, base + 16 + index * 12)
+                    if first <= code <= last and glyph + code - first:
+                        return True
+        return False
+
+    if not any(all(has_glyph(code) for code in script) for script in (
+            (0x0b85, 0x0ba4, 0x0bbf, 0x0bcd), (0x0924, 0x093f, 0x094d),
+            (0x0d24, 0x0d3f, 0x0d4d), (0x0c24, 0x0c3f, 0x0c4d),
+            (0x0ca4, 0x0cbf, 0x0ccd), (0x09a4, 0x09bf, 0x09cd))):
+        invalid()
+
+
+def _validate_receipt_font_object(client, bucket, key, extension, expected_sha):
+    try:
+        head = client.head_object(Bucket=bucket, Key=key)
+        length = int(head.get("ContentLength") or 0)
+        if not 12 <= length <= MAX_FONT_BYTES:
+            raise ApiError(400, "INVALID_FONT", "Receipt font exceeds the permitted size")
+        data = client.get_object(Bucket=bucket, Key=key)["Body"].read(MAX_FONT_BYTES + 1)
+        if len(data) != length or hashlib.sha256(data).hexdigest() != expected_sha:
+            raise ApiError(400, "INVALID_FONT", "Receipt font hash or size mismatch")
+        _validate_font_bytes(data, extension)
+    except ApiError:
+        raise
+    except Exception:
+        raise ApiError(503, "MEDIA_STORAGE_UNAVAILABLE", "Uploaded receipt font is not available yet") from None
+
+
 def create_upload_url(session, payload: dict) -> dict:
     entity_kind = _validate_kind(payload.get("entity_kind", ""))
     _require_media_write_access(session, entity_kind)
@@ -206,14 +317,15 @@ def create_upload_url(session, payload: dict) -> dict:
     if not _SHA256_RE.fullmatch(sha256):
         raise ApiError(400, "INVALID_SHA256", "sha256 must be 64 lowercase hex characters")
 
-    ext, content_type = _validate_extension(payload.get("extension", ""))
+    ext, content_type = _validate_extension(payload.get("extension", ""), entity_kind)
     size_bytes = payload.get("size_bytes")
-    if type(size_bytes) is not int or size_bytes <= 0 or size_bytes > MAX_IMAGE_BYTES:
-        raise ApiError(400, "INVALID_SIZE", "size_bytes must be between 1 byte and 20 MB")
+    limit = MAX_FONT_BYTES if entity_kind == "receipt_font" else MAX_IMAGE_BYTES
+    if type(size_bytes) is not int or size_bytes <= 0 or size_bytes > limit:
+        raise ApiError(400, "INVALID_SIZE", "Font must be between 1 byte and 5 MB" if entity_kind == "receipt_font" else "size_bytes must be between 1 byte and 20 MB")
 
     entity_name = str(payload.get("entity_name") or "").strip()
     name_slug = _safe_name_slug(entity_name, entity_kind)
-    short_hash = sha256[:8]
+    short_hash = sha256 if entity_kind == "receipt_font" else sha256[:8]
 
     prefix = _scope_prefix(session)
     device_seg = _device_folder(session)
@@ -296,13 +408,18 @@ def upsert_manifest(session, payload: dict) -> dict:
         if active_sha256:
             if not _SHA256_RE.fullmatch(active_sha256):
                 raise ApiError(400, "INVALID_SHA256", "active_sha256 must be 64 hex characters")
-            extension, _ = _validate_extension(extension)
+            extension, _ = _validate_extension(extension, entity_kind)
             in_scope = (
                 object_key.startswith(f"{primary_prefix}/")
                 or object_key.startswith(f"{legacy_prefix}/")
             )
             if not in_scope or ".." in object_key:
                 raise ApiError(403, "INVALID_OBJECT_KEY", "object_key outside tenant branch media scope")
+            if entity_kind == "receipt_font":
+                if not object_key.startswith(f"{primary_prefix}/receipt_font/") or not object_key.endswith(f".{extension}"):
+                    raise ApiError(403, "INVALID_OBJECT_KEY", "Receipt font outside branch font scope")
+                _validate_receipt_font_object(client, bucket, object_key, extension, active_sha256)
+
         else:
             object_key = ""
             extension = ""
@@ -376,7 +493,7 @@ def upsert_manifest(session, payload: dict) -> dict:
     }
 
 
-def get_manifest(session, since_ms: int = 0) -> dict:
+def get_manifest(session, since_ms: int = 0, include_receipt_fonts: bool = False) -> dict:
     m_key = _manifest_key(session)
     legacy_key = _legacy_manifest_key(session)
     client, bucket = get_r2_client(), bucket_name()
@@ -397,6 +514,8 @@ def get_manifest(session, since_ms: int = 0) -> dict:
 
     out = []
     for entry in merged.values():
+        if entry.get("entity_kind") == "receipt_font" and not include_receipt_fonts:
+            continue
         ts = int(entry.get("updated_at_ms") or 0)
         srv_ts = int(entry.get("server_updated_at_ms") or ts)
         if since_ms > 0 and max(ts, srv_ts) <= since_ms:

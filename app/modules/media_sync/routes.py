@@ -35,7 +35,10 @@ def media_manifest_get():
         since_ms = max(0, int(raw_since))
     except ValueError:
         since_ms = 0
-    return success(service.get_manifest(g.auth_session, since_ms=since_ms))
+    return success(service.get_manifest(
+        g.auth_session, since_ms=since_ms,
+        include_receipt_fonts=request.args.get("include_receipt_fonts") == "1",
+    ))
 
 
 @blueprint.post("/media/download-url")
