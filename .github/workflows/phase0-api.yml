@@ -1,13 +1,13 @@
 name: Phase 0 API unit tests
 on:
   push:
-    branches: [phase0-sync-api, phase1-inventory-api, phase1-stock-ledger-api, phase01-device-qa-policy, Dev_v01, Test_v01, prd_v01, Publish]
+    branches: [phase0-sync-api, phase1-inventory-api, phase1-stock-ledger-api, phase01-device-qa-policy, Dev_v01, Test_v01, Publish]
   pull_request:
     branches: [Publish]
   workflow_dispatch:
 jobs:
   python-tests:
-    if: github.ref_name != 'Test_v01' && github.ref_name != 'Dev_v01' && github.ref_name != 'prd_v01'
+    if: github.ref_name != 'Test_v01' && github.ref_name != 'Dev_v01'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -20,7 +20,7 @@ jobs:
       - run: bash .ai/ci/phase0-api.sh 2
       - run: bash .ai/ci/phase0-api.sh 3
   mysql-concurrency:
-    if: github.ref_name != 'Test_v01' && github.ref_name != 'Dev_v01' && github.ref_name != 'prd_v01'
+    if: github.ref_name != 'Test_v01' && github.ref_name != 'Dev_v01'
     name: database-concurrency (${{ matrix.engine }})
     runs-on: ubuntu-latest
     strategy:
@@ -82,7 +82,7 @@ jobs:
         run: bash .ai/ci/phase0-api.sh 12
 
   environment-isolation:
-    if: github.ref_name == 'Test_v01' || github.ref_name == 'Dev_v01' || github.ref_name == 'prd_v01'
+    if: github.ref_name == 'Test_v01' || github.ref_name == 'Dev_v01'
     name: Phase 1 environment isolation checks
     runs-on: ubuntu-latest
     permissions:
