@@ -84,3 +84,13 @@ Verification run locally:
 - Local WSGI gateway + real isolated `prd` child app dispatch (`werkzeug.test.Client`, forwarding mocked in-process on Windows due to POSIX `pass_fds` absence): `verify_prd_updates` (`android` & `windows` GET/HEAD signed URLs OK, `400` invalid query, `409` mismatch, `405` methods), `/prd/api/v1/health` (`200 prd`), `/prd/api/v1/sync/pull` (`401 AUTH_REQUIRED`), common `LP-` `activation-check` (`400`), `/prd/api/v1/admin/mobile/login-challenge` (`405`, reaching `prd` worker rather than `503`), and `X-Kallah-Env` conflict (`409 ENVIRONMENT_MISMATCH`) — all passed.
 
 Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --common` on cPanel, and confirm `KALLAH_PLATFORM_ADMIN_ENABLED_PRD=true` and `KALLAH_ADMIN_CODE_SECRET_HEX_PRD` in `~/api.kallah.in/.env`.
+
+## 2026-12-09 — Hosting TST submodule pointer promotion (`561ece8` -> `Test_v01`)
+
+Promoted verified `Dev_v01` (`2fdf531`: receipt font media sync `bece9cb`, common regional-name v2 sync `1516da6`, `test_device_schema_compatibility` fixture fix `2fdf531`, plus `20261208_regional_names.sql`) onto `Test_v01` and advanced only the `tst` submodule pointer in `Hosting_v01`. `dev`, `prd`, and `Publish` remain untouched.
+
+Verification run on `Test_v01`:
+- `python -m compileall -q app .ai/tests .ai/scripts`: passed.
+- Isolated unit suites (`PYTHONPATH=.;.ai/tests;.ai/scripts`): `test_app_updates` (34/34) and `test_device_system_sync` + `test_device_business_identity` + `test_secret_recovery` + `test_device_schema_compatibility` + `test_operational_sync` (77/77) — **111/111 passed**.
+
+Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --tst` on cPanel (and apply additive `20261208_regional_names.sql` on `dnatechy_kallah_tst` if regional names table is needed), then run manual TST POS acceptance.
