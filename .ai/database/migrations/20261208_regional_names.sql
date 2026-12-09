@@ -1,8 +1,8 @@
--- DEV ONLY: existing hosted DEV database dnatechy_kallah.
+-- TST ONLY: existing hosted TST database dnatechy_kallah_tst.
 -- Additive migration; retains existing records and pending commands.
 -- Polymorphic entity references are resolved through syn_replica_identity by the API.
--- Do not import this migration into TST, PRD or the legacy Publish database.
-USE `dnatechy_kallah`;
+-- Do not import this migration into DEV, PRD or the legacy Publish database.
+USE `dnatechy_kallah_tst`;
 
 CREATE TABLE IF NOT EXISTS `mst_regional_names` (
   `tenant_id` BIGINT NOT NULL,
