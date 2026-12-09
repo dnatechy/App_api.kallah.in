@@ -94,3 +94,13 @@ Verification run on `Test_v01`:
 - Isolated unit suites (`PYTHONPATH=.;.ai/tests;.ai/scripts`): `test_app_updates` (34/34) and `test_device_system_sync` + `test_device_business_identity` + `test_secret_recovery` + `test_device_schema_compatibility` + `test_operational_sync` (77/77) — **111/111 passed**.
 
 Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --tst` on cPanel (and apply additive `20261208_regional_names.sql` on `dnatechy_kallah_tst` if regional names table is needed), then run manual TST POS acceptance.
+
+## 2026-12-09 — Hosting PRD submodule pointer promotion (`b46029d` -> `prd_v01`)
+
+Promoted owner-approved `Test_v01` (`5840671`: receipt font media sync, common regional-name v2 sync, `test_device_schema_compatibility` fixture fix, plus `20261208_regional_names.sql`) onto `prd_v01` and advanced only the `prd` submodule pointer in `Hosting_v01`. `dev`, `tst`, and `Publish` remain untouched.
+
+Verification run on `prd_v01`:
+- `python -m compileall -q app .ai/tests .ai/scripts`: passed.
+- Isolated unit suites (`PYTHONPATH=.;.ai/tests;.ai/scripts`): `test_app_updates` (34/34) and `test_device_system_sync` + `test_device_business_identity` + `test_secret_recovery` + `test_device_schema_compatibility` + `test_operational_sync` (77/77) — **111/111 passed**.
+
+Pending hosting deployment: run `cd ~/api.kallah.in && bash Scripts/hosting/deploy.sh --prd --approve-prd` on cPanel (and apply `20261208_regional_names.sql` on `dnatechy_kallah_prd` if needed), then run PRD R2 BATs (`android-publish.bat` / `windows-publish.bat`) for `Prd_v01`.
