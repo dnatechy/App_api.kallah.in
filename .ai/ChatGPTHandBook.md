@@ -580,3 +580,8 @@ Owner 2026-12-10: "athulam panatha na manual ah test paniten nee test ku move pa
 Python syntax and existing isolated test_device_system_sync: 22/22 PASS. App code matches approved DEV source exactly. TST-specific regional migration/database selection and prior tracker/handbook history retained. Hosting deploy/health, target DB/R2 and device sync remain WAITING_OUTPUT/NOT_STARTED until actual owner output; use root Hosting_v01 deployment --tst only.
 
 Known source limitations preserved for TST testing: (1) voidPostedBill sends financial tombstones which the current API financial-graph guard rejects; local bill deletion is not proof of successful hosting/peer sync. (2) FeatureJsonStore uses inventory.products.update (not in InventoryFunctionKeys) and catches write failures / offline incompatibility by persisting locally as SYNCED without enqueuing; branch print-setting delivery is not certified. These need separate corrective work; this source promotion does not fix or certify them.
+
+
+## 2026-12-10 - TST hosting checkpoint
+
+PROM-20261210-DEV-TST: owner output confirms live Test_v01@e2d7a87e32f766fcbf39daa1458a5f84c5dd7851, 34/34 staging tests and scoped API/DB/R2 smoke PASS. Final common verifier stopped at JSON decoding during its PRD unsupported-method checks; the actual HTTP status is unknown. Original wrapper post-snapshot assertions did not run. See Deployment Tracker for evidence and recovery verification; no redeploy, gateway/PRD change, SQL, full schema/device acceptance or overall PASS is claimed.
