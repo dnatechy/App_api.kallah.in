@@ -204,6 +204,9 @@ REPLICABLE_BRANCH_SETTING_KEYS = frozenset({
     "admin.business.locale_defaults",
     "admin.security.session_policy",
     "inventory.stock_policy",
+    "inventory.print_categories",
+    "inventory.product_print_rules",
+    "ext.feature_config",
 })
 
 

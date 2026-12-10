@@ -569,3 +569,12 @@ POS handoff that treated missing row caps as a blocking policy prerequisite.
 ## 2026-12-09 - Deployment Tracker
 
 Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.
+
+
+## 2026-12-10 - Approved TST to PRD print-settings dependency
+
+PROM-20261210-TST-PRD; Test_v01@6a4fa3567a59cad98f8cf1a7cf55da7ea7630b70 -> prd_v01 base 1ec4befa4ea1014af5a917c531693b762a9011f8, SELF:PROM-20261210-TST-PRD-API. Only runtime change: app/modules/devices/system_sync.py allows inventory.print_categories, inventory.product_print_rules, ext.feature_config in existing ops_branch_settings replication. Retain PRD regional SQL database selection and target-only project history. No schema/API routing/auth/dependency/key changes.
+
+Owner 2026-12-10 explicitly requested moving current TST to PRD and bypassing testing/release gates for this release while preparing the R2 publish process. This scoped override authorizes source promotion/process preparation without another preview or ACCEPTED run; missing tests are not fabricated as PASS. Existing branch/package/bucket/hash guards remain enabled. No R2 upload or live hosting operation is performed by this source task.
+
+G1 PASS: 22/22 existing isolated System Sync tests (synthetic resources only), Python syntax and exact app-source parity; PRD SQL preserved. Live PRD deployment/schema/API/device acceptance remains unverified; existing gateway --prd mechanism is the only deployment path. Common verifier PUT 403 is tracked separately; no shared gateway/.env/Publish change. Known source limitations carried unchanged: posted-bill soft deletion emits financial tombstones rejected by the current API; FeatureJsonStore can fall back to local SYNCED settings without queuing. Online peer sales/payment success does not certify these separate flows.
