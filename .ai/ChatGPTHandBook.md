@@ -569,3 +569,14 @@ POS handoff that treated missing row caps as a blocking policy prerequisite.
 ## 2026-12-09 - Deployment Tracker
 
 Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.
+
+
+## 2026-12-10 - Latest approved DEV to TST print-settings dependency
+
+PROM-20261210-DEV-TST; Tracker-ID PROM-20261210-DEV-TST-API. Dev_v01@5dd0bca2d9fb7c1960ee16c6ce754f2232210789 -> Test_v01 base 78c5914090d91760977f96f8c5e076518ce0d319, single squash promotion commit. Existing system_sync.py branch-setting allowlist gains inventory.print_categories, inventory.product_print_rules, ext.feature_config; POS source dependency 508e05c9a5e8d8c1f96e958953673f6f51555ea6. Existing ops_branch_settings is reused; no new SQL/table/dependency or shared environment change.
+
+Owner 2026-12-10: "athulam panatha na manual ah test paniten nee test ku move panalam". Owner reports manual DEV testing and explicitly requests immediate TST promotion without another preview/acceptance round; this overrides the earlier preview and exact automated DEV acceptance gate for this batch only. No fabricated per-case PASS or automated ACCEPTED run.
+
+Python syntax and existing isolated test_device_system_sync: 22/22 PASS. App code matches approved DEV source exactly. TST-specific regional migration/database selection and prior tracker/handbook history retained. Hosting deploy/health, target DB/R2 and device sync remain WAITING_OUTPUT/NOT_STARTED until actual owner output; use root Hosting_v01 deployment --tst only.
+
+Known source limitations preserved for TST testing: (1) voidPostedBill sends financial tombstones which the current API financial-graph guard rejects; local bill deletion is not proof of successful hosting/peer sync. (2) FeatureJsonStore uses inventory.products.update (not in InventoryFunctionKeys) and catches write failures / offline incompatibility by persisting locally as SYNCED without enqueuing; branch print-setting delivery is not certified. These need separate corrective work; this source promotion does not fix or certify them.
