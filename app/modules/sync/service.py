@@ -4667,6 +4667,120 @@ def v2_checkpoints(session: dict, body: dict) -> dict:
     }
 
 
+def _v2_check_sale_rows(db, scope, uid, rows, canonical_rows):
+    """Compare mapped values with physical rows, not the stored receipt."""
+    from decimal import Decimal, InvalidOperation
+
+    root = _v2_graph_host(db, scope, "row:pos_sales", uid, "ops_documents", "document_id")
+    if root["doc_type"] != "sale":
+        return False
+    expected = {(e["table"], e["uid_val"]) for e in canonical_rows}
+    if {(e["table"], e["uid_val"]) for e in rows} != expected:
+        return False
+    if ("pos_sales", uid) not in expected or sum(e["table"] == "pos_sales" for e in rows) != 1:
+        return False
+
+    def same(actual, value):
+        if actual is None or value is None:
+            return actual is value
+        if isinstance(actual, Decimal):
+            try:
+                return actual == Decimal(str(value))
+            except InvalidOperation:
+                return False
+        return str(actual) == str(value)
+
+    for entry in rows:
+        table, row = entry["table"], entry["row"]
+        host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
+        actual = _v2_graph_host(db, scope, "row:" + table, entry["uid_val"], host_table, idcol)
+        if any(not same(actual.get(key), value) for key, value in values.items()):
+            return False
+    for table, source in (
+        ("ops_document_items", "pos_sale_lines"),
+        ("fin_payments", "fin_payments"),
+        ("inv_stock_movements", "inv_stock_movements"),
+    ):
+        count = db.execute(text(
+            f"SELECT COUNT(*) FROM {table} WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc"
+        ), {**scope, "doc": root["document_id"]}).scalar_one()
+        if count != sum(e["table"] == source for e in rows):
+            return False
+    return True
+
+
+def v2_record_check(session: dict, body: dict) -> dict:
+    domain, uid, local = body.get("aggregate_kind"), body.get("aggregate_uid"), body.get("local")
+    if domain not in ("sales_document", "customer"):
+        raise ApiError(400, "RECORD_CHECK_UNSUPPORTED", "Record type is not supported")
+    _v2_graph_uid(uid)
+    engine = get_engine()
+    with engine.begin() as db:
+        if not _v2_has_schema(db):
+            raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+        scope, _, decisions, _, installation, branch = _v2_load_context(
+            db, session, lock_branch=True, engine=engine
+        )
+        epoch = branch["replica_epoch"]
+        if not epoch:
+            raise ApiError(409, "REPLICA_SCOPE_MISMATCH", "Sync capabilities must be checked first")
+        _v2_verify_scope(body, scope, installation, epoch)
+        if domain not in _v2_enabled_domains_for_policy(decisions, db):
+            raise ApiError(403, "RECORD_CHECK_FORBIDDEN", "Record access is unavailable")
+        reply = {**_v2_scope_envelope(scope, installation, epoch),
+                 "aggregate_kind": domain, "aggregate_uid": uid}
+        identity = _v2_get_identity(db, scope["bid"], domain, uid)
+        if identity and int(identity["tenant_id"]) != int(scope["tid"]):
+            raise ApiError(403, "RECORD_CHECK_FORBIDDEN", "Record access is unavailable")
+        if domain == "customer":
+            if not isinstance(local, dict):
+                raise ApiError(400, "INVALID_RECORD", "Customer fields are required")
+            row = db.execute(text("""
+                SELECT customer_code, customer_name, contact_name, phone_e164,
+                       email, address_line, gstin, status, record_version
+                FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
+                AND (customer_id=:id OR client_record_id=:record)
+                ORDER BY CASE WHEN customer_id=:id THEN 0 ELSE 1 END LIMIT 1
+            """), {**scope, "id": str(identity["host_key"]) if identity else "0",
+                   "record": uid}).mappings().first()
+            if row is None:
+                return {**reply, "status": "missing", "revision": None if identity else 0}
+            aggregate = dict(row)
+            revision = int(identity["server_revision"] if identity else aggregate["record_version"])
+            del aggregate["record_version"]
+            aggregate.update(customer_uid=uid, deleted=row["status"] == "deleted")
+            # Newly created POS profiles do not store the generated host code.
+            expected = dict(aggregate)
+            if "customer_code" not in local:
+                del expected["customer_code"]
+            return {**reply, "status": "match" if expected == local else "different",
+                    "revision": revision, "aggregate": aggregate}
+
+        if not identity:
+            return {**reply, "status": "missing", "revision": 0}
+        source = db.execute(text("""
+            SELECT after_patch FROM ops_revision_audit
+            WHERE tenant_id=:tid AND branch_id=:bid
+              AND aggregate_kind='sales_source' AND aggregate_uid=:record
+            ORDER BY rev_no DESC LIMIT 1
+        """), {**scope, "record": uid}).scalar()
+        if source is None:
+            return {**reply, "status": "unverified"}
+        try:
+            saved = json.loads(source)
+            canonical = _v2_financial_projection(db, scope, saved)
+            canonical_rows = _v2_financial_graph(canonical, domain)
+            local_rows = _v2_financial_graph({"canonical_graph": {"version": 1, "rows": local}}, domain)
+            if _v2_check_sale_rows(db, scope, uid, local_rows, canonical_rows):
+                return {**reply, "status": "match"}
+            if _v2_check_sale_rows(db, scope, uid, canonical_rows, canonical_rows):
+                return {**reply, "status": "different", "aggregate": canonical,
+                        "revision": int(identity["server_revision"])}
+        except (ApiError, ValueError, KeyError, TypeError, RecursionError):
+            pass
+        return {**reply, "status": "unverified"}
+
+
 def v2_snapshot(session: dict, args) -> dict:
     from uuid import uuid4
     from app.core.device_crypto import lease_key_id, sign_snapshot_manifest

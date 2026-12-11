@@ -144,6 +144,25 @@ def v2_commands():
     return response
 
 
+@blueprint.post("/sync/v2/record-check")
+@require_authentication
+def v2_record_check():
+    import json
+
+    raw = request.stream.read(768 * 1024 + 1)
+    if len(raw) > 768 * 1024:
+        raise ApiError(413, "RECORD_CHECK_TOO_LARGE", "Record check exceeds the supported size")
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    response = make_response(success(service.v2_record_check(g.auth_session, body)))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @blueprint.get("/sync/v2/changes")
 @require_authentication
 def v2_changes():

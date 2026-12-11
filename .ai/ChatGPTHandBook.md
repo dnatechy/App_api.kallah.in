@@ -1,3 +1,9 @@
+## 2026-12-11 - DEV single-record sync verification
+
+Authenticated `POST /api/v1/sync/v2/record-check` validates activation, installation, branch, epoch and the enabled business domain. It reads one customer master or one sales graph, compares hosting records against the portable POS copy, and can return canonical data for a newer revision. Sale verification reads physical bills, lines, payments, inventory movements and the linked evidence without trusting an APPLIED receipt. App and API must both have this feature for the cloud action to verify a record. The write path remains the normal signed/idempotent commands endpoint.
+
+Verified 13 synthetic FinancialSyncV2Tests, including mismatched customer fields, a wrong branch, an absent bill and a missing payment behind an existing receipt. DEV hosting/device acceptance remains pending. No schema migration is needed. The first supported domains are customer and sales_document.
+
 ## 2026-12-06 — Full LOCAL DEV Sync Audit & P0–P3 Implementation (Dev_v01)
 
 Paired with POS `v1.0.1` and Admin `Dev_v01`. Implemented canonical v2 graph replication for all 12 extended modules (`app/modules/sync/business/module_graphs.py`), enabled all 26 domains dynamically gated by branch policy/schema in `app/modules/sync/service.py`, added `scanned_through` checkpoint advancement and bounded snapshot overflow protection (`413 SNAPSHOT_TOO_LARGE`), and enforced cross-tenant `mst_units` protection, `allow_negative_stock` policy checks, `work_items` approval RBAC, and Media/Voice RBAC + R2 ETag manifest optimistic concurrency (`app/modules/media_sync/service.py`, `app/modules/voice_models/service.py`). Fixed `role_feature_batch.py` 3-arg `m.bump(...)` and active-license queries, and `management.py` `role_defaults` evaluation.

@@ -2437,6 +2437,46 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(response.json["data"]["receipts"][0]["status"], "APPLIED", response.json)
 
+    def test_record_check_uses_canonical_bill_and_payment_rows(self):
+        rows = self.bill()
+
+        def check(local, **scope):
+            return self.client.post(
+                "/api/v1/sync/v2/record-check", headers=self.headers_a,
+                json={**self.scope, **scope, "aggregate_kind": "sales_document",
+                      "aggregate_uid": "sale-a", "local": local},
+            )
+
+        self.assertEqual(check(rows).json["data"]["status"], "missing")
+        posted = self.send(rows)
+        self.applied(posted)
+        self.assertEqual(check(rows).json["data"]["status"], "match")
+        self.assertEqual(check(rows[:-1]).json["data"]["status"], "different")
+        self.assertEqual(check(rows, branch_uid="99").status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM fin_payments"))
+        self.assertEqual(check(rows).json["data"]["status"], "unverified")
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar_one(), 1)
+
+    def test_record_check_customer_compares_locally_editable_fields(self):
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE mst_customers SET client_record_id='customer-a', address_line='Office' WHERE customer_id=105"))
+        local = dict(customer_uid="customer-a", customer_name="Customer",
+                     contact_name=None, phone_e164=None, email=None,
+                     address_line="Office", gstin=None, status="active", deleted=False)
+
+        def check():
+            return self.client.post(
+                "/api/v1/sync/v2/record-check", headers=self.headers_a,
+                json={**self.scope, "aggregate_kind": "customer",
+                      "aggregate_uid": "customer-a", "local": local},
+            )
+
+        self.assertEqual(check().json["data"]["status"], "match")
+        local["address_line"] = "Device copy"
+        self.assertEqual(check().json["data"]["status"], "different")
+
     def test_sales_bidirectional_canonical_rows_replay_snapshot(self):
         rows = self.bill()
         op = str(uuid4())
