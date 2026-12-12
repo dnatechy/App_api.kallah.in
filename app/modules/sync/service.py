@@ -4705,6 +4705,10 @@ def _v2_sale_row_diff(db, scope, uid, rows, canonical_rows):
         host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
         actual = _v2_graph_host(db, scope, "row:" + table, entry["uid_val"], host_table, idcol)
         for key, value in values.items():
+            # Native sync bookkeeping columns already excluded by _v2_apply_graph
+            # when checking whether business data changed.
+            if table in _V2_GRAPH_NATIVE and key in ("modified_at_ms", "record_version"):
+                continue
             if not same(actual.get(key), value):
                 diffs.append(f"{table}.{key}")
                 if len(diffs) >= 8:
@@ -4819,6 +4823,86 @@ def v2_record_check(session: dict, body: dict) -> dict:
         except (ApiError, ValueError, KeyError, TypeError, RecursionError):
             return {**reply, "status": "unverified", "reason": "comparison_error"}
         return {**reply, "status": "unverified", "reason": "canonical_check_failed"}
+
+
+def v2_report_issue(session: dict, body: dict) -> dict:
+    """Persist a bounded device sync issue report into ops_revision_audit."""
+    from uuid import uuid4
+    from sqlalchemy import inspect as sa_inspect
+
+    domain = str(body.get("aggregate_kind") or "unknown")[:48]
+    uid = str(body.get("aggregate_uid") or "")[:96]
+    if not uid:
+        raise ApiError(400, "INVALID_REPORT", "aggregate_uid is required")
+    status = str(body.get("status") or "error")[:32]
+    reason = str(body.get("reason") or "")[:80] or None
+    message = str(body.get("message") or "")[:1000]
+    label = str(body.get("label") or "")[:64] or None
+    diff = body.get("diff")
+    if not isinstance(diff, dict):
+        diff = None
+    now_ms = _v2_now_ms()
+    record_uid = "sissue-" + uuid4().hex
+    operation_uid = uuid4().hex
+    engine = get_engine()
+    with engine.begin() as db:
+        scope, _, _, _, installation, _ = _v2_load_context(
+            db, session, lock_branch=False, engine=engine
+        )
+        if not sa_inspect(db).has_table("ops_revision_audit"):
+            raise ApiError(503, "AUDIT_TABLE_REQUIRED", "ops_revision_audit is not installed")
+        agg_uid = f"{domain}:{uid}"[:120]
+        last_rev = db.execute(
+            text(
+                "SELECT COALESCE(MAX(rev_no), 0) FROM ops_revision_audit "
+                "WHERE tenant_id=:tid AND branch_id=:bid "
+                "AND aggregate_kind='sync_issue_report' AND aggregate_uid=:agg"
+            ),
+            {**scope, "agg": agg_uid},
+        ).scalar_one()
+        payload = {
+            "tenant_uid": str(scope["tid"]),
+            "branch_uid": str(scope["bid"]),
+            "device_uid": str(scope["did"]),
+            "actor_uid": str(scope["uid"]),
+            "installation_uid": str(installation),
+            "aggregate_kind": domain,
+            "aggregate_uid": uid,
+            "label": label,
+            "status": status,
+            "reason": reason,
+            "diff": diff,
+            "message": message,
+            "reported_at_ms": now_ms,
+        }
+        db.execute(
+            text(
+                "INSERT INTO ops_revision_audit "
+                "(tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,"
+                "actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,"
+                "record_version,modified_at_ms) "
+                "VALUES(:tid,:bid,:rec,'sync_issue_report',:agg,:rev,"
+                ":actor,:device,:op,:now,NULL,:body,1,:now)"
+            ),
+            {
+                **scope,
+                "rec": record_uid,
+                "agg": agg_uid,
+                "rev": int(last_rev) + 1,
+                "actor": str(scope["uid"]),
+                "device": str(scope["did"]),
+                "op": operation_uid,
+                "now": now_ms,
+                "body": json.dumps(payload, separators=(",", ":")),
+            },
+        )
+    return {
+        "reported": True,
+        "report_id": record_uid,
+        "stored_in": "ops_revision_audit",
+        "aggregate_kind": domain,
+        "aggregate_uid": uid,
+    }
 
 
 def v2_snapshot(session: dict, args) -> dict:

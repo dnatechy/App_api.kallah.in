@@ -960,3 +960,11 @@ Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before pr
   - Normalized `Decimal` and `datetime`/`isoformat(sep=" ")` / `.000000` comparisons identically to `_v2_apply_graph`.
   - Added bounded `diff` (`missing`, `extra`, `diffs`, `counts`) when `status == "different"` (both `sales_document` and `customer`) and explicit `reason` (`missing_source_audit`, `canonical_check_failed`, `comparison_error`) when `status == "unverified"`.
 - Verification: `FinancialSyncV2Tests` passed **14/14**. No schema migration required; owner must deploy `Dev_v01` to DEV hosting via `deploy.sh --dev` for live `BB0004`/`BB0005` diagnostics.
+
+## 2026-12-12 - Ignore native bookkeeping columns in record-check & add sync issue report endpoint (`Dev_v01`)
+
+- Live emulator check (`BB0004`/`BB0005`/`BB0007`) reported `Different fields: crd_obligations.modified_at_ms` even though both emulators held identical business data.
+- Updated `app/modules/sync/service.py` & `app/modules/sync/routes.py`:
+  - `_v2_sale_row_diff` now skips `modified_at_ms` and `record_version` for `_V2_GRAPH_NATIVE` tables (matching `_v2_apply_graph`). All material business columns remain strictly verified.
+  - Added authenticated `POST /api/v1/sync/v2/report-issue` (`v2_report_issue`) writing bounded structured sync error reports (tenant, branch, device, actor, installation, domain, uid, label, status, reason, diff, message, timestamp) into existing `ops_revision_audit` (`aggregate_kind='sync_issue_report'`). Zero DB migration required.
+- Verification: `modified_at_ms` diff returned `match`, `report-issue` returned `200` with `stored_in: 'ops_revision_audit'`, `FinancialSyncV2Tests` passed **14/14**.
