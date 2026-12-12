@@ -585,3 +585,9 @@ Known source limitations preserved for TST testing: (1) voidPostedBill sends fin
 ## 2026-12-10 - TST hosting checkpoint
 
 PROM-20261210-DEV-TST: owner output confirms live Test_v01@e2d7a87e32f766fcbf39daa1458a5f84c5dd7851, 34/34 staging tests and scoped API/DB/R2 smoke PASS. Final common verifier stopped at JSON decoding during its PRD unsupported-method checks; the actual HTTP status is unknown. Original wrapper post-snapshot assertions did not run. See Deployment Tracker for evidence and recovery verification; no redeploy, gateway/PRD change, SQL, full schema/device acceptance or overall PASS is claimed.
+
+### 2026-12-12 - TST record verification and sales sync promotion
+
+DEV source 707f5a6b6f4af5d285bcbf088345834862798657. TST base 04d4384c7dc7372d0f3d6eafb4c338b0f020527f already contains the first record-check endpoint, held-bill regression and the TST-only migration. This update matches DEV comparison normalization, bounded difference details, the report-issue route, and branch locking on the changes feed. Affected runtime paths: app/modules/sync/routes.py and app/modules/sync/service.py.
+
+38 isolated operational sync tests passed on TST source. Companion DEV POS source 478b1aaf15f9721fcd317c913f7e3fa8c35360bc includes the replay fix verified with BC0010 and BC0011 on two DEV emulators. Use the existing hosting deploy command with --tst, and verify the nullable ops_document_items.deleted_at_ms column on dnatechy_kallah_tst for revised held draft lines. Live TST deployment and device checks await cPanel output.
