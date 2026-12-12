@@ -2854,11 +2854,40 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             )
         self.applied(self.send(self.bill()))
 
+    def test_unchanged_draft_posts_without_line_tombstone_column(self):
+        import copy
+
+        posted = self.bill(product="104")
+        held = copy.deepcopy(posted[:2])
+        held[0]["row"].update(status="DRAFT", posted_at_ms=None)
+        self.applied(self.send(held, key="sales.hold.resume_held_bill"))
+        cursor = self._held_sale_feed()[-1]["sequence"]
+        op = str(uuid4())
+        self.applied(self.send(posted, seq=2, base_rev=1, op_uid=op))
+        self.applied(self.send(posted, seq=2, base_rev=1, op_uid=op))
+
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT doc_status FROM ops_documents")).scalar_one(), "posted")
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_document_items")).scalar_one(), 1)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 1)
+        change, = self._held_sale_feed(after=cursor)
+        self.assertEqual((change["aggregate_uid"], change["base_revision"], change["revision"]),
+                         ("sale-a", 1, 2))
+        rows = change["aggregate"]["canonical_graph"]["rows"]
+        self.assertEqual(rows[0]["row"]["status"], "POSTED")
+
+    def _held_sale_feed(self, after=0):
+        scope_b = {**self.scope, "device_uid": "22", "installation_uid": self.inst_b}
+        response = self.client.get(
+            "/api/v1/sync/v2/changes", headers=self.headers_b,
+            query_string={**scope_b, "stream": "page:sales", "filter_version": 1, "after": after},
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        return response.json["data"]["changes"]
+
     def test_held_draft_edit_preserves_tombstones_and_posts_once(self):
         import copy
 
-        with self.engine.begin() as db:
-            db.execute(text("ALTER TABLE ops_document_items ADD COLUMN deleted_at_ms BIGINT"))
         rows = self.bill(product="104")[:2]
         rows[0]["row"].update(status="DRAFT", posted_at_ms=None)
         self.applied(self.send(rows, key="sales.hold.resume_held_bill"))
@@ -2870,7 +2899,19 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
         new[1]["uid_val"] = "new-line"
         new[1]["row"].update(sale_line_uid="new-line", line_no=2)
         final.extend(new[1:])
-        self.applied(self.send(final, seq=2, base_rev=1))
+        op = str(uuid4())
+        blocked = self.send(final, seq=2, base_rev=1, op_uid=op)
+        self.assertEqual(blocked.status_code, 409, blocked.json)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT doc_status FROM ops_documents")).scalar_one(), "draft")
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 0)
+        cursor = self._held_sale_feed()[-1]["sequence"]
+        with self.engine.begin() as db:
+            db.execute(text("ALTER TABLE ops_document_items ADD COLUMN deleted_at_ms BIGINT"))
+        self.applied(self.send(final, seq=2, base_rev=1, op_uid=op))
+        self.applied(self.send(final, seq=2, base_rev=1, op_uid=op))
+        change, = self._held_sale_feed(after=cursor)
+        self.assertEqual(change["aggregate"]["canonical_graph"]["rows"][0]["row"]["status"], "POSTED")
         with self.engine.connect() as db:
             self.assertEqual(
                 db.execute(text("SELECT COUNT(*) FROM ops_document_items")).scalar_one(), 2

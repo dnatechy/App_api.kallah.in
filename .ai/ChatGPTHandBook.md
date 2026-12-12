@@ -1,3 +1,7 @@
+## 2026-12-12 - Held bill checkout transition
+
+Two isolated financial sync tests verify that an unchanged draft posts without an item tombstone column and the peer feed delivers POSTED for the same UID. If edited lines require tombstones, the existing writer rolls back and keeps the draft when the column is absent. After the fixture adds the column, resending the original operation posts once without duplicate payments. Use the existing per-environment migration contract for any confirmed missing column. Updating only ops_documents.doc_status in SQL cannot create a financial sync event. This commit changes tests and documentation only.
+
 ## 2026-12-11 - DEV single-record sync verification
 
 Authenticated `POST /api/v1/sync/v2/record-check` validates activation, installation, branch, epoch and the enabled business domain. It reads one customer master or one sales graph, compares hosting records against the portable POS copy, and can return canonical data for a newer revision. Sale verification reads physical bills, lines, payments, inventory movements and the linked evidence without trusting an APPLIED receipt. App and API must both have this feature for the cloud action to verify a record. The write path remains the normal signed/idempotent commands endpoint.
