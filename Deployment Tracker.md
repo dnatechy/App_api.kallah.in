@@ -97,3 +97,10 @@ Repository: **dnatechy/App_api.kallah.in**; this checkout: **PRD / prd_v01**. Le
 The owner authorized this TST to PRD promotion and a one-release exception for manual release acceptance. Source Test_v01@2896b5b880ab5c130084aceb9f29f6e8bc1219a1 and target base prd_v01@d686ca7910cf405b119e71794acd36ba22aeccc0. Promote app/modules/sync/routes.py and service.py plus test_operational_sync.py for bill/customer record verification, bounded differences, Send Error reporting and serialized sync cursors. The existing 20261206_customer_item_prices.sql now targets dnatechy_kallah_prd. The hosting step checks the existing nullable ops_document_items.deleted_at_ms column and adds it if missing. The update routes depend on existing ops_revision_audit.
 
 Three runtime/test files match their TST counterparts. All 38 isolated operational sync tests passed. Live PRD API and schema verification await cPanel output. Use the approved Hosting_v01 deployment command with --prd --approve-prd. Companion POS source is Tst_v01@78f52c1079f2d70be58ad639a5b321a2c62f1dd8.
+
+
+### PROM-20261212-TST-PRD-BILLING-PROFILE
+
+Owner approved TST to PRD migration of customer and supplier business/address profiles. API source Test_v01@6ca33e9b77aca4685787fc873f54a3b229148f72, target base prd_v01@22afe8ebe1c9fc89ee1e8c9877d3f5df4dc9e4b0. Runtime feature source is TST 4b30f23. Promote app/modules/sync/business/customers.py, app/modules/sync/service.py and .ai/tests/test_operational_sync.py. Existing canonical columns carry business/contact names and billing addresses. Supplier snapshots include contact metadata and older edit payloads preserve omitted metadata. No SQL is required for this feature.
+
+All 38 isolated API sync regressions passed on PRD source. Feature files match TST ignoring line endings. TST hosting deploy at 4b30f23 and local smoke checks were confirmed by the owner, with the separate common method-check parse failure still recorded. Companion POS source Tst_v01@95d8ba114f55314f5c7be8db1f89a374f4af41d6. Live PRD deployment and device confirmation await owner output. Use Hosting_v01 Scripts/hosting/deploy.sh --prd --approve-prd before the app release.

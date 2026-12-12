@@ -48,7 +48,8 @@ def normalize_customer_fields(raw_fields, aggregate_uid: str):
                 parsed = json.loads(addr_str)
                 if isinstance(parsed, dict):
                     addr_str = str(
-                        parsed.get("text")
+                        parsed.get("address_line")
+                        or parsed.get("text")
                         or parsed.get("line1")
                         or parsed.get("address")
                         or ""
@@ -198,7 +199,13 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
             WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
         """), {**scope, "cid": cid})
     else:
-        raw_fields = normalize_customer_fields(body_obj.get("fields"), aggregate_uid)
+        fields = body_obj.get("fields")
+        raw_fields = normalize_customer_fields(fields, aggregate_uid)
+        if before_img is not None and isinstance(fields, dict):
+            raw_fields = {**raw_fields}
+            for key in ("customer_code", "contact_name", "email"):
+                if key not in fields:
+                    raw_fields[key] = before_img[key]
         try:
             normalized = cust.fields(raw_fields)
         except ApiError:
