@@ -115,3 +115,8 @@ DEV source 707f5a6b6f4af5d285bcbf088345834862798657. TST base 04d4384c7dc7372d0f
 Owner approved DEV to TST first, with PRD as a later step. API source Dev_v01@eeae347af887c2847e51582365cb403a6cac258e, target base Test_v01@2896b5b880ab5c130084aceb9f29f6e8bc1219a1. Promote app/modules/sync/business/customers.py, app/modules/sync/service.py and .ai/tests/test_operational_sync.py. Existing contact-name, display-name and address fields carry customer and supplier billing profiles, supplier snapshots preserve contact details, and older omitted fields retain the saved contact. No schema migration is required.
 
 38 isolated operational sync tests passed on TST. Companion POS DEV source 3c6cc3e2291690dbd56b924bb9ae3af11800e44f. Hosting deployment and TST device/physical print confirmation remain pending. Deploy the new Test_v01 source using the existing Hosting_v01 --tst mechanism.
+
+
+### PROM-20261212-BILLING - hosting checkpoint
+
+Owner cPanel output confirms Test_v01@4b30f2311797c346ee59060bd7bf7a0eda207271 deployed via the existing gateway mechanism. 34 staging tests, local API/DB/R2 smoke and direct/common TST health passed. An independent TST public health probe also passed. Final common verification still fails while parsing a non-JSON PRD unsupported-method response. That check remains open. No SQL was required. POS Tst_v01@a9c2993fc32a65155248eaf85f12b806eeb702eb debug APK compiled successfully, with com.dnatechy.kallahpos.tst and ARM64/x86_64 verified. APK SHA256 2891a0da700a9ac9aa970138ae129dea9db4559d30b0b97c2b5f4ee08cc41809. Customer/supplier peer sync, print and owner acceptance on this TST build await device results before PRD promotion.
