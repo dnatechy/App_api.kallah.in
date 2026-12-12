@@ -1,7 +1,7 @@
--- DEV only. UID references resolve through syn_replica_identity in the API.
+-- TST only. UID references resolve through syn_replica_identity in the API.
 -- No FK to SQLite mst_parties/mst_items/pos_sales exists on Hosting.
 -- Soft deletion preserves the unique customer/product agreement identity.
-CREATE TABLE IF NOT EXISTS dnatechy_kallah.mst_customer_item_prices (
+CREATE TABLE IF NOT EXISTS dnatechy_kallah_tst.mst_customer_item_prices (
  tenant_id BIGINT NOT NULL, branch_id BIGINT NOT NULL,
  record_uid VARCHAR(128) NOT NULL, party_uid VARCHAR(128) NOT NULL,
  item_uid VARCHAR(128) NOT NULL, unit_price_paise BIGINT NOT NULL,
@@ -15,21 +15,21 @@ CREATE TABLE IF NOT EXISTS dnatechy_kallah.mst_customer_item_prices (
 
 -- A draft edit retains removed lines as canonical tombstones. Posted lines
 -- remain immutable in the writer. This nullable column preserves existing rows.
-SET @kallah_dev_line_sql = (
+SET @kallah_tst_line_sql = (
  SELECT IF(COUNT(*)=0,
-  'ALTER TABLE dnatechy_kallah.ops_document_items ADD COLUMN deleted_at_ms BIGINT NULL',
+  'ALTER TABLE dnatechy_kallah_tst.ops_document_items ADD COLUMN deleted_at_ms BIGINT NULL',
   'SELECT 1')
  FROM information_schema.columns
- WHERE table_schema='dnatechy_kallah' AND table_name='ops_document_items'
+ WHERE table_schema='dnatechy_kallah_tst' AND table_name='ops_document_items'
    AND column_name='deleted_at_ms'
 );
-PREPARE kallah_dev_line_stmt FROM @kallah_dev_line_sql;
-EXECUTE kallah_dev_line_stmt;
-DEALLOCATE PREPARE kallah_dev_line_stmt;
+PREPARE kallah_tst_line_stmt FROM @kallah_tst_line_sql;
+EXECUTE kallah_tst_line_stmt;
+DEALLOCATE PREPARE kallah_tst_line_stmt;
 
 -- Existing POS standalone customer collections. No physical SQLite FK is used;
 -- the writer resolves party, obligation and actor UIDs in the authenticated scope.
-CREATE TABLE IF NOT EXISTS dnatechy_kallah.fin_standalone_settlements (
+CREATE TABLE IF NOT EXISTS dnatechy_kallah_tst.fin_standalone_settlements (
  tenant_id BIGINT NOT NULL, branch_id BIGINT NOT NULL,
  record_uid VARCHAR(128) NOT NULL,
  source_kind VARCHAR(64) NOT NULL, source_uid VARCHAR(128) NOT NULL,
