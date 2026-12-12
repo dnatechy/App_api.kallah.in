@@ -4554,7 +4554,7 @@ def v2_changes(session: dict, args) -> dict:
         if not _v2_has_schema(db):
             raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
         scope, _, decisions, _, installation_uid, branch = _v2_load_context(
-            db, session, lock_branch=False, engine=engine
+            db, session, lock_branch=True, engine=engine
         )
         epoch = _v2_ensure_epoch(db, scope, branch)
         _v2_verify_scope(dict(args), scope, installation_uid, epoch)

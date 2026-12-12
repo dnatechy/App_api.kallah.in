@@ -968,3 +968,10 @@ Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before pr
   - `_v2_sale_row_diff` now skips `modified_at_ms` and `record_version` for `_V2_GRAPH_NATIVE` tables (matching `_v2_apply_graph`). All material business columns remain strictly verified.
   - Added authenticated `POST /api/v1/sync/v2/report-issue` (`v2_report_issue`) writing bounded structured sync error reports (tenant, branch, device, actor, installation, domain, uid, label, status, reason, diff, message, timestamp) into existing `ops_revision_audit` (`aggregate_kind='sync_issue_report'`). Zero DB migration required.
 - Verification: `modified_at_ms` diff returned `match`, `report-issue` returned `200` with `stored_in: 'ops_revision_audit'`, `FinancialSyncV2Tests` passed **14/14**.
+
+## 2026-12-12 - Serialize v2_changes snapshot with branch lock (`Dev_v01`)
+
+- **Problem:** Live test on `emulator-5554` / `emulator-5556`: Device A held `HB0008` (`DRAFT`), Device B resumed and paid it as `BB0008` (`POSTED`), and Device A stayed stuck showing `HB0008` in Held Drafts until manual cloud-sync on `HB0008` immediately fetched revision 2 and moved it to `BB0008` in Bill History.
+- **Root Cause:** `v2_changes` was the only v2 read/write endpoint using `lock_branch=False` (line 4557). Under concurrent `v2_commands` writes, `replica_head_seq` and `ops_replica_log` were not read under the same branch lock, allowing `scanned_through = head_seq` to advance a peer's checkpoint past an uncommitted/just-committed change.
+- **Fix:** Switched `v2_changes` to `lock_branch=True` in `app/modules/sync/service.py`, matching `v2_capabilities`, `v2_commands`, `v2_checkpoints`, `v2_record_check`, and `v2_snapshot`.
+- **Verification:** `FinancialSyncV2Tests` passed **14/14**. Zero DB migration required; deploy `Dev_v01` via `bash Scripts/hosting/deploy.sh --dev`.
