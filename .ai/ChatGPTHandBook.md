@@ -1,3 +1,7 @@
+## 2026-12-13 - Owner single-record repair (DEV)
+
+POS can preview and confirm a Sales bill or Customer repair via the existing record-check route. The timed confirmation binds the owner, scope, local payload and hosting preview. One transaction uses existing writers, publishes the peer event and writes a manual_record_repair audit with before/after evidence. Retry returns the same receipt. Stale previews, unrelated records and attempts to rewrite immutable posted evidence are rejected. No schema migration. Operational sync suite passed 42 tests, and the final evidence-omission guard passed all four focused repair tests. DEV deployment and live acceptance remain pending.
+
 ## 2026-12-12 - Held bill checkout transition
 
 Two isolated financial sync tests verify that an unchanged draft posts without an item tombstone column and the peer feed delivers POSTED for the same UID. If edited lines require tombstones, the existing writer rolls back and keeps the draft when the column is absent. After the fixture adds the column, resending the original operation posts once without duplicate payments. Use the existing per-environment migration contract for any confirmed missing column. Updating only ops_documents.doc_status in SQL cannot create a financial sync event. This commit changes tests and documentation only.
