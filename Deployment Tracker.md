@@ -104,3 +104,10 @@ Three runtime/test files match their TST counterparts. All 38 isolated operation
 Owner approved TST to PRD migration of customer and supplier business/address profiles. API source Test_v01@6ca33e9b77aca4685787fc873f54a3b229148f72, target base prd_v01@22afe8ebe1c9fc89ee1e8c9877d3f5df4dc9e4b0. Runtime feature source is TST 4b30f23. Promote app/modules/sync/business/customers.py, app/modules/sync/service.py and .ai/tests/test_operational_sync.py. Existing canonical columns carry business/contact names and billing addresses. Supplier snapshots include contact metadata and older edit payloads preserve omitted metadata. No SQL is required for this feature.
 
 All 38 isolated API sync regressions passed on PRD source. Feature files match TST ignoring line endings. TST hosting deploy at 4b30f23 and local smoke checks were confirmed by the owner, with the separate common method-check parse failure still recorded. Companion POS source Tst_v01@95d8ba114f55314f5c7be8db1f89a374f4af41d6. Live PRD deployment and device confirmation await owner output. Use Hosting_v01 Scripts/hosting/deploy.sh --prd --approve-prd before the app release.
+
+
+### PRD billing profile - hosting confirmation
+
+Owner transcript 99abfc11-7f3c-43b3-b59f-e0a30311b505 confirms API d3513e68fa8a936fadb4189267f4a7de3fc3bfe3 deployed. 34 staging tests, API import/health/protected diagnostics, environment, DB and R2 checks passed. Independent public PRD health returned 200 and report-issue returned AUTH_REQUIRED 401. Final common unsupported-method verifier still has the existing non-JSON parse failure.
+
+Android release is pending. A concurrent external production publisher was detected after a second publisher started. The agent stopped its own publisher before upload. The shared local pubspec now reads 1.4.5+21. Verify the remaining publisher's actual APK version, staged manifest and signing identity before declaring publication complete. The last observed public PRD Android release remained 1.4.2+18.
