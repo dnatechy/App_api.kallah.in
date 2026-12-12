@@ -952,3 +952,11 @@ DEV verification results (2026-12-08): test_operational_sync 35/35 passed, inclu
 ## 2026-12-09 - Deployment Tracker
 
 Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.
+
+## 2026-12-12 - Record-check timestamp normalization & bounded diff details (`Dev_v01`)
+
+- Updated `app/modules/sync/service.py`:
+  - Extracted `_v2_sale_row_diff(db, scope, uid, rows, canonical_rows)` called by `_v2_check_sale_rows` and `v2_record_check`.
+  - Normalized `Decimal` and `datetime`/`isoformat(sep=" ")` / `.000000` comparisons identically to `_v2_apply_graph`.
+  - Added bounded `diff` (`missing`, `extra`, `diffs`, `counts`) when `status == "different"` (both `sales_document` and `customer`) and explicit `reason` (`missing_source_audit`, `canonical_check_failed`, `comparison_error`) when `status == "unverified"`.
+- Verification: `FinancialSyncV2Tests` passed **14/14**. No schema migration required; owner must deploy `Dev_v01` to DEV hosting via `deploy.sh --dev` for live `BB0004`/`BB0005` diagnostics.

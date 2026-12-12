@@ -4667,35 +4667,51 @@ def v2_checkpoints(session: dict, body: dict) -> dict:
     }
 
 
-def _v2_check_sale_rows(db, scope, uid, rows, canonical_rows):
-    """Compare mapped values with physical rows, not the stored receipt."""
+def _v2_sale_row_diff(db, scope, uid, rows, canonical_rows):
+    """Compare mapped values with physical rows and return bounded diff details."""
     from decimal import Decimal, InvalidOperation
 
     root = _v2_graph_host(db, scope, "row:pos_sales", uid, "ops_documents", "document_id")
     if root["doc_type"] != "sale":
-        return False
+        return {"match": False, "missing": [], "extra": [], "diffs": ["pos_sales.doc_type"], "counts": []}
     expected = {(e["table"], e["uid_val"]) for e in canonical_rows}
-    if {(e["table"], e["uid_val"]) for e in rows} != expected:
-        return False
+    actual_keys = {(e["table"], e["uid_val"]) for e in rows}
+    missing = sorted(t for (t, u) in (expected - actual_keys))[:8]
+    extra = sorted(t for (t, u) in (actual_keys - expected))[:8]
     if ("pos_sales", uid) not in expected or sum(e["table"] == "pos_sales" for e in rows) != 1:
-        return False
+        return {"match": False, "missing": missing, "extra": extra, "diffs": ["pos_sales.root"], "counts": []}
 
     def same(actual, value):
         if actual is None or value is None:
             return actual is value
-        if isinstance(actual, Decimal):
+        if isinstance(actual, Decimal) or isinstance(value, Decimal):
             try:
-                return actual == Decimal(str(value))
+                return Decimal(str(actual)) == Decimal(str(value))
             except InvalidOperation:
                 return False
+        if hasattr(actual, "isoformat"):
+            actual = actual.isoformat(sep=" ")
+        if hasattr(value, "isoformat"):
+            value = value.isoformat(sep=" ")
+        if isinstance(actual, str) and isinstance(value, str):
+            return actual.replace(".000000", "") == value.replace(".000000", "")
         return str(actual) == str(value)
 
+    diffs = []
     for entry in rows:
+        if (entry["table"], entry["uid_val"]) not in expected:
+            continue
         table, row = entry["table"], entry["row"]
         host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
         actual = _v2_graph_host(db, scope, "row:" + table, entry["uid_val"], host_table, idcol)
-        if any(not same(actual.get(key), value) for key, value in values.items()):
-            return False
+        for key, value in values.items():
+            if not same(actual.get(key), value):
+                diffs.append(f"{table}.{key}")
+                if len(diffs) >= 8:
+                    break
+        if len(diffs) >= 8:
+            break
+    counts = []
     for table, source in (
         ("ops_document_items", "pos_sale_lines"),
         ("fin_payments", "fin_payments"),
@@ -4704,9 +4720,16 @@ def _v2_check_sale_rows(db, scope, uid, rows, canonical_rows):
         count = db.execute(text(
             f"SELECT COUNT(*) FROM {table} WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:doc"
         ), {**scope, "doc": root["document_id"]}).scalar_one()
-        if count != sum(e["table"] == source for e in rows):
-            return False
-    return True
+        local_count = sum(e["table"] == source for e in rows)
+        if count != local_count:
+            counts.append(f"{source} ({local_count}/{count})")
+    matched = not missing and not extra and not diffs and not counts
+    return {"match": matched, "missing": missing, "extra": extra, "diffs": diffs, "counts": counts}
+
+
+def _v2_check_sale_rows(db, scope, uid, rows, canonical_rows):
+    """Compare mapped values with physical rows, not the stored receipt."""
+    return _v2_sale_row_diff(db, scope, uid, rows, canonical_rows)["match"]
 
 
 def v2_record_check(session: dict, body: dict) -> dict:
@@ -4753,8 +4776,14 @@ def v2_record_check(session: dict, body: dict) -> dict:
             expected = dict(aggregate)
             if "customer_code" not in local:
                 del expected["customer_code"]
-            return {**reply, "status": "match" if expected == local else "different",
-                    "revision": revision, "aggregate": aggregate}
+            if expected == local:
+                return {**reply, "status": "match", "revision": revision, "aggregate": aggregate}
+            changed_fields = sorted(
+                k for k in (set(expected) | set(local))
+                if expected.get(k) != local.get(k)
+            )[:8]
+            return {**reply, "status": "different", "revision": revision,
+                    "aggregate": aggregate, "diff": {"diffs": changed_fields}}
 
         if not identity:
             return {**reply, "status": "missing", "revision": 0}
@@ -4765,20 +4794,31 @@ def v2_record_check(session: dict, body: dict) -> dict:
             ORDER BY rev_no DESC LIMIT 1
         """), {**scope, "record": uid}).scalar()
         if source is None:
-            return {**reply, "status": "unverified"}
+            return {**reply, "status": "unverified", "reason": "missing_source_audit"}
         try:
             saved = json.loads(source)
             canonical = _v2_financial_projection(db, scope, saved)
             canonical_rows = _v2_financial_graph(canonical, domain)
             local_rows = _v2_financial_graph({"canonical_graph": {"version": 1, "rows": local}}, domain)
-            if _v2_check_sale_rows(db, scope, uid, local_rows, canonical_rows):
+            comparison = _v2_sale_row_diff(db, scope, uid, local_rows, canonical_rows)
+            if comparison["match"]:
                 return {**reply, "status": "match"}
             if _v2_check_sale_rows(db, scope, uid, canonical_rows, canonical_rows):
-                return {**reply, "status": "different", "aggregate": canonical,
-                        "revision": int(identity["server_revision"])}
+                return {
+                    **reply,
+                    "status": "different",
+                    "aggregate": canonical,
+                    "revision": int(identity["server_revision"]),
+                    "diff": {
+                        "missing": comparison["missing"],
+                        "extra": comparison["extra"],
+                        "diffs": comparison["diffs"],
+                        "counts": comparison["counts"],
+                    },
+                }
         except (ApiError, ValueError, KeyError, TypeError, RecursionError):
-            pass
-        return {**reply, "status": "unverified"}
+            return {**reply, "status": "unverified", "reason": "comparison_error"}
+        return {**reply, "status": "unverified", "reason": "canonical_check_failed"}
 
 
 def v2_snapshot(session: dict, args) -> dict:
