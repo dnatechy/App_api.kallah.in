@@ -2332,14 +2332,16 @@ def _v2_projection_required(message="Complete canonical business data is require
 
 
 def _v2_supplier_projection(uid, row, now_ms):
+    profile = {key: row[key] for key in ("contact_name", "email") if row[key]}
+    if row["address_line"]:
+        profile["address"] = row["address_line"]
     return {
         "table": "mst_parties", "uid_col": "party_uid", "uid_val": uid,
         "row": {
             "party_uid": uid, "party_type": "SUPPLIER",
             "party_name": row["supplier_name"], "phone": row["phone_e164"],
             "tax_number": row["gstin"],
-            "address_json": json.dumps({"address": row["address_line"]}, ensure_ascii=False)
-                if row["address_line"] else None,
+            "address_json": json.dumps(profile, ensure_ascii=False) if profile else None,
             "is_active": 1 if row["status"] == "active" else 0,
             "row_version": int(row["record_version"]), "last_updated": now_ms,
             "sync_status": "SYNCED",
@@ -2458,7 +2460,10 @@ def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms, *, function_
             **fields, "table": "mst_parties",
             "status": fields.get("status") or ("active" if raw.get("is_active", 1) else "disabled"), "customer_name": fields.get("supplier_name", raw.get("party_name")),
             "customer_code": fields.get("supplier_code") or
-                "SUP-" + hashlib.sha256(uid.encode("utf-8")).hexdigest()[:24],
+                (before["supplier_code"] if before else
+                 "SUP-" + hashlib.sha256(uid.encode("utf-8")).hexdigest()[:24]),
+            "contact_name": fields.get("contact_name", before["contact_name"] if before else None),
+            "email": fields.get("email", before["email"] if before else None),
         }, uid)
         normalized = suppliers.normalize_fields({
             ("supplier_code" if k == "customer_code" else

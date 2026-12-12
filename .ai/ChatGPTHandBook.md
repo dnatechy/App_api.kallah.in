@@ -975,3 +975,10 @@ Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before pr
 - **Root Cause:** `v2_changes` was the only v2 read/write endpoint using `lock_branch=False` (line 4557). Under concurrent `v2_commands` writes, `replica_head_seq` and `ops_replica_log` were not read under the same branch lock, allowing `scanned_through = head_seq` to advance a peer's checkpoint past an uncommitted/just-committed change.
 - **Fix:** Switched `v2_changes` to `lock_branch=True` in `app/modules/sync/service.py`, matching `v2_capabilities`, `v2_commands`, `v2_checkpoints`, `v2_record_check`, and `v2_snapshot`.
 - **Verification:** `FinancialSyncV2Tests` passed **14/14**. Zero DB migration required; deploy `Dev_v01` via `bash Scripts/hosting/deploy.sh --dev`.
+
+
+## 2026-12-12 - Customer and supplier invoice profiles
+
+DEV POS uses the existing customer/supplier display-name and contact-name columns for an optional business and the named person. It uses the existing address_line for billing. Supplier command responses and snapshots now preserve the existing contact name, email and address in the SQLite projection. Older clients can omit the contact fields on edit without clearing a saved contact. Explicit blank business/contact edits from the updated app still clear that contact.
+
+38 isolated operational-sync tests passed, including the supplier command and snapshot round trip. Deploy Dev_v01 for supplier peer delivery. The hosted database columns already exist.
