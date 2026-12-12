@@ -108,3 +108,10 @@ Owner requested DEV -> TST after DEV BB0007 release reached its peer. Source Dev
 DEV source 707f5a6b6f4af5d285bcbf088345834862798657. TST base 04d4384c7dc7372d0f3d6eafb4c338b0f020527f already contains the first record-check endpoint, held-bill regression and the TST-only migration. This update matches DEV comparison normalization, bounded difference details, the report-issue route, and branch locking on the changes feed. Affected runtime paths: app/modules/sync/routes.py and app/modules/sync/service.py.
 
 38 isolated operational sync tests passed on TST source. Companion DEV POS source 478b1aaf15f9721fcd317c913f7e3fa8c35360bc includes the replay fix verified with BC0010 and BC0011 on two DEV emulators. Use the existing hosting deploy command with --tst, and verify the nullable ops_document_items.deleted_at_ms column on dnatechy_kallah_tst for revised held draft lines. Live TST deployment and device checks await cPanel output.
+
+
+### PROM-20261212-DEV-TST-BILLING-PROFILE
+
+Owner approved DEV to TST first, with PRD as a later step. API source Dev_v01@eeae347af887c2847e51582365cb403a6cac258e, target base Test_v01@2896b5b880ab5c130084aceb9f29f6e8bc1219a1. Promote app/modules/sync/business/customers.py, app/modules/sync/service.py and .ai/tests/test_operational_sync.py. Existing contact-name, display-name and address fields carry customer and supplier billing profiles, supplier snapshots preserve contact details, and older omitted fields retain the saved contact. No schema migration is required.
+
+38 isolated operational sync tests passed on TST. Companion POS DEV source 3c6cc3e2291690dbd56b924bb9ae3af11800e44f. Hosting deployment and TST device/physical print confirmation remain pending. Deploy the new Test_v01 source using the existing Hosting_v01 --tst mechanism.

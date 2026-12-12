@@ -372,6 +372,7 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
             initial_count = db.execute(text("SELECT COUNT(*) FROM mst_suppliers")).scalar()
             body = {"action": "upsert", "fields": {
                 "table": "mst_parties", "uid_col": "party_uid", "uid_val": uid,
+                "contact_name": "Selvam",
                 "row": {"party_uid": uid, "party_type": "SUPPLIER",
                         "party_name": "Canonical Supplier", "phone": "9876543210",
                         "address_json": '{"address":"Test address"}', "is_active": 1}}}
@@ -383,11 +384,15 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
             self.assertEqual(stored["supplier_name"], "Canonical Supplier")
             self.assertEqual(stored["phone_e164"], "+919876543210")
             self.assertEqual(len(stored["client_record_id"]), 36)
-            self.assertEqual(image["row"]["address_json"], '{"address": "Test address"}')
+            self.assertEqual(stored["contact_name"], "Selvam")
+            self.assertEqual(json.loads(image["row"]["address_json"]),
+                             {"contact_name": "Selvam", "address": "Test address"})
             with self.assertRaises(ApiError) as denied:
                 service._v2_apply_module_domain(db, scope, "supplier", uid, body, 1, 101,
                     function_key="suppliers.overview.open")
             self.assertEqual(denied.exception.code, "FUNCTION_ACTION_MISMATCH")
+            # Older clients omit contact_name when editing the supplier.
+            del body["fields"]["contact_name"]
             body["fields"]["row"].update(party_name="Updated Supplier", is_active=0)
             status, revision, image, before = service._v2_apply_module_domain(
                 db, scope, "supplier", uid, body, 1, 101)
@@ -402,6 +407,8 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
             snapshot = service._v2_supplier_snapshot_items(db, scope, 102)
             current = next(item for item in snapshot if item["aggregate_uid"] == uid)
             self.assertEqual(current["aggregate"]["row"]["party_name"], "Updated Supplier")
+            self.assertEqual(json.loads(current["aggregate"]["row"]["address_json"]),
+                             {"contact_name": "Selvam", "address": "Test address"})
             self.assertEqual(current["revision"], 2)
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar(), 0)
             db.execute(text("UPDATE syn_replica_identity SET server_revision=3"))
