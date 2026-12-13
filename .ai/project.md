@@ -487,3 +487,13 @@ DEV verification results (2026-12-08): test_operational_sync 35/35 passed, inclu
 ## 2026-12-09 - Deployment Tracker
 
 Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.
+
+
+## 2026-12-13 - DEV v1 Final Update (`Dev_v01`)
+
+Implemented backend changes for the v1 final DEV update (zero SQL migrations required):
+- **Customer price sync:** Added `"sales_document"` to `V2_PAGE_DOMAINS["customers"]` in `app/modules/sync/service.py`.
+- **Overall bill discount (new + post-sale edit):** Updated `_v2_validate_sale_graph`, `_v2_graph_mapped_values`, `_v2_validate_financial_authority`, and `_v2_financial_apply_row` to split `item_discount_amount` / `bill_discount_amount` on existing `ops_documents` and sync `sales.billing.apply_bill_discount` edits across `ops_documents`, `fin_payments`, and `crd_obligations`.
+- **In-app feedback R2 upload:** Added `app/modules/feedback/` (`POST /api/v1/feedback/upload-url`, `POST /api/v1/feedback/complete`) storing media + sidecar `.json` under `tenants/{tenant_code}-{branch_code}/support-feedback/{YYYY-MM}/{YYYYMMDD_HHmmss}_DEV-{device_id}_U-{user_id}_{short8}.{ext}` and indexing in existing `ops_revision_audit`.
+- **Permission-first access (no hardcoded role gates):** Removed hardcoded `owner`/`manager`/`supervisor` role checks in `sync/service.py`, `devices/service.py`, `media_sync/service.py`, and `voice_models/service.py`; active branch assignment and Admin feature decisions remain enforced.
+- **Verification:** `test_operational_sync.py` 42/42, `test_device_system_sync.py` 22/22, `test_v1_final_features.py` 3/3 passed (synthetic SQLite / mocked R2). Pending: owner DEV deploy (`bash Scripts/hosting/deploy.sh --dev`) and live device acceptance.

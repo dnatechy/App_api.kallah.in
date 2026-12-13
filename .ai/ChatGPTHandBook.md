@@ -986,3 +986,23 @@ Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before pr
 DEV POS uses the existing customer/supplier display-name and contact-name columns for an optional business and the named person. It uses the existing address_line for billing. Supplier command responses and snapshots now preserve the existing contact name, email and address in the SQLite projection. Older clients can omit the contact fields on edit without clearing a saved contact. Explicit blank business/contact edits from the updated app still clear that contact.
 
 38 isolated operational-sync tests passed, including the supplier command and snapshot round trip. Deploy Dev_v01 for supplier peer delivery. The hosted database columns already exist.
+
+
+## 2026-12-13 - v1 Final Update on DEV (`Dev_v01`): Customer Price Sync, Overall Bill Discount, In-App R2 Feedback API & Permission-First Access
+
+- **Customer-specific price sync (`app/modules/sync/service.py`):**
+  - Added `"sales_document"` to `V2_PAGE_DOMAINS["customers"]` so `mst_customer_item_prices` updates pulled on the Customers page sync cleanly across peer devices.
+- **Overall Bill Discount on New Sales & Post-Sale Edits (`app/modules/sync/service.py`):**
+  - Updated `_v2_validate_sale_graph` to validate overall bill-level discounts (`bill_disc = header_disc - sum(line_disc) >= 0`, `header_total = header_sub - header_disc + header_tax`) and reconcile `fin_payments` & `crd_obligations` against `header_total`.
+  - Updated `_v2_graph_mapped_values` to split `item_discount_amount` vs `bill_discount_amount` using existing `ops_documents` columns (zero schema migration).
+  - Added `"sales.billing.apply_bill_discount"` to `_v2_validate_financial_authority` writable keys and enabled post-sale overall discount updates in `_v2_financial_apply_row(..., allow_bill_discount=True)` across `ops_documents`, `fin_payments`, and `crd_obligations`.
+- **In-App Feedback Recording R2 API (`app/modules/feedback/`, `app/__init__.py`):**
+  - Added authenticated `POST /api/v1/feedback/upload-url` and `POST /api/v1/feedback/complete` (bypassing Flask's 2 MB body limit via presigned R2 `put_object` URLs, bounded to <=25 MB & <=65 s).
+  - R2 key structure: `tenants/{tenant_code}-{branch_code}/support-feedback/{YYYY-MM}/{YYYYMMDD_HHmmss}_DEV-{device_id}_U-{user_id}_{short8}.{ext}` + companion `.json` metadata file, plus best-effort audit index in existing `ops_revision_audit` (`aggregate_kind='feedback_report'`, zero DB migration).
+- **Remove Hardcoded Role Restrictions (`app/modules/sync/service.py`, `app/modules/devices/service.py`, `app/modules/media_sync/service.py`, `app/modules/voice_models/service.py`):**
+  - Removed hardcoded `owner` / `manager` / `supervisor` role-code denials across financial authority, manual record repair, branch settings, work items, device data requests, receipt fonts, and voice model uploads; authorization now honors active branch assignment + Admin-configured feature decisions.
+- **Verification (synthetic SQLite + mocked R2):**
+  - `test_operational_sync.py`: **42/42 passed**
+  - `test_device_system_sync.py`: **22/22 passed**
+  - `test_v1_final_features.py`: **3/3 passed** (feedback R2 presigned upload/complete/scope/duration, new & post-sale overall bill discount sync, `customers` page `sales_document` domain).
+- **Pending Hosting Acceptance:** Zero SQL migrations needed. Deploy `Dev_v01` to DEV hosting via `bash Scripts/hosting/deploy.sh --dev` and verify live R2 feedback upload + cross-device customer price / bill discount sync.

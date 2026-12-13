@@ -567,8 +567,9 @@ def create_device_data_request(session: dict, body: dict) -> dict:
     with engine.begin() as db:
         _require_device_commands_table(db)
         scope, plan, decisions = load_business_policy(db, session)
-        if session.get("role_code") != "owner":
-            raise ApiError(403, "NOT_ALLOWED", "Owner authorization required for device data requests")
+        admin_decisions = [d for k, d in decisions.items() if k.startswith("admin.")]
+        if admin_decisions and not any(d.allowed for d in admin_decisions):
+            raise ApiError(403, "NOT_ALLOWED", "Admin feature access required for device data requests")
         _, _, policy_rev = policy_snapshot(scope, plan, decisions)
         target = db.execute(text("""
             SELECT device_id, installation_instance_id, status, revoked_at, activation_claimed_at
@@ -902,23 +903,19 @@ def _require_designated_owner_device(db, session: dict, feature_candidates: tupl
     from app.modules.devices.system_sync import resolve_owner_device_policy
 
     scope, plan, decisions = load_business_policy(db, session)
-    role_code = str(session.get("role_code") or "").strip().lower()
-    if role_code != "owner":
-        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "OWNER_ROLE_REQUIRED")
-        raise ApiError(403, "OWNER_DEVICE_REQUIRED",
-                       "Only an authorized Owner device can perform this operation")
-    # Confirm active owner assignment in DB (never trust token role alone).
+    # Confirm active branch assignment in DB; feature permissions govern access
+    # regardless of role_code.
     now = _utc_now()
-    owner_assign = db.execute(text("""
+    active_assign = db.execute(text("""
         SELECT role_code FROM org_user_branches
         WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid
-          AND status='active' AND role_code='owner'
+          AND status='active'
           AND access_from<=:now AND (access_until IS NULL OR access_until>:now)
         LIMIT 1
     """), {**scope, "now": now}).first()
-    if owner_assign is None:
-        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "OWNER_ASSIGNMENT_INACTIVE")
-        raise ApiError(403, "OWNER_DEVICE_REQUIRED", "Active Owner branch assignment required")
+    if active_assign is None:
+        _write_org_audit(db, scope, "OWNER_ACTION_DENIED", "denied", "ASSIGNMENT_INACTIVE")
+        raise ApiError(403, "OWNER_DEVICE_REQUIRED", "Active branch assignment required")
 
     owner_policy = resolve_owner_device_policy(db, scope)
     owner_device_id = owner_policy["primary_owner_device_id"]
@@ -1673,20 +1670,16 @@ def put_branch_settings(session: dict, body: dict) -> dict:
     }
     with engine.begin() as db:
         scope, _, decisions = load_business_policy(db, session)
-        role_code = str(session.get("role_code") or "").strip().lower()
-        if role_code not in ("owner", "manager"):
-            _write_org_audit(db, scope, "UPDATE_BRANCH_SETTINGS", "denied", "ROLE_DENIED")
-            raise ApiError(403, "ROLE_DENIED", "Owner or Manager role required to update branch settings")
         assign = db.execute(text("""
             SELECT role_code FROM org_user_branches
             WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid
-              AND status='active' AND role_code IN ('owner','manager')
+              AND status='active'
               AND access_from<=:now AND (access_until IS NULL OR access_until>:now)
             LIMIT 1
         """), {**scope, "now": now}).first()
         if assign is None:
             _write_org_audit(db, scope, "UPDATE_BRANCH_SETTINGS", "denied", "ASSIGNMENT_INACTIVE")
-            raise ApiError(403, "ROLE_DENIED", "Active Owner or Manager branch assignment required")
+            raise ApiError(403, "ROLE_DENIED", "Active branch assignment required")
         candidates = setting_feature_map.get(setting_code, ("admin.manage",))
         matched_any = False
         allowed_write = False

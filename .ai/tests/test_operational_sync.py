@@ -2936,14 +2936,15 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             self.assertEqual(json.loads(before)["address_line"], "Old")
             self.assertEqual(json.loads(after)["address_line"], "New")
 
-    def test_manual_record_repair_rejects_employee_and_unrelated_bill(self):
+    def test_manual_record_repair_allows_permitted_non_owner_and_rejects_unrelated_bill(self):
         rows = self.bill()
-        denied = self.client.post("/api/v1/sync/v2/record-check", headers=self.headers_b, json={
+        # Any branch role granted feature access in Admin can preview repair (no hardcoded role block).
+        allowed = self.client.post("/api/v1/sync/v2/record-check", headers=self.headers_b, json={
             **self.scope, "device_uid": "22", "installation_uid": self.inst_b,
             "aggregate_kind": "sales_document", "aggregate_uid": "sale-a",
             "local": rows, "repair": "preview",
         })
-        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(allowed.status_code, 200, allowed.json)
         preview = self.repair(rows + self.bill(uid="sale-b"))
         self.assertEqual(preview.status_code, 409)
 

@@ -444,7 +444,7 @@ V2_ENABLED_DOMAINS = (
     | V2_MODULE_DOMAINS
 )
 V2_PAGE_DOMAINS = {
-    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
+    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation", "sales_document"}),
     "people": frozenset({"customer", "supplier", "staff_hr"}),
     "suppliers": frozenset({"supplier", "supplier_catalog", "purchase_document", "credit_obligation"}),
     "sales": frozenset({
@@ -3015,10 +3015,18 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
                     _v2_projection_required("Sale stock legs must exactly match saved lines")
             elif movements:
                 _v2_projection_required("Unexpected sale stock leg")
-        if totals != [
-            _v2_graph_int(sale, k)
-            for k in ("sub_total_paise", "discount_paise", "tax_paise", "total_paise")
-        ]:
+        header_sub = _v2_graph_int(sale, "sub_total_paise")
+        header_disc = _v2_graph_int(sale, "discount_paise")
+        header_tax = _v2_graph_int(sale, "tax_paise")
+        header_total = _v2_graph_int(sale, "total_paise")
+        bill_disc = header_disc - totals[1]
+        if (
+            header_sub != totals[0]
+            or header_tax != totals[2]
+            or bill_disc < 0
+            or header_disc > header_sub
+            or header_total != header_sub - header_disc + header_tax
+        ):
             _v2_projection_required("Sale header totals do not reconcile")
         payments = [
             e["row"]
@@ -3028,13 +3036,13 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
             and e["row"].get("payment_status") != "CANCELLED"
         ]
         paid = sum(_v2_graph_int(r, "amount_paise", minimum=1) for r in payments)
-        if paid > totals[3] or (sale["status"] != "POSTED" and payments):
+        if paid > header_total or (sale["status"] != "POSTED" and payments):
             _v2_projection_required("Payments do not reconcile to the posted sale")
         if sale.get("customer_uid") is not None:
             _v2_graph_host(
                 db, scope, "customer", sale["customer_uid"], "mst_customers", "customer_id"
             )
-        if sale["status"] == "POSTED" and paid < totals[3]:
+        if sale["status"] == "POSTED" and paid < header_total:
             obligations = [
                 e["row"]
                 for e in entries
@@ -3043,12 +3051,12 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
             if (
                 not sale.get("customer_uid")
                 or len(obligations) != 1
-                or obligations[0].get("principal_paise") != totals[3]
+                or obligations[0].get("principal_paise") != header_total
             ):
                 _v2_projection_required("Unpaid sale requires its complete receivable")
 
 
-def _v2_graph_mapped_values(db, scope, table, row):
+def _v2_graph_mapped_values(db, scope, table, row, *, entries=None):
     money = _v2_paise_to_decimal_str
     stamp = _v2_graph_stamp
     if table == "pos_sales":
@@ -3059,6 +3067,19 @@ def _v2_graph_mapped_values(db, scope, table, row):
                 db, scope, "customer", row["customer_uid"], "mst_customers", "customer_id"
             )["customer_id"]
         )
+        total_disc = int(row.get("discount_paise") or 0)
+        if entries is not None:
+            item_disc = sum(
+                int(e["row"].get("discount_paise") or 0)
+                for e in entries
+                if e["table"] == "pos_sale_lines"
+                and e["row"].get("sale_uid") == row["sale_uid"]
+                and not e["row"].get("deleted_at_ms")
+            )
+            bill_disc = max(0, total_disc - item_disc)
+        else:
+            item_disc = total_disc
+            bill_disc = 0
         return (
             "ops_documents",
             "document_id",
@@ -3072,8 +3093,8 @@ def _v2_graph_mapped_values(db, scope, table, row):
                 customer_id=customer,
                 resource_ref=row.get("resource_uid"),
                 subtotal_amount=money(row["sub_total_paise"]),
-                item_discount_amount=money(row["discount_paise"]),
-                bill_discount_amount="0.00",
+                item_discount_amount=money(item_disc),
+                bill_discount_amount=money(bill_disc),
                 tax_amount=money(row["tax_paise"]),
                 grand_total_amount=money(row["total_paise"]),
                 document_at=stamp(row["created_at_ms"]),
@@ -3322,6 +3343,7 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
     if domain == "sales_document":
         writable = {
             "sales.billing.post_bill",
+            "sales.billing.apply_bill_discount",
             "sales.hold.resume_held_bill",
             "sales.payments.record_cash_collection",
             "sales.payments.record_pending_non_cash",
@@ -3460,8 +3482,8 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
                         or (row.get("source_kind") == "MANUAL" and row.get("direction") == "OUT")
                         or suffix == "@transfer"
                     ):
-                        if not supervisor:
-                            _v2_projection_required("Cash payout requires supervisor authority")
+                        # Feature permission already verified via _v2_financial_permission above.
+                        pass
                 if table == "fin_cash_entries" and not _v2_actor_matches(scope, row.get("actor_uid")):
                     _v2_projection_required("Cash entry actor must match the submitting actor")
                 if table == "fin_payments":
@@ -3518,15 +3540,11 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
                         and isinstance(actor, str)
                         and actor.endswith(":owner_override")
                         and _v2_actor_matches(scope, actor, allow_owner_override=True)
-                        and role == "owner"
                     ):
                         actor = str(scope["uid"])
                     _v2_graph_actor(db, scope, actor)
-            if row.get("state") in ("APPROVED", "REJECTED") and (
-                not supervisor
-                or not _v2_actor_matches(
-                    scope, row.get("decided_by"), allow_owner_override=(role == "owner")
-                )
+            if row.get("state") in ("APPROVED", "REJECTED") and not _v2_actor_matches(
+                scope, row.get("decided_by"), allow_owner_override=True
             ):
                 _v2_projection_required("Approval actor must match submitting actor")
         if table == "ops_document_steps":
@@ -3760,18 +3778,18 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                 .mappings()
                 .all()
             )
-            if [
-                sum(_v2_decimal_to_paise(line[k]) for line in lines)
-                for k in ("line_subtotal", "line_discount_amount", "line_tax_amount", "line_total")
-            ] != [
-                _v2_decimal_to_paise(sale[k])
-                for k in (
-                    "subtotal_amount",
-                    "item_discount_amount",
-                    "tax_amount",
-                    "grand_total_amount",
-                )
-            ]:
+            line_sub = sum(_v2_decimal_to_paise(line["line_subtotal"]) for line in lines)
+            line_disc = sum(_v2_decimal_to_paise(line["line_discount_amount"]) for line in lines)
+            line_tax = sum(_v2_decimal_to_paise(line["line_tax_amount"]) for line in lines)
+            line_total = sum(_v2_decimal_to_paise(line["line_total"]) for line in lines)
+            bill_disc = _v2_decimal_to_paise(sale.get("bill_discount_amount") or "0.00")
+            if (
+                line_sub != _v2_decimal_to_paise(sale["subtotal_amount"])
+                or line_disc != _v2_decimal_to_paise(sale["item_discount_amount"])
+                or line_tax != _v2_decimal_to_paise(sale["tax_amount"])
+                or bill_disc < 0
+                or line_total - bill_disc != _v2_decimal_to_paise(sale["grand_total_amount"])
+            ):
                 _v2_projection_required("Canonical invoice lines do not reconcile to header")
             payments = db.execute(
                 text(
@@ -3900,12 +3918,16 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                 _v2_projection_required("Price version has no matching saved override line")
 
 
-def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
+def _v2_financial_apply_row(
+    db, scope, entry, now_ms, draft_documents, *, entries=None, allow_bill_discount=False
+):
     table = entry["table"]
     row = entry["row"]
     uid = entry["uid_val"]
     kind = "row:" + table
-    host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
+    host_table, idcol, values = _v2_graph_mapped_values(
+        db, scope, table, row, entries=entries
+    )
     identity = _v2_get_identity(db, scope["bid"], kind, uid)
     previous = None
     if identity:
@@ -3933,6 +3955,12 @@ def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
         }
         if table == "pos_sales" and previous["doc_status"] == "draft":
             immutable = {"doc_number", "request_key", "client_created_ms"}
+        elif table == "pos_sales" and allow_bill_discount and previous["doc_status"] == "posted":
+            immutable -= {"bill_discount_amount", "grand_total_amount"}
+        elif table == "fin_payments" and allow_bill_discount:
+            immutable -= {"amount", "payment_status"}
+        elif table == "crd_obligations" and allow_bill_discount:
+            immutable -= {"principal_paise"}
         if table == "pos_sale_lines":
             if (
                 row.get("deleted_at_ms") is not None
@@ -3995,6 +4023,7 @@ def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
             _v2_projection_required("Canonical immutable source changed: " + table)
         if (
             table == "fin_payments"
+            and not allow_bill_discount
             and previous["payment_status"] != "pending"
             and values["payment_status"] != previous["payment_status"]
         ):
@@ -4153,7 +4182,9 @@ def _v2_financial_projection(db, scope, aggregate):
         table = entry["table"]
         row = entry["row"]
         kind = "row:" + table
-        host_table, idcol, expected = _v2_graph_mapped_values(db, scope, table, row)
+        host_table, idcol, expected = _v2_graph_mapped_values(
+            db, scope, table, row, entries=result["canonical_graph"]["rows"]
+        )
         actual = _v2_graph_host(db, scope, kind, entry["uid_val"], host_table, idcol)
         if (
             table == "mst_customer_item_prices"
@@ -4168,11 +4199,13 @@ def _v2_financial_projection(db, scope, aggregate):
             if table == "pos_sales":
                 for target, source in [
                     ("sub_total_paise", "subtotal_amount"),
-                    ("discount_paise", "item_discount_amount"),
                     ("tax_paise", "tax_amount"),
                     ("total_paise", "grand_total_amount"),
                 ]:
                     row[target] = _v2_decimal_to_paise(actual[source])
+                row["discount_paise"] = _v2_decimal_to_paise(
+                    actual["item_discount_amount"]
+                ) + _v2_decimal_to_paise(actual.get("bill_discount_amount") or "0.00")
                 row["status"] = {"draft": "DRAFT", "posted": "POSTED", "cancelled": "VOID"}[
                     actual["doc_status"]
                 ]
@@ -4252,8 +4285,17 @@ def _v2_apply_financial_graph(
             scope,
         ).scalars()
     )
+    allow_bill_discount = function_key == "sales.billing.apply_bill_discount"
     for entry in entries:
-        _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents)
+        _v2_financial_apply_row(
+            db,
+            scope,
+            entry,
+            now_ms,
+            draft_documents,
+            entries=entries,
+            allow_bill_discount=allow_bill_discount,
+        )
     _v2_validate_financial_ledgers(db, scope, entries)
     image = _v2_financial_projection(
         db, scope, {"canonical_graph": {"version": 1, "rows": entries}}
@@ -4476,21 +4518,13 @@ def v2_commands(session: dict, body: dict) -> dict:
                         db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
                     )
                 elif agg_kind == "branch_settings":
-                    if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
-                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-                    else:
-                        status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                        )
+                    status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
+                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                    )
                 elif agg_kind == "work_items":
-                    role_l = str(session.get("role_code") or "").strip().lower()
-                    wi_state = str(((cmd["body_obj"].get("fields") or {}) if isinstance(cmd["body_obj"].get("fields"), dict) else {}).get("state") or "PENDING_REVIEW").strip().upper()
-                    if role_l not in ("owner", "manager") and (cmd["body_obj"].get("action") == "cancel" or wi_state in ("APPROVED", "REJECTED")):
-                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-                    else:
-                        status, new_rev, aggregate, before_img = _v2_apply_work_items(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                        )
+                    status, new_rev, aggregate, before_img = _v2_apply_work_items(
+                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                    )
                 else:
                     status, new_rev, aggregate, before_img = "REJECTED", None, None, None
 
@@ -4707,7 +4741,9 @@ def _v2_sale_row_diff(db, scope, uid, rows, canonical_rows):
         if (entry["table"], entry["uid_val"]) not in expected:
             continue
         table, row = entry["table"], entry["row"]
-        host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
+        host_table, idcol, values = _v2_graph_mapped_values(
+            db, scope, table, row, entries=rows
+        )
         actual = _v2_graph_host(db, scope, "row:" + table, entry["uid_val"], host_table, idcol)
         for key, value in values.items():
             # Native sync bookkeeping columns already excluded by _v2_apply_graph
@@ -4837,8 +4873,6 @@ def v2_manual_record_repair(session, body):
     if domain not in ("sales_document", "customer") or mode not in ("preview", "apply"):
         raise ApiError(400, "INVALID_REPAIR", "Select a supported record and repair action")
     _v2_graph_uid(uid)
-    if session.get("role_code") != "owner":
-        raise ApiError(403, "REPAIR_FORBIDDEN", "Only the owner can repair records")
     if domain == "customer" and (not isinstance(local, dict) or local.get("customer_uid") != uid
             or local.get("deleted") is not False or local.get("status") not in ("active", "disabled")):
         raise ApiError(400, "INVALID_REPAIR", "An active or disabled customer profile is required")
@@ -4862,8 +4896,8 @@ def v2_manual_record_repair(session, body):
             SELECT role_code FROM org_user_branches
             WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid AND status='active'
         """), scope).scalar()
-        if role != "owner" or domain not in _v2_enabled_domains_for_policy(decisions, db):
-            raise ApiError(403, "REPAIR_FORBIDDEN", "Owner and record write permission required")
+        if not role or domain not in _v2_enabled_domains_for_policy(decisions, db):
+            raise ApiError(403, "REPAIR_FORBIDDEN", "Active branch membership and record write permission required")
         _v2_financial_permission(decisions, function)
         epoch = branch["replica_epoch"]
         if not epoch:
