@@ -41,7 +41,10 @@ def _require_voice_upload_access(session, kind: str) -> None:
     if raw_role is None and _session_field(session, "user_id") is None:
         # Bare scope-only unit test fixture without auth role metadata.
         return
-    # Allow any role granted sales, inventory, or admin feature access.
+    role = str(raw_role or "").strip().lower()
+    if role in ("owner", "manager"):
+        return
+    # Any other role is allowed for samples or models when granted sales, inventory, or admin access.
     try:
         from app.core.business_access import load_business_policy
         from app.core.database import get_engine

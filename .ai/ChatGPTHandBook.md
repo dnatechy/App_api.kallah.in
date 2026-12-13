@@ -1006,3 +1006,5 @@ DEV POS uses the existing customer/supplier display-name and contact-name column
   - `test_device_system_sync.py`: **22/22 passed**
   - `test_v1_final_features.py`: **3/3 passed** (feedback R2 presigned upload/complete/scope/duration, new & post-sale overall bill discount sync, `customers` page `sales_document` domain).
 - **Pending Hosting Acceptance:** Zero SQL migrations needed. Deploy `Dev_v01` to DEV hosting via `bash Scripts/hosting/deploy.sh --dev` and verify live R2 feedback upload + cross-device customer price / bill discount sync.
+
+- **Follow-up fix (2026-12-13):** Restored `owner`/`manager` fast-path before DB policy lookup in `app/modules/media_sync/service.py` and `app/modules/voice_models/service.py` (while still keeping hardcoded `receipt_font` / voice `model` role-denials removed so any non-owner with granted Admin feature permissions succeeds). Verified `test_app_updates.py` **31/31 passed** (`deploy.sh --dev` pre-deploy gate).

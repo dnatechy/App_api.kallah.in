@@ -155,7 +155,11 @@ def _require_media_write_access(session, entity_kind: str) -> None:
     raw_role = _session_field(session, "role_code")
     if raw_role is None and _session_field(session, "user_id") is None:
         return
-    # Allow upload for any role granted feature permissions for the target module.
+    role = str(raw_role or "").strip().lower()
+    if role in ("owner", "manager"):
+        return
+    # Any other role is allowed whenever Admin grants feature permissions for the target module
+    # (no hardcoded owner/manager-only exclusion for receipt_font or branch media).
     kind_prefixes = {
         "receipt_font": ("admin.", "sales."),
         "product": ("inventory.",),
