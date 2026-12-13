@@ -158,7 +158,8 @@ def v2_record_check():
         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
     if not isinstance(body, dict):
         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
-    response = make_response(success(service.v2_record_check(g.auth_session, body)))
+    handler = service.v2_manual_record_repair if "repair" in body else service.v2_record_check
+    response = make_response(success(handler(g.auth_session, body)))
     response.headers["Cache-Control"] = "no-store"
     return response
 

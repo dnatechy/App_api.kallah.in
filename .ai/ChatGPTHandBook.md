@@ -598,3 +598,15 @@ DEV source 707f5a6b6f4af5d285bcbf088345834862798657. TST base 04d4384c7dc7372d0f
 Owner approved DEV to TST first, with PRD as a later step. API source Dev_v01@eeae347af887c2847e51582365cb403a6cac258e, target base Test_v01@2896b5b880ab5c130084aceb9f29f6e8bc1219a1. Promote app/modules/sync/business/customers.py, app/modules/sync/service.py and .ai/tests/test_operational_sync.py. Existing contact-name, display-name and address fields carry customer and supplier billing profiles, supplier snapshots preserve contact details, and older omitted fields retain the saved contact. No schema migration is required.
 
 38 isolated operational sync tests passed on TST. Companion POS DEV source 3c6cc3e2291690dbd56b924bb9ae3af11800e44f. Hosting deployment and TST device/physical print confirmation remain pending. Deploy the new Test_v01 source using the existing Hosting_v01 --tst mechanism.
+
+
+## 2026-12-13 - TST Promotion (`Test_v01`): v1 Final Update + Record Repair (`Dev_v01@ad3ac9d`)
+
+Promoted DEV commits `0799143`, `17c8983`, and `ad3ac9d` onto `Test_v01` (preserving TST-specific `test_app_updates.py` and zero SQL migrations required):
+- **Owner/permitted record repair & conflict publishing** (`app/modules/sync/routes.py`, `app/modules/sync/service.py`).
+- **Customer price sync** (`sales_document` in `V2_PAGE_DOMAINS["customers"]`).
+- **Overall bill discount** on new sales & post-sale edits (`bill_discount_amount` on existing `ops_documents`, `sales.billing.apply_bill_discount`).
+- **In-app feedback R2 upload API** (`app/modules/feedback/`, `app/__init__.py`: `POST /api/v1/feedback/upload-url`, `POST /api/v1/feedback/complete`).
+- **Permission-first access** (removed hardcoded `owner`/`manager`/`supervisor` role denials; restored `owner`/`manager` fast-path before DB lookup in `media_sync`/`voice_models` for DB-less R2 unit tests).
+- **Verification (synthetic SQLite / mocked R2):** `test_app_updates.py` **34/34**, `test_operational_sync.py` **42/42**, `test_v1_final_features.py` **3/3** passed.
+- **Pending:** Owner TST hosting deploy (`cd /home/dnatechy/api.kallah.in && bash Scripts/hosting/deploy.sh --tst`) and live TST device acceptance before PRD promotion.

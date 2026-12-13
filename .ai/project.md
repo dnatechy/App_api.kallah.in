@@ -259,3 +259,10 @@ Compared Test_v01 at d39014bb111b with the candidate using disposable SQLite fix
 ## 2026-12-09 - Deployment Tracker
 
 Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before promotion/deployment. This owner-approved documentation setup adds the impact-report/approval workflow, single promotion commit per repository, source/target SHA tracking and mandatory actual-output verification between hosting, DB, API and device layers. It performs no feature promotion or runtime operation. The known-baseline section records the owner-supplied DEV deployment/schema/API/DB/R2 success transcript; older pending-deployment notes are historical. Current device bidirectional feature acceptance and Windows build blockers remain explicit; a source push or healthy API alone is not acceptance.
+
+
+## 2026-12-13 - TST Promotion (`Test_v01`)
+
+Promoted `Dev_v01` (`0799143`, `17c8983`, `ad3ac9d`) to `Test_v01`. Zero SQL migrations needed.
+- Verified: `test_app_updates.py` **34/34**, `test_operational_sync.py` **42/42**, `test_v1_final_features.py` **3/3** passed.
+- Pending: TST hosting deploy (`bash Scripts/hosting/deploy.sh --tst`) and live TST acceptance.
