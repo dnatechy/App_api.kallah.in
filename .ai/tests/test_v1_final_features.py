@@ -512,6 +512,86 @@ class V1FinalFeaturesTests(unittest.TestCase):
             ).mappings().one()
             self.assertIn("New Moto Header", val["value_json"])
             self.assertEqual(int(val["config_version"]), 2)
+            # Forced overwrite must record base_revision = new_rev - 1 in ops_replica_log
+            # so peer devices never hit missing_predecessor when pulling /v2/changes.
+            log_row = db.execute(
+                text("SELECT base_revision, result_revision FROM ops_replica_log WHERE record_uid='op-bset-force-2'")
+            ).mappings().one()
+            self.assertEqual(int(log_row["base_revision"]), 1)
+            self.assertEqual(int(log_row["result_revision"]), 2)
+
+    def test_branch_settings_snapshot_canonical_uid_and_regional_alias_force_overwrite(self):
+        from app.modules.sync import service as sync_service
+
+        base = ops_sync.InventorySyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+        scope = base._regional_setup()
+
+        # 1. ops_branch_settings created with a legacy UUID record_uid must still
+        #    snapshot with canonical bset:<bid>:<code> aggregate_uid so POS never starts at v0.
+        with base.engine.begin() as db:
+            db.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS ops_branch_settings ("
+                    "tenant_id INT, branch_id INT, record_uid TEXT, setting_code TEXT, "
+                    "owner_scope TEXT, config_version INT, value_json TEXT, "
+                    "record_version INT, modified_at_ms BIGINT, deleted_at_ms BIGINT)"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO ops_branch_settings "
+                    "(tenant_id, branch_id, record_uid, setting_code, owner_scope, config_version, value_json, record_version, modified_at_ms) "
+                    "VALUES (7, 11, 'legacy-uuid-receipt-1', 'admin.business.receipt_template', 'BRANCH', 3, '{\"header\":\"KPS\"}', 3, 1700000000000)"
+                )
+            )
+        snap = base.client.get(
+            "/api/v1/sync/v2/snapshot",
+            query_string={
+                **scope,
+                "stream": "general",
+                "filter_version": 1,
+            },
+            headers=base.headers_a,
+        )
+        self.assertEqual(snap.status_code, 200, snap.json)
+        bset_items = [
+            it for it in snap.json["data"]["items"]
+            if it["aggregate_kind"] == "branch_settings"
+            and it["aggregate"]["setting_code"] == "admin.business.receipt_template"
+        ]
+        self.assertEqual(len(bset_items), 1)
+        self.assertEqual(bset_items[0]["aggregate_uid"], "bset:11:admin.business.receipt_template")
+        self.assertEqual(bset_items[0]["revision"], 3)
+
+        # 2. Regional name alias duplicate returns CONFLICT normally,
+        #    but succeeds cleanly when force_overwrite=True.
+        fields = base._regional_fields()
+        local = {"tid": 7, "bid": 11, "uid": 31}
+        with base.engine.begin() as db:
+            st1, rev1, _, _ = sync_service._v2_apply_regional_name(
+                db, local, "rn-canonical-1", {"action": "upsert", "fields": fields}, 0, 1000
+            )
+            self.assertEqual((st1, rev1), ("APPLIED", 1))
+            # Normal alias push without force_overwrite stays CONFLICT.
+            st2, _, _, _ = sync_service._v2_apply_regional_name(
+                db, local, "rn-alias-2", {"action": "upsert", "fields": fields}, 0, 2000
+            )
+            self.assertEqual(st2, "CONFLICT")
+            # Force overwrite on alias cleanly updates canonical row to v2!
+            updated_fields = {**fields, "regional_name": "பாதாம் பால்"}
+            st3, rev3, agg3, _ = sync_service._v2_apply_regional_name(
+                db,
+                local,
+                "rn-alias-2",
+                {"action": "upsert", "fields": updated_fields, "force_overwrite": True},
+                0,
+                3000,
+            )
+            self.assertEqual((st3, rev3), ("APPLIED", 2))
+            self.assertEqual(agg3["_canonical_aggregate_uid"], "rn-canonical-1")
+            self.assertEqual(agg3["regional_name"], "பாதாம் பால்")
 
 
 if __name__ == "__main__":
