@@ -416,6 +416,103 @@ class V1FinalFeaturesTests(unittest.TestCase):
             self.assertEqual(int(row["unit_price_paise"]), 2100)
             self.assertEqual(int(row["record_version"]), 2)
 
+    def test_conflict_receipt_returns_reason_and_force_overwrite_resolves_branch_setting(self):
+        base = ops_sync.FinancialSyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+
+        with base.engine.begin() as db:
+            db.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS ops_branch_settings ("
+                    "tenant_id INT, branch_id INT, record_uid TEXT, setting_code TEXT, "
+                    "owner_scope TEXT, config_version INT, value_json TEXT, "
+                    "record_version INT, modified_at_ms BIGINT, deleted_at_ms BIGINT)"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO ops_branch_settings "
+                    "(tenant_id, branch_id, record_uid, setting_code, owner_scope, config_version, value_json, record_version, modified_at_ms) "
+                    "VALUES (7, 11, 'bset:11:admin.business.receipt_template', 'admin.business.receipt_template', 'BRANCH', 1, '{\"header\":\"Old\"}', 1, 1700000000000)"
+                )
+            )
+        # 1. Stale base_revision=0 returns CONFLICT with clear error_message
+        body_stale = json.dumps(
+            {
+                "action": "upsert",
+                "setting_code": "admin.business.receipt_template",
+                "value": {"header": "New Moto Header"},
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        res1 = base.client.post(
+            "/api/v1/sync/v2/commands",
+            headers=base.headers_a,
+            json={
+                **base.scope,
+                "commands": [
+                    {
+                        "operation_uid": "op-bset-stale-1",
+                        "installation_sequence": 1,
+                        "aggregate_kind": "branch_settings",
+                        "aggregate_uid": "system:branch:11:admin.business.receipt_template",
+                        "base_revision": 0,
+                        "actor_uid": "31",
+                        "function_key": "inventory.products.create_product",
+                        "policy_revision": "pol-1",
+                        "command_body": body_stale,
+                        "request_hash": hashlib.sha256(body_stale.encode()).hexdigest(),
+                    }
+                ],
+            },
+        )
+        self.assertEqual(res1.status_code, 200, res1.json)
+        rec1 = res1.json["data"]["receipts"][0]
+        self.assertEqual(rec1["status"], "CONFLICT")
+        self.assertIn("Another device", rec1.get("error_message", ""))
+
+        # 2. User taps Force Sync Mine (force_overwrite=True) -> cleanly applies & bumps version!
+        body_force = json.dumps(
+            {
+                "action": "upsert",
+                "setting_code": "admin.business.receipt_template",
+                "value": {"header": "New Moto Header"},
+                "force_overwrite": True,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        res2 = base.client.post(
+            "/api/v1/sync/v2/commands",
+            headers=base.headers_a,
+            json={
+                **base.scope,
+                "commands": [
+                    {
+                        "operation_uid": "op-bset-force-2",
+                        "installation_sequence": 2,
+                        "aggregate_kind": "branch_settings",
+                        "aggregate_uid": "system:branch:11:admin.business.receipt_template",
+                        "base_revision": 0,
+                        "actor_uid": "31",
+                        "function_key": "inventory.products.create_product",
+                        "policy_revision": "pol-1",
+                        "command_body": body_force,
+                        "request_hash": hashlib.sha256(body_force.encode()).hexdigest(),
+                    }
+                ],
+            },
+        )
+        base.applied(res2)
+        with base.engine.connect() as db:
+            val = db.execute(
+                text("SELECT value_json, config_version FROM ops_branch_settings WHERE setting_code='admin.business.receipt_template'")
+            ).mappings().one()
+            self.assertIn("New Moto Header", val["value_json"])
+            self.assertEqual(int(val["config_version"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
