@@ -125,8 +125,13 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
                     """), {**scope, "cid": cid})
                     _upsert_identity(db, scope, "customer", uid_val, str(cid), (int(cident["server_revision"]) if cident else 0) + 1, now_ms, cident)
         new_rev = known_rev + 1
-        host_key = identity["host_key"] if identity else aggregate_uid
-        _upsert_identity(db, scope, "customer", aggregate_uid, str(host_key), new_rev, now_ms, identity)
+        resolved_host = identity["host_key"] if identity else None
+        if not resolved_host:
+            existing_host = db.execute(text(
+                "SELECT customer_id FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid AND client_record_id=:cid_ref LIMIT 1"
+            ), {**scope, "cid_ref": client_id}).first()
+            resolved_host = str(existing_host[0]) if existing_host else aggregate_uid
+        _upsert_identity(db, scope, "customer", aggregate_uid, str(resolved_host), new_rev, now_ms, identity)
         return "APPLIED", new_rev, {"canonical_graph": {"version": 1, "rows": graph["rows"]}}, None
 
     action = body_obj.get("action")
@@ -138,8 +143,9 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
         WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
     """), {"tid": scope["tid"], "bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
     known_rev = int(identity["server_revision"]) if identity is not None else 0
-    cid = int(identity["host_key"]) if (identity and identity["host_key"]) else None
-    if identity is None:
+    raw_host_key = str(identity["host_key"]).strip() if (identity and identity["host_key"] is not None) else ""
+    cid = int(raw_host_key) if raw_host_key.isdigit() else None
+    if cid is None:
         existing_by_uid = db.execute(text("""
             SELECT customer_id, record_version FROM mst_customers
             WHERE tenant_id=:tid AND branch_id=:bid AND client_record_id=:cid_ref
@@ -147,7 +153,8 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
         """), {**scope, "cid_ref": client_id}).mappings().first()
         if existing_by_uid is not None:
             cid = int(existing_by_uid["customer_id"])
-            known_rev = int(existing_by_uid["record_version"] or 0)
+            if identity is None:
+                known_rev = int(existing_by_uid["record_version"] or 0)
     if base_revision != known_rev:
         return "CONFLICT", None, None, None
 
@@ -181,12 +188,12 @@ def apply_customer(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
                     SELECT host_key, server_revision FROM syn_replica_identity
                     WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='customer' AND entity_uid=:uid
                 """), {"tid": scope["tid"], "bid": scope["bid"], "uid": dup_uid.strip()}).mappings().first()
-                if dup_id and dup_id["host_key"]:
+                if dup_id and dup_id["host_key"] and str(dup_id["host_key"]).strip().isdigit():
                     db.execute(text("""
                         UPDATE mst_customers
                         SET status='deleted', record_version=record_version+1
                         WHERE tenant_id=:tid AND branch_id=:bid AND customer_id=:cid
-                    """), {**scope, "cid": int(dup_id["host_key"])})
+                    """), {**scope, "cid": int(str(dup_id["host_key"]).strip())})
                     dup_rev = int(dup_id["server_revision"] or 0) + 1
                     db.execute(text("""
                         UPDATE syn_replica_identity

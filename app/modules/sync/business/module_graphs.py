@@ -415,10 +415,13 @@ def _upsert_ops_document_item(db, scope: dict, table: str, uid_val: str, row: di
         raise ApiError(409, "SYNC_V2_CANONICAL_PROJECTION_REQUIRED", f"Missing product identity for {table}")
 
     line_no = int(row.get("line_no") or 1)
-    qty = _milli_to_decimal(row.get("qty_milli") or 0)
-    unit_price = _paise_to_decimal(
+    qty_milli = int(row.get("qty_milli") or 0)
+    unit_price_paise = int(
         row.get("unit_price_paise") or row.get("unit_cost_paise") or row.get("refund_unit_price_paise") or 0
     )
+    qty = _milli_to_decimal(qty_milli)
+    unit_price = _paise_to_decimal(unit_price_paise)
+    line_sub = _paise_to_decimal((qty_milli * unit_price_paise + 500) // 1000)
     line_disc = _paise_to_decimal(row.get("discount_paise") or 0)
     line_tax = _paise_to_decimal(row.get("tax_paise") or 0)
     line_tot = _paise_to_decimal(row.get("line_total_paise") or 0)
@@ -435,7 +438,7 @@ def _upsert_ops_document_item(db, scope: dict, table: str, uid_val: str, row: di
         params = {
             "did": doc_id, "tid": scope["tid"], "bid": scope["bid"], "lno": line_no,
             "pid": pid, "pname": pname, "usym": usym, "qty": qty,
-            "uprice": unit_price, "lsub": line_tot, "ldisc": line_disc,
+            "uprice": unit_price, "lsub": line_sub, "ldisc": line_disc,
             "ltax": line_tax, "ltot": line_tot,
         }
         del_col = ", deleted_at_ms" if "deleted_at_ms" in item_cols else ""
@@ -456,7 +459,7 @@ def _upsert_ops_document_item(db, scope: dict, table: str, uid_val: str, row: di
         del_set = ", deleted_at_ms=:delms" if "deleted_at_ms" in item_cols else ""
         params = {
             "tid": scope["tid"], "bid": scope["bid"], "lid": line_id,
-            "qty": qty, "uprice": unit_price, "lsub": line_tot,
+            "qty": qty, "uprice": unit_price, "lsub": line_sub,
             "ldisc": line_disc, "ltax": line_tax, "ltot": line_tot,
         }
         if "deleted_at_ms" in item_cols:
@@ -712,7 +715,11 @@ def _upsert_return_payment_or_movement(db, scope: dict, table: str, uid_val: str
                         "SELECT line_id FROM ops_document_items WHERE tenant_id=:tid AND branch_id=:bid AND document_id=:did AND product_id=:pid LIMIT 1"
                     ), {"tid": scope["tid"], "bid": scope["bid"], "did": doc_id, "pid": pid}).first()
                     if line:
-                        mtype = "sale_return_in" if delta_milli > 0 else "purchase_return_out"
+                        is_purchase = bool(row.get("purchase_uid") or row.get("purchase_line_uid")) and not row.get("return_uid")
+                        if is_purchase:
+                            mtype = "purchase_in" if delta_milli > 0 else "purchase_return_out"
+                        else:
+                            mtype = "sale_return_in" if delta_milli > 0 else "purchase_return_out"
                         db.execute(text("""
                             INSERT INTO inv_stock_movements
                             (document_id, document_line_id, tenant_id, branch_id, product_id,
@@ -725,11 +732,17 @@ def _upsert_return_payment_or_movement(db, scope: dict, table: str, uid_val: str
                             "note": str(row.get("notes") or "")[:255] or None,
                         })
                         if sa_inspect(db).has_table("inv_stock_balances"):
-                            db.execute(text("""
+                            res = db.execute(text("""
                                 UPDATE inv_stock_balances
                                 SET on_hand_qty = on_hand_qty + :qchg, balance_version=balance_version+1
                                 WHERE tenant_id=:tid AND branch_id=:bid AND product_id=:pid
                             """), {"tid": scope["tid"], "bid": scope["bid"], "pid": pid, "qchg": _milli_to_decimal(delta_milli)})
+                            if (res.rowcount or 0) == 0:
+                                db.execute(text("""
+                                    INSERT INTO inv_stock_balances
+                                    (tenant_id, branch_id, product_id, on_hand_qty, balance_version)
+                                    VALUES (:tid, :bid, :pid, :qchg, 1)
+                                """), {"tid": scope["tid"], "bid": scope["bid"], "pid": pid, "qchg": _milli_to_decimal(delta_milli)})
     _upsert_identity(db, scope, f"row:{table}", uid_val, uid_val, new_rev, now_ms, ident)
 
 
@@ -784,7 +797,7 @@ def apply_module_graph(
             sname = str(row.get("party_name") or "Supplier")[:140]
             phone = str(row.get("phone") or "")[:20] or None
             gstin = str(row.get("tax_number") or "")[:15] or None
-            st = "deleted" if entry["deleted"] else ("active" if int(row.get("is_active", 1)) else "inactive")
+            st = "deleted" if entry["deleted"] else ("active" if int(row.get("is_active", 1)) else "disabled")
             if existing_s is None:
                 sid = db.execute(text("""
                     INSERT INTO mst_suppliers (tenant_id, supplier_code, supplier_name, phone_e164, gstin, status, client_record_id, record_version)

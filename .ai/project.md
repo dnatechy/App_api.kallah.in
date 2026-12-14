@@ -266,3 +266,9 @@ Read the branch-local [Deployment Tracker](<../Deployment Tracker.md>) before pr
 Promoted `Dev_v01` (`0799143`, `17c8983`, `ad3ac9d`) to `Test_v01`. Zero SQL migrations needed.
 - Verified: `test_app_updates.py` **34/34**, `test_operational_sync.py` **42/42**, `test_v1_final_features.py` **3/3** passed.
 - Pending: TST hosting deploy (`bash Scripts/hosting/deploy.sh --tst`) and live TST acceptance.
+
+## 2026-12-14 - Resilient Sync Architecture Hardening (`Test_v01`)
+
+Promoted the 2026-12-14 sync reliability hardening from `Dev_v01` (4 files: `app/modules/sync/service.py`, `app/modules/sync/business/customers.py`, `app/modules/sync/business/module_graphs.py`, `.ai/tests/test_v1_final_features.py`). Zero SQL migrations required.
+- Fixes Moto `BA0004`/`BA0005` open-drawer Cash sale 409 (`_v2_graph_actor` instead of `int(row["opened_by_user_uid"])`), enables `partial_receipts: true` per-command `HOLD` isolation, preserves exact diagnostic errors, supports `allow_negative_stock`, `void_bill`, LWW concurrent customer pricing, cross-user device handoff, schema caching, and lock-free read polls.
+- Pending: owner TST hosting deploy (`bash Scripts/hosting/deploy.sh --tst`) and live Moto + Emulator sync verification.

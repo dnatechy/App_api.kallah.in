@@ -151,6 +151,271 @@ class V1FinalFeaturesTests(unittest.TestCase):
             pay_amt = db.execute(text("SELECT amount FROM fin_payments")).scalar_one()
             self.assertEqual(str(pay_amt), "18.00")
 
+    def test_cash_sale_with_open_drawer_system_user_uid_syncs(self):
+        """Regression for Moto BA0004/BA0005: open drawer with system:user:<tid>:<uid>."""
+        base = ops_sync.FinancialSyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+
+        drawer_uid = "sess-sys-uid-1"
+        drawer_row = base.entry(
+            "fin_cash_sessions",
+            drawer_uid,
+            dict(
+                drawer_code="SA0001",
+                opened_by_user_uid="system:user:7:31",
+                closed_by_user_uid=None,
+                opening_paise=200000,
+                closing_paise=None,
+                status="OPEN",
+                opened_at_ms=1700000000000,
+                closed_at_ms=None,
+            ),
+        )
+        # 1. Open register with system:user:<tid>:<uid>.
+        base.applied(
+            base.send(
+                [drawer_row],
+                kind="cash_register",
+                uid=drawer_uid,
+                seq=1,
+                key="cash.register.open_register",
+            )
+        )
+        # 2. Post a CASH sale referencing that open register (exactly as POS does).
+        rows = base.bill(uid="sale-cash-open-drawer", product="104", paid=4000)
+        rows[0]["row"]["sub_total_paise"] = 4000
+        rows[0]["row"]["total_paise"] = 4000
+        rows[1]["row"]["unit_price_paise"] = 4000
+        rows[1]["row"]["line_total_paise"] = 4000
+        rows[2]["row"]["method"] = "CASH"
+        rows[2]["row"]["amount_paise"] = 4000
+        rows[2]["row"]["cash_session_uid"] = drawer_uid
+        rows.insert(0, copy.deepcopy(drawer_row))
+        res = base.send(rows, uid="sale-cash-open-drawer", seq=2)
+        base.applied(res)
+        with base.engine.connect() as db:
+            doc = db.execute(
+                text("SELECT doc_status, grand_total_amount FROM ops_documents WHERE doc_number='sale-cash-open-drawer'")
+            ).mappings().one()
+            self.assertEqual(doc["doc_status"], "posted")
+            self.assertEqual(str(doc["grand_total_amount"]), "40.00")
+
+    def test_batch_partial_receipts_isolates_failing_command_without_blocking_siblings(self):
+        """OneDrive-style per-command isolation: command #1 409 HOLD must not block command #2."""
+        base = ops_sync.FinancialSyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+
+        # Command 1: malformed totals -> 409 HOLD
+        bad_rows = base.bill(uid="sale-bad-1", product="104", paid=2500)
+        bad_rows[0]["row"]["total_paise"] = 9999
+        body1 = json.dumps({"canonical_graph": {"version": 1, "rows": bad_rows}}, sort_keys=True, separators=(",", ":"))
+        hash1 = hashlib.sha256(body1.encode("utf-8")).hexdigest()
+
+        # Command 2: completely valid independent bill
+        good_rows = base.bill(uid="sale-good-2", product="104", paid=2500)
+        body2 = json.dumps({"canonical_graph": {"version": 1, "rows": good_rows}}, sort_keys=True, separators=(",", ":"))
+        hash2 = hashlib.sha256(body2.encode("utf-8")).hexdigest()
+
+        res = base.client.post(
+            "/api/v1/sync/v2/commands",
+            headers=base.headers_a,
+            json={
+                **base.scope,
+                "partial_receipts": True,
+                "commands": [
+                    {
+                        "operation_uid": "op-bad-1",
+                        "installation_sequence": 1,
+                        "aggregate_kind": "sales_document",
+                        "aggregate_uid": "sale-bad-1",
+                        "base_revision": 0,
+                        "actor_uid": "31",
+                        "function_key": "sales.billing.post_bill",
+                        "policy_revision": "pol-1",
+                        "command_body": body1,
+                        "request_hash": hash1,
+                    },
+                    {
+                        "operation_uid": "op-good-2",
+                        "installation_sequence": 2,
+                        "aggregate_kind": "sales_document",
+                        "aggregate_uid": "sale-good-2",
+                        "base_revision": 0,
+                        "actor_uid": "31",
+                        "function_key": "sales.billing.post_bill",
+                        "policy_revision": "pol-1",
+                        "command_body": body2,
+                        "request_hash": hash2,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.json)
+        receipts = res.json["data"]["receipts"]
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(receipts[0]["operation_uid"], "op-bad-1")
+        self.assertEqual(receipts[0]["status"], "HOLD")
+        self.assertEqual(receipts[0]["http_status"], 409)
+        self.assertIn("reconcile", receipts[0]["error_message"])
+        self.assertEqual(receipts[1]["operation_uid"], "op-good-2")
+        self.assertEqual(receipts[1]["status"], "APPLIED")
+        self.assertEqual(receipts[1]["server_revision"], 1)
+
+    def test_void_posted_bill_syncs_cleanly(self):
+        base = ops_sync.FinancialSyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+
+        rows = base.bill(uid="sale-void-1", product="104", paid=2500)
+        base.applied(base.send(rows, uid="sale-void-1", seq=1))
+
+        voided = copy.deepcopy(rows)
+        voided[0]["row"]["status"] = "VOID"
+        voided[2]["row"]["payment_status"] = "CANCELLED"
+        body = json.dumps(
+            {"action": "void_bill", "canonical_graph": {"version": 1, "rows": voided}},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        req_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        res = base.client.post(
+            "/api/v1/sync/v2/commands",
+            headers=base.headers_a,
+            json={
+                **base.scope,
+                "commands": [
+                    {
+                        "operation_uid": "op-void-1",
+                        "installation_sequence": 2,
+                        "aggregate_kind": "sales_document",
+                        "aggregate_uid": "sale-void-1",
+                        "base_revision": 1,
+                        "actor_uid": "31",
+                        "function_key": "sales.billing.post_bill",
+                        "policy_revision": "pol-1",
+                        "command_body": body,
+                        "request_hash": req_hash,
+                    }
+                ],
+            },
+        )
+        base.applied(res)
+        with base.engine.connect() as db:
+            doc_status = db.execute(
+                text("SELECT doc_status FROM ops_documents WHERE doc_number='sale-void-1'")
+            ).scalar_one()
+            pay_status = db.execute(text("SELECT payment_status FROM fin_payments")).scalar_one()
+            self.assertEqual(doc_status, "cancelled")
+            self.assertEqual(pay_status, "void")
+
+    def test_sales_graph_respects_allow_negative_stock_branch_policy(self):
+        base = ops_sync.FinancialSyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+
+        with base.engine.begin() as db:
+            db.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS ops_branch_settings ("
+                    "tenant_id INT, branch_id INT, record_uid TEXT, setting_code TEXT, "
+                    "owner_scope TEXT, config_version INT, value_json TEXT, "
+                    "record_version INT, modified_at_ms BIGINT, deleted_at_ms BIGINT)"
+                )
+            )
+            db.execute(
+                text(
+                    "UPDATE inv_stock_balances SET on_hand_qty='0.000' "
+                    "WHERE tenant_id=7 AND branch_id=11 AND product_id=103"
+                )
+            )
+            db.execute(
+                text(
+                    "INSERT INTO ops_branch_settings "
+                    "(tenant_id, branch_id, record_uid, setting_code, owner_scope, config_version, value_json, record_version, modified_at_ms) "
+                    "VALUES (7, 11, 'bset:11:inventory.stock_policy', 'inventory.stock_policy', 'BRANCH', 1, :vjson, 1, 1700000000000)"
+                ),
+                {"vjson": json.dumps({"allow_negative_stock": True})},
+            )
+        rows = base.bill(uid="sale-neg-stock", product="103", paid=2500)
+        base.applied(base.send(rows, uid="sale-neg-stock", seq=1))
+        with base.engine.connect() as db:
+            qty = db.execute(
+                text("SELECT on_hand_qty FROM inv_stock_balances WHERE product_id=103")
+            ).scalar_one()
+            self.assertEqual(str(qty), "-1.000")
+
+    def test_multi_device_concurrent_customer_price_override_resolves_lww(self):
+        base = ops_sync.FinancialSyncV2Tests()
+        base.setUp()
+        self.addCleanup(base.tearDown)
+
+        price_uid = "cprice:" + hashlib.sha256(
+            json.dumps(["7", "11", "host:customer:105", "host:item:104"], separators=(",", ":")).encode()
+        ).hexdigest()
+
+        # Device A overrides price to Rs 22 at record_version=1 (sale-a).
+        rows_a = base.bill(uid="sale-lww-a", product="104", paid=2500, customer="host:customer:105")
+        rows_a[0]["row"]["sub_total_paise"] = 2200
+        rows_a[0]["row"]["total_paise"] = 2200
+        rows_a[1]["row"]["unit_price_paise"] = 2200
+        rows_a[1]["row"]["line_total_paise"] = 2200
+        rows_a[1]["row"]["customer_price_override"] = 1
+        rows_a[1]["row"]["customer_price_version"] = 0
+        rows_a[2]["row"]["amount_paise"] = 2200
+        rows_a.append(
+            base.entry(
+                "mst_customer_item_prices",
+                price_uid,
+                dict(
+                    party_uid="host:customer:105",
+                    item_uid="host:item:104",
+                    unit_price_paise=2200,
+                    source_sale_uid="sale-lww-a",
+                    actor_uid="31",
+                    record_version=1,
+                    modified_at_ms=1700000000000,
+                    deleted_at_ms=None,
+                ),
+            )
+        )
+        base.applied(base.send(rows_a, uid="sale-lww-a", seq=1))
+
+        # Device B offline overrides same customer+item to Rs 21 ALSO at record_version=1 (later timestamp).
+        rows_b = base.bill(uid="sale-lww-b", product="104", paid=2500, customer="host:customer:105")
+        rows_b[0]["row"]["sub_total_paise"] = 2100
+        rows_b[0]["row"]["total_paise"] = 2100
+        rows_b[1]["row"]["unit_price_paise"] = 2100
+        rows_b[1]["row"]["line_total_paise"] = 2100
+        rows_b[1]["row"]["customer_price_override"] = 1
+        rows_b[1]["row"]["customer_price_version"] = 0
+        rows_b[2]["row"]["amount_paise"] = 2100
+        rows_b.append(
+            base.entry(
+                "mst_customer_item_prices",
+                price_uid,
+                dict(
+                    party_uid="host:customer:105",
+                    item_uid="host:item:104",
+                    unit_price_paise=2100,
+                    source_sale_uid="sale-lww-b",
+                    actor_uid="31",
+                    record_version=1,
+                    modified_at_ms=1700000005000,
+                    deleted_at_ms=None,
+                ),
+            )
+        )
+        base.applied(base.send(rows_b, uid="sale-lww-b", seq=2))
+        with base.engine.connect() as db:
+            row = db.execute(
+                text("SELECT unit_price_paise, record_version FROM mst_customer_item_prices WHERE record_uid=:u"),
+                {"u": price_uid},
+            ).mappings().one()
+            self.assertEqual(int(row["unit_price_paise"]), 2100)
+            self.assertEqual(int(row["record_version"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
