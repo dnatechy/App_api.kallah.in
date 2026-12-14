@@ -1051,14 +1051,28 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
     if existing and any(existing[k] != fields[k] for k in ("entity_type", "entity_uid", "name_field", "regional_language")):
         return "REJECTED", None, None, None
     duplicate = db.execute(text("""
-        SELECT record_uid FROM mst_regional_names WHERE tenant_id=:tid AND branch_id=:bid
+        SELECT record_uid, record_version FROM mst_regional_names WHERE tenant_id=:tid AND branch_id=:bid
           AND entity_type=:entity_type AND entity_host_key=:host AND name_field=:name_field
           AND regional_language=:regional_language AND record_uid<>:ruid
-    """), {**scope, **fields, "host": host, "ruid": aggregate_uid}).first()
-    if duplicate or (body["action"] == "archive" and existing is None):
+    """), {**scope, **fields, "host": host, "ruid": aggregate_uid}).mappings().first()
+    target_uid = aggregate_uid
+    if duplicate:
+        if not force_overwrite:
+            return "CONFLICT", None, None, None
+        target_uid = str(duplicate["record_uid"])
+        existing = db.execute(text("""
+            SELECT * FROM mst_regional_names
+            WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+        """), {**scope, "ruid": target_uid}).mappings().first()
+        identity = _v2_get_identity(db, scope["bid"], "regional_name_" + entity.lower(), target_uid)
+        known = max(
+            known,
+            int(identity["server_revision"]) if identity else int(existing["record_version"]) if existing else 0,
+        )
+    if body["action"] == "archive" and existing is None:
         return "CONFLICT", None, None, None
     values = {**fields, "tenant_id": scope["tid"], "branch_id": scope["bid"],
-              "record_uid": aggregate_uid, "entity_host_key": host, "actor_uid": str(scope["uid"]),
+              "record_uid": target_uid, "entity_host_key": host, "actor_uid": str(scope["uid"]),
               "record_version": known + 1, "modified_at_ms": now_ms,
               "deleted_at_ms": now_ms if body["action"] == "archive" else None}
     if existing is None:
@@ -1069,9 +1083,12 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
         update = ",".join(k + "=:" + k for k in values if k not in ("tenant_id", "branch_id", "record_uid"))
         db.execute(text("UPDATE mst_regional_names SET " + update +
                         " WHERE tenant_id=:tenant_id AND branch_id=:branch_id AND record_uid=:record_uid"), values)
-    _v2_upsert_identity(db, scope, "regional_name_" + entity.lower(), aggregate_uid,
-                       aggregate_uid, known + 1, now_ms, identity)
-    return "APPLIED", known + 1, _v2_regional_aggregate(values), dict(existing) if existing else None
+    _v2_upsert_identity(db, scope, "regional_name_" + entity.lower(), target_uid,
+                       target_uid, known + 1, now_ms, identity)
+    agg_out = _v2_regional_aggregate(values)
+    if target_uid != aggregate_uid:
+        agg_out["_canonical_aggregate_uid"] = target_uid
+    return "APPLIED", known + 1, agg_out, dict(existing) if existing else None
 
 
 def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
@@ -1083,11 +1100,18 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
     value = body_obj.get("value")
     if setting_code not in REPLICABLE_BRANCH_SETTING_KEYS or not isinstance(value, dict):
         return "REJECTED", None, None, None
+    canonical_uid = f"bset:{scope['bid']}:{setting_code}"[:128]
     identity = db.execute(text("""
-        SELECT record_uid, host_key, server_revision
+        SELECT record_uid, entity_uid, host_key, server_revision
         FROM syn_replica_identity
         WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
     """), {"tid": scope["tid"], "bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
+    if identity is None and canonical_uid != aggregate_uid:
+        identity = db.execute(text("""
+            SELECT record_uid, entity_uid, host_key, server_revision
+            FROM syn_replica_identity
+            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+        """), {"tid": scope["tid"], "bid": scope["bid"], "uid": canonical_uid}).mappings().first()
 
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     existing = db.execute(text("""
@@ -1114,7 +1138,7 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
         return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     if existing is None:
-        host_uid = aggregate_uid[:128]
+        host_uid = canonical_uid if aggregate_uid.startswith("setting:") else aggregate_uid[:128]
         cfg_ver = 1
         db.execute(text("""
             INSERT INTO ops_branch_settings
@@ -1134,22 +1158,36 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
                "bid": scope["bid"], "ruid": host_uid})
 
     new_rev = known_rev + 1
+    stored_uid = canonical_uid if aggregate_uid.startswith(("setting:", "bset:")) else aggregate_uid[:128]
     if identity is None:
         db.execute(text("""
             INSERT INTO syn_replica_identity
             (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
              server_revision, record_version, modified_at_ms)
             VALUES (:tid, :bid, :ruid, 'branch_settings', :uid, :hkey, :srev, 1, :now)
-        """), {**scope, "ruid": str(uuid4()), "uid": aggregate_uid,
+        """), {**scope, "ruid": str(uuid4()), "uid": stored_uid,
                "hkey": host_uid, "srev": new_rev, "now": now_ms})
     else:
+        next_entity_uid = str(identity["entity_uid"])
+        if next_entity_uid.startswith("setting:"):
+            # Normalize legacy setting:<bid>:<code> identity to canonical bset:<bid>:<code>
+            # only if no separate canonical row exists.
+            other = db.execute(text("""
+                SELECT 1 FROM syn_replica_identity
+                WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+                  AND record_uid<>:iruid
+                LIMIT 1
+            """), {"bid": scope["bid"], "uid": canonical_uid, "iruid": str(identity["record_uid"])}).first()
+            if other is None:
+                next_entity_uid = canonical_uid
         db.execute(text("""
             UPDATE syn_replica_identity
-            SET host_key=:hkey, server_revision=:srev,
+            SET entity_uid=:euid, host_key=:hkey, server_revision=:srev,
                 record_version=record_version+1, modified_at_ms=:now
             WHERE branch_id=:bid AND record_uid=:iruid
-        """), {"bid": scope["bid"], "hkey": host_uid, "srev": new_rev,
+        """), {"bid": scope["bid"], "euid": next_entity_uid, "hkey": host_uid, "srev": new_rev,
                "now": now_ms, "iruid": str(identity["record_uid"])})
+        stored_uid = next_entity_uid
     aggregate = {
         "setting_code": setting_code,
         "owner_scope": "BRANCH",
@@ -1157,6 +1195,8 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
         "value": value,
         "deleted": False,
     }
+    if stored_uid != aggregate_uid:
+        aggregate["_canonical_aggregate_uid"] = stored_uid
     return "APPLIED", new_rev, aggregate, before_img
 
 
@@ -4586,6 +4626,12 @@ def v2_commands(session: dict, body: dict) -> dict:
                     )
                 ):
                     cur_ident = _v2_get_identity(db, scope["bid"], agg_kind, cmd["aggregate_uid"])
+                    if cur_ident is None and agg_kind == "branch_settings":
+                        scode = str(cmd["body_obj"].get("setting_code") or "").strip()
+                        if scode:
+                            cur_ident = _v2_get_identity(
+                                db, scope["bid"], agg_kind, f"bset:{scope['bid']}:{scode}"[:128]
+                            )
                     if cur_ident is not None:
                         effective_base_rev = int(cur_ident["server_revision"])
                 if agg_kind in V2_REGIONAL_NAME_DOMAINS and V2_REGIONAL_NAME_PARENTS[agg_kind] in enabled_domains and agg_kind not in enabled_domains:
@@ -4674,7 +4720,10 @@ def v2_commands(session: dict, body: dict) -> dict:
 
                 change_seq = None
                 event_body = None
+                log_agg_uid = cmd["aggregate_uid"]
                 if status == "APPLIED":
+                    if isinstance(aggregate, dict) and "_canonical_aggregate_uid" in aggregate:
+                        log_agg_uid = str(aggregate.pop("_canonical_aggregate_uid"))
                     head = int(branch.get("replica_head_seq") or 0)
                     change_seq = head + 1
                     db.execute(text("""
@@ -4694,13 +4743,18 @@ def v2_commands(session: dict, body: dict) -> dict:
                                     :before,:after,1,:now)
                         """), {
                             **scope, "ruid": str(uuid4()), "kind": cmd["aggregate_kind"],
-                            "auid": cmd["aggregate_uid"], "rev": new_rev,
+                            "auid": log_agg_uid, "rev": new_rev,
                             "actor": cmd["actor_uid"], "dev": str(scope["did"]),
                             "op": cmd["operation_uid"], "now": now_ms,
                             "before": None if before_img is None else json.dumps(before_img, default=str),
                             "after": event_body,
                         })
 
+                log_base_rev = (
+                    max(0, int(new_rev) - 1)
+                    if status == "APPLIED" and new_rev is not None
+                    else cmd["base_revision"]
+                )
                 db.execute(text("""
                     INSERT INTO ops_replica_log
                     (tenant_id,branch_id,record_uid,installation_uid,local_seq,
@@ -4712,8 +4766,8 @@ def v2_commands(session: dict, body: dict) -> dict:
                 """), {
                     **scope, "op": cmd["operation_uid"], "inst": installation_uid,
                     "lseq": cmd["local_seq"], "kind": cmd["aggregate_kind"],
-                    "auid": cmd["aggregate_uid"], "actor": cmd["actor_uid"],
-                    "pol": cmd["policy_revision"], "base": cmd["base_revision"],
+                    "auid": log_agg_uid, "actor": cmd["actor_uid"],
+                    "pol": cmd["policy_revision"], "base": log_base_rev,
                     "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
                     "cseq": change_seq, "ebody": event_body, "now": now_ms,
                 })
@@ -4725,9 +4779,51 @@ def v2_commands(session: dict, body: dict) -> dict:
                 }
                 if status == "CONFLICT":
                     cur_id = _v2_get_identity(db, scope["bid"], agg_kind, cmd["aggregate_uid"])
+                    if cur_id is None and agg_kind == "branch_settings":
+                        scode = str(cmd["body_obj"].get("setting_code") or "").strip()
+                        if scode:
+                            cur_id = _v2_get_identity(
+                                db, scope["bid"], agg_kind, f"bset:{scope['bid']}:{scode}"[:128]
+                            )
                     cur_rev = int(cur_id["server_revision"]) if cur_id is not None else None
+                    conflict_msg = None
+                    if agg_kind in V2_REGIONAL_NAME_DOMAINS:
+                        rfields = cmd["body_obj"].get("fields") or {}
+                        rentity = rfields.get("entity_type")
+                        reuid = rfields.get("entity_uid")
+                        if rentity in _REGIONAL_ENTITIES and isinstance(reuid, str):
+                            try:
+                                rhost, ractual = _v2_regional_source(db, scope, rentity, reuid)
+                                if cmd["body_obj"].get("action") == "upsert" and ractual.strip() != rfields.get("name"):
+                                    conflict_msg = (
+                                        f"Master name changed on hosting ('{ractual.strip()}' vs '{rfields.get('name')}'). "
+                                        "Choose 'Use Hosting' or 'Force Sync Mine'."
+                                    )
+                                else:
+                                    dup_row = db.execute(text("""
+                                        SELECT record_version FROM mst_regional_names
+                                        WHERE tenant_id=:tid AND branch_id=:bid AND entity_type=:et
+                                          AND entity_host_key=:hk AND name_field='name'
+                                          AND regional_language=:lang AND record_uid<>:ruid
+                                        LIMIT 1
+                                    """), {
+                                        **scope, "et": rentity, "hk": rhost,
+                                        "lang": rfields.get("regional_language", ""),
+                                        "ruid": cmd["aggregate_uid"],
+                                    }).mappings().first()
+                                    if dup_row is not None:
+                                        cur_rev = cur_rev or int(dup_row["record_version"])
+                                        conflict_msg = (
+                                            f"This item already has a regional name on hosting (v{cur_rev}) under another device ID. "
+                                            "Choose 'Use Hosting' or 'Force Sync Mine'."
+                                        )
+                            except Exception:
+                                pass
                     if cur_rev is not None:
                         receipt_item["server_revision"] = cur_rev
+                    if conflict_msg is not None:
+                        receipt_item["error_message"] = conflict_msg
+                    elif cur_rev is not None:
                         receipt_item["error_message"] = (
                             f"Another device updated this record on hosting (hosting v{cur_rev}, "
                             f"this device edited v{cmd['base_revision']}). Choose 'Use Hosting' or 'Force Sync Mine'."
@@ -5433,6 +5529,7 @@ def v2_snapshot(session: dict, args) -> dict:
             brows = db.execute(text("""
                 SELECT s.record_uid, s.setting_code, s.owner_scope,
                        s.config_version, s.value_json, s.deleted_at_ms,
+                       i.entity_uid AS replica_uid,
                        COALESCE(i.server_revision, s.config_version) AS server_revision
                 FROM ops_branch_settings s
                 LEFT JOIN syn_replica_identity i
@@ -5454,9 +5551,16 @@ def v2_snapshot(session: dict, args) -> dict:
                     continue
                 if not isinstance(val, dict):
                     continue
+                canonical_bset_uid = f"bset:{scope['bid']}:{r['setting_code']}"[:128]
+                rep_uid = str(r["replica_uid"]) if r.get("replica_uid") else ""
+                snap_uid = (
+                    rep_uid
+                    if rep_uid and not rep_uid.startswith("setting:")
+                    else canonical_bset_uid
+                )
                 items.append({
                     "aggregate_kind": "branch_settings",
-                    "aggregate_uid": str(r["record_uid"]),
+                    "aggregate_uid": snap_uid,
                     "revision": int(r["server_revision"]),
                     "aggregate": {
                         "setting_code": r["setting_code"],
