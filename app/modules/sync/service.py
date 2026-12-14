@@ -1028,8 +1028,16 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
             or fields["source_name_hash"] != hashlib.sha256(fields["name"].encode("utf-8")).hexdigest()):
         return "REJECTED", None, None, None
     host, actual_name = _v2_regional_source(db, scope, entity, fields["entity_uid"])
+    force_overwrite = body.get("force_overwrite") is True
     if body["action"] == "upsert" and actual_name.strip() != fields["name"]:
-        return "CONFLICT", None, None, None
+        if force_overwrite:
+            fields = {
+                **fields,
+                "name": actual_name.strip(),
+                "source_name_hash": hashlib.sha256(actual_name.strip().encode("utf-8")).hexdigest(),
+            }
+        else:
+            return "CONFLICT", None, None, None
     existing = db.execute(text("""
         SELECT * FROM mst_regional_names
         WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
@@ -1038,7 +1046,7 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
     if identity and int(identity["tenant_id"]) != int(scope["tid"]):
         _v2_projection_required("Regional name scope mismatch")
     known = int(identity["server_revision"]) if identity else int(existing["record_version"]) if existing else 0
-    if base_revision != known:
+    if base_revision != known and not force_overwrite:
         return "CONFLICT", None, None, None
     if existing and any(existing[k] != fields[k] for k in ("entity_type", "entity_uid", "name_field", "regional_language")):
         return "REJECTED", None, None, None
@@ -1089,12 +1097,20 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
           AND owner_scope='BRANCH' AND setting_code=:code
         LIMIT 1
     """), {**scope, "code": setting_code}).mappings().first()
+    if identity is None and existing is not None:
+        identity = db.execute(text("""
+            SELECT record_uid, entity_uid, host_key, server_revision
+            FROM syn_replica_identity
+            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND host_key=:hkey
+            LIMIT 1
+        """), {"tid": scope["tid"], "bid": scope["bid"], "hkey": str(existing["record_uid"])}).mappings().first()
     known_rev = (
         int(identity["server_revision"])
         if identity is not None
         else (int(existing["config_version"]) if existing is not None else 0)
     )
-    if base_revision != known_rev:
+    force_overwrite = body_obj.get("force_overwrite") is True
+    if base_revision != known_rev and not force_overwrite:
         return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     if existing is None:
@@ -1131,9 +1147,9 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
             UPDATE syn_replica_identity
             SET host_key=:hkey, server_revision=:srev,
                 record_version=record_version+1, modified_at_ms=:now
-            WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+            WHERE branch_id=:bid AND record_uid=:iruid
         """), {"bid": scope["bid"], "hkey": host_uid, "srev": new_rev,
-               "now": now_ms, "uid": aggregate_uid})
+               "now": now_ms, "iruid": str(identity["record_uid"])})
     aggregate = {
         "setting_code": setting_code,
         "owner_scope": "BRANCH",
@@ -4560,6 +4576,18 @@ def v2_commands(session: dict, body: dict) -> dict:
                 now_ms = _v2_now_ms()
                 enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
                 agg_kind = cmd["aggregate_kind"]
+                effective_base_rev = cmd["base_revision"]
+                if (
+                    cmd["body_obj"].get("force_overwrite") is True
+                    and agg_kind in (
+                        V2_REGIONAL_NAME_DOMAINS
+                        | {"branch_settings", "customer", "supplier",
+                           "inv_unit", "inv_category", "inv_product", "inv_branch_item"}
+                    )
+                ):
+                    cur_ident = _v2_get_identity(db, scope["bid"], agg_kind, cmd["aggregate_uid"])
+                    if cur_ident is not None:
+                        effective_base_rev = int(cur_ident["server_revision"])
                 if agg_kind in V2_REGIONAL_NAME_DOMAINS and V2_REGIONAL_NAME_PARENTS[agg_kind] in enabled_domains and agg_kind not in enabled_domains:
                     raise ApiError(503, "SYNC_V2_REGIONAL_NAME_SCHEMA_REQUIRED", "Install the DEV regional-name migration before syncing names")
                 if agg_kind not in enabled_domains:
@@ -4571,25 +4599,25 @@ def v2_commands(session: dict, body: dict) -> dict:
                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                     else:
                         status, new_rev, aggregate, before_img = _v2_apply_regional_name(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms)
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms)
                 elif agg_kind in V2_INVENTORY_DOMAINS:
                     if not _v2_authorize_inventory_command(decisions, session, agg_kind, cmd["function_key"]):
                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                     elif agg_kind == "inv_unit":
                         status, new_rev, aggregate, before_img = _v2_apply_inv_unit(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
                         )
                     elif agg_kind == "inv_category":
                         status, new_rev, aggregate, before_img = _v2_apply_inv_category(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
                         )
                     elif agg_kind == "inv_product":
                         status, new_rev, aggregate, before_img = _v2_apply_inv_product(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
                         )
                     elif agg_kind == "inv_branch_item":
                         status, new_rev, aggregate, before_img = _v2_apply_inv_branch_item(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
                         )
                     elif agg_kind == "inv_stock_movement":
                         status, new_rev, aggregate, before_img = _v2_apply_inv_stock_movement(
@@ -4616,7 +4644,8 @@ def v2_commands(session: dict, body: dict) -> dict:
                     else:
                         status, new_rev, aggregate, before_img = _v2_apply_module_domain(
                             db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
-                            cmd["base_revision"], now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
+                            effective_base_rev if agg_kind == "supplier" else cmd["base_revision"],
+                            now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
                         )
                 else:
                     decision = decisions.get(cmd["function_key"])
@@ -4630,11 +4659,11 @@ def v2_commands(session: dict, body: dict) -> dict:
                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                     elif agg_kind == "customer":
                         status, new_rev, aggregate, before_img = _v2_apply_customer(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
                         )
                     elif agg_kind == "branch_settings":
                         status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
-                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
                         )
                     elif agg_kind == "work_items":
                         status, new_rev, aggregate, before_img = _v2_apply_work_items(
@@ -4688,12 +4717,32 @@ def v2_commands(session: dict, body: dict) -> dict:
                     "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
                     "cseq": change_seq, "ebody": event_body, "now": now_ms,
                 })
-                receipts.append({
+                receipt_item = {
                     "operation_uid": cmd["operation_uid"],
                     "request_hash": cmd["request_hash"],
                     "status": status,
                     **({"server_revision": int(new_rev)} if new_rev is not None else {}),
-                })
+                }
+                if status == "CONFLICT":
+                    cur_id = _v2_get_identity(db, scope["bid"], agg_kind, cmd["aggregate_uid"])
+                    cur_rev = int(cur_id["server_revision"]) if cur_id is not None else None
+                    if cur_rev is not None:
+                        receipt_item["server_revision"] = cur_rev
+                        receipt_item["error_message"] = (
+                            f"Another device updated this record on hosting (hosting v{cur_rev}, "
+                            f"this device edited v{cmd['base_revision']}). Choose 'Use Hosting' or 'Force Sync Mine'."
+                        )
+                    else:
+                        receipt_item["error_message"] = (
+                            "Another device changed this record on hosting before this update arrived. "
+                            "Choose 'Use Hosting' or 'Force Sync Mine'."
+                        )
+                elif status == "REJECTED":
+                    receipt_item["error_message"] = (
+                        "Hosting rejected this change due to validation or permission rules. "
+                        "Choose 'Use Hosting' to discard it or send an error report."
+                    )
+                receipts.append(receipt_item)
         except ApiError as err:
             if partial_receipts and cmd_scope_verified and err.status in (400, 403, 409):
                 receipts.append({
