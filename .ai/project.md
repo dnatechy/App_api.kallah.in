@@ -277,3 +277,9 @@ Promoted the 2026-12-14 sync reliability hardening from `Dev_v01` (4 files: `app
 - **Root-Cause Fix (2026-12-14 — Eliminate False `branch_settings` & `regional_name_*` Conflicts, Promoted from `Dev_v01`):**
   - Promoted `app/modules/sync/service.py` and `.ai/tests/test_v1_final_features.py` from `Dev_v01`: canonical `bset:<bid>:<code>` in `v2_snapshot` and `_v2_apply_branch_settings`, `force_overwrite=True` alias resolution & exact conflict reasons in `_v2_apply_regional_name`, and `ops_replica_log` `base_revision = new_rev - 1` on forced overwrites so peer pulls never hit `missing_predecessor`.
   - **Verification:** `test_v1_final_features.py` **10/10** + `test_operational_sync.py` **42/42** passed (52/52). Zero SQL migrations required. Pending: owner TST deploy (`bash Scripts/hosting/deploy.sh --tst`) and live TST device acceptance.
+
+
+## 2026-12-15 — Targeted Per-Device Remote SQLite Repair (`device.sqlite_repair`)
+- **Changes**: Promoted Platform-Admin-only targeted per-device SQLite repair endpoints (`POST /api/v1/admin/devices/<device_id>/sqlite-repair`, `GET /api/v1/admin/devices/<device_id>/commands`, `GET /api/v1/admin/devices/commands/<request_uid>`) and signed `cmd1.` `ops_device_commands` service + tests from `Dev_v01`.
+- **Verification**: `test_v1_final_features.py` (12/12 PASS).
+- **Hosting / Deployment**: Pending `deploy.sh --tst`. Reuses existing `ops_device_commands` table.
