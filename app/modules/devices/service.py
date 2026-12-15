@@ -1027,6 +1027,232 @@ def admin_get_device_command(db, request_uid: str) -> dict:
         "expires_ms": int(row["expires_ms"]),
         "claimed_ms": int(row["claimed_ms"]) if row["claimed_ms"] is not None else None,
         "completed_ms": int(row["completed_ms"]) if row["completed_ms"] is not None else None,
+        **_snapshot_download_urls(row["query_id"], row["status"], row["result_json"]),
+    }
+
+
+DEVICE_DB_SNAPSHOT_SPEC = {
+    "query_id": "device.upload_db_snapshot",
+    "version": 1,
+    "purpose": "platform_db_snapshot",
+    "permission": "platform.device.db_snapshot.upload",
+    "default_ttl_seconds": 60 * 60,
+    "max_ttl_seconds": 24 * 60 * 60,
+    "max_file_bytes": 100 * 1024 * 1024,
+}
+
+
+def _snapshot_download_urls(query_id: str, status: str, result_json: str | None) -> dict:
+    if query_id != DEVICE_DB_SNAPSHOT_SPEC["query_id"] or status != "COMPLETED" or not result_json:
+        return {}
+    try:
+        parsed = json.loads(result_json)
+        rows = parsed.get("rows") if isinstance(parsed, dict) else None
+        first = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else None
+        if not first:
+            return {}
+        db_key = first.get("db_r2_key")
+        backup_key = first.get("backup_r2_key")
+        if not db_key and not backup_key:
+            return {}
+        from app.integrations.r2 import bucket_name, get_r2_client
+        r2 = get_r2_client()
+        bucket = first.get("bucket") or bucket_name()
+        urls = {"bucket": bucket, "folder_prefix": first.get("folder_prefix")}
+        if isinstance(db_key, str) and db_key:
+            urls["db_r2_key"] = db_key
+            urls["db_download_url"] = r2.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": db_key},
+                ExpiresIn=600,
+            )
+        if isinstance(backup_key, str) and backup_key:
+            urls["backup_r2_key"] = backup_key
+            urls["backup_download_url"] = r2.generate_presigned_url(
+                "get_object",
+                Params={"Bucket": bucket, "Key": backup_key},
+                ExpiresIn=600,
+            )
+        return {"snapshot": urls}
+    except Exception:
+        return {}
+
+
+def admin_create_device_db_snapshot(db, actor: dict, target_device_id: int, body: dict) -> dict:
+    from app.core.device_crypto import sign_device_command
+    if type(target_device_id) is not int or target_device_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "device_id must be a positive integer")
+    ttl_seconds = body.get("ttl_seconds", DEVICE_DB_SNAPSHOT_SPEC["default_ttl_seconds"])
+    if (type(ttl_seconds) is not int
+            or not 60 <= ttl_seconds <= DEVICE_DB_SNAPSHOT_SPEC["max_ttl_seconds"]):
+        raise ApiError(400, "INVALID_INPUT", "ttl_seconds must be between 60 and 86400")
+    include_raw_db = body.get("include_raw_db", True)
+    include_backup = body.get("include_backup", True)
+    reason = (body.get("reason") or "").strip()
+    if type(include_raw_db) is not bool or type(include_backup) is not bool or (not include_raw_db and not include_backup):
+        raise ApiError(400, "INVALID_PARAMETERS", "At least one of include_raw_db or include_backup must be true")
+    if len(reason) > 200:
+        raise ApiError(400, "INVALID_PARAMETERS", "reason must be at most 200 characters")
+    params = {
+        "include_raw_db": include_raw_db,
+        "include_backup": include_backup,
+        "reason": reason,
+    }
+
+    _require_device_commands_table(db)
+    target = db.execute(text("""
+        SELECT tenant_id, branch_id, device_id, installation_instance_id,
+               status, revoked_at, activation_claimed_at
+        FROM org_devices
+        WHERE device_id = :target_did
+    """), {"target_did": target_device_id}).mappings().first()
+    if (target is None or target["activation_claimed_at"] is None
+            or target["status"] != "active" or target["revoked_at"] is not None):
+        raise ApiError(404, "DEVICE_UNAVAILABLE", "Target device is not active")
+    installation_uid = (target["installation_instance_id"] or "").strip()
+    if not installation_uid:
+        raise ApiError(409, "INSTALLATION_REQUIRED", "Target device lacks installation identity")
+
+    tenant_id = int(target["tenant_id"])
+    branch_id = int(target["branch_id"])
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    expires_ms = now_ms + ttl_seconds * 1000
+    request_uid = str(uuid4())
+    command_uid = str(uuid4())
+    raw_actor = re.sub(r"[^A-Za-z0-9_-]+", "_", str(actor.get("installation_id") or "admin")).strip("_") or "admin"
+    requester = f"platform_admin_{raw_actor}"[:128]
+    policy_rev = "platform_admin_snapshot_v1"
+
+    claim = {
+        "request_uid": request_uid,
+        "command_uid": command_uid,
+        "installation_uid": installation_uid,
+        "tenant_uid": str(tenant_id),
+        "branch_uid": str(branch_id),
+        "device_uid": str(target_device_id),
+        "query_id": DEVICE_DB_SNAPSHOT_SPEC["query_id"],
+        "query_version": DEVICE_DB_SNAPSHOT_SPEC["version"],
+        "requester": requester,
+        "purpose": DEVICE_DB_SNAPSHOT_SPEC["purpose"],
+        "permission": DEVICE_DB_SNAPSHOT_SPEC["permission"],
+        "parameters": params,
+        "policy_revision": policy_rev,
+        "created_ms": now_ms,
+        "expires_ms": expires_ms,
+    }
+    try:
+        signed_envelope = sign_device_command(claim)
+    except RuntimeError as exc:
+        raise ApiError(503, "COMMAND_SIGNING_UNAVAILABLE", "Command signing key unavailable") from exc
+
+    db.execute(text("""
+        INSERT INTO ops_device_commands
+        (tenant_id,branch_id,device_id,installation_uid,request_uid,command_uid,
+         requester_user_id,query_id,query_version,purpose,permission,policy_revision,
+         parameters_json,signed_envelope,status,created_ms,expires_ms,modified_at_ms)
+        VALUES (:tid,:bid,:did,:inst,:ruid,:cuid,0,:qid,:qver,:purpose,:perm,:pol,
+                :pjson,:env,'PENDING',:now,:exp,:now)
+    """), {
+        "tid": tenant_id,
+        "bid": branch_id,
+        "did": target_device_id,
+        "inst": installation_uid,
+        "ruid": request_uid,
+        "cuid": command_uid,
+        "qid": DEVICE_DB_SNAPSHOT_SPEC["query_id"],
+        "qver": DEVICE_DB_SNAPSHOT_SPEC["version"],
+        "purpose": DEVICE_DB_SNAPSHOT_SPEC["purpose"],
+        "perm": DEVICE_DB_SNAPSHOT_SPEC["permission"],
+        "pol": policy_rev,
+        "pjson": json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        "env": signed_envelope,
+        "now": now_ms,
+        "exp": expires_ms,
+    })
+    return {
+        "request_uid": request_uid,
+        "command_uid": command_uid,
+        "tenant_id": tenant_id,
+        "branch_id": branch_id,
+        "device_id": target_device_id,
+        "installation_uid": installation_uid,
+        "query_id": DEVICE_DB_SNAPSHOT_SPEC["query_id"],
+        "status": "PENDING",
+        "created_ms": now_ms,
+        "expires_ms": expires_ms,
+    }
+
+
+def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: dict) -> dict:
+    from app.core.business_access import load_business_policy
+    from app.integrations.r2 import bucket_name, get_r2_client, mutable_object_key
+    if not isinstance(command_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(command_uid):
+        raise ApiError(400, "INVALID_INPUT", "Invalid command_uid")
+    request_uid = body.get("request_uid")
+    installation_uid = (body.get("installation_uid") or "").strip()
+    if not isinstance(request_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(request_uid) or not installation_uid:
+        raise ApiError(400, "INVALID_INPUT", "request_uid and installation_uid are required")
+    db_size = body.get("db_size_bytes")
+    backup_size = body.get("backup_size_bytes")
+    max_bytes = DEVICE_DB_SNAPSHOT_SPEC["max_file_bytes"]
+    for val in (db_size, backup_size):
+        if val is not None and (type(val) is not int or val <= 0 or val > max_bytes):
+            raise ApiError(400, "INVALID_SIZE", f"Snapshot file size must be between 1 and {max_bytes} bytes")
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    with get_engine().connect() as db:
+        _require_device_commands_table(db)
+        scope, _, _ = load_business_policy(db, session)
+        row = db.execute(text("""
+            SELECT command_uid, request_uid, query_id, status, expires_ms
+            FROM ops_device_commands
+            WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
+              AND command_uid=:cuid AND request_uid=:ruid AND installation_uid=:inst
+        """), {
+            **scope, "cuid": command_uid, "ruid": request_uid, "inst": installation_uid,
+        }).mappings().first()
+        if row is None or row["query_id"] != DEVICE_DB_SNAPSHOT_SPEC["query_id"]:
+            raise ApiError(404, "COMMAND_NOT_FOUND", "Snapshot command not found")
+        if row["status"] not in ("PENDING", "CLAIMED") or int(row["expires_ms"]) <= now_ms:
+            raise ApiError(409, "COMMAND_EXPIRED", "Snapshot command is no longer active")
+
+    now = datetime.now(timezone.utc)
+    month_part = now.strftime("%Y-%m")
+    ts_part = now.strftime("%Y%m%d_%H%M%S")
+    short8 = re.sub(r"[^A-Za-z0-9]", "", request_uid)[:8] or "snap"
+    tenant_code = re.sub(r"[^A-Za-z0-9_-]+", "-", str(session.get("tenant_code") or f"T{scope['tid']}")).strip("-") or f"T{scope['tid']}"
+    branch_code = re.sub(r"[^A-Za-z0-9_-]+", "-", str(session.get("branch_code") or f"B{scope['bid']}")).strip("-") or f"B{scope['bid']}"
+    folder_prefix = mutable_object_key(
+        f"tenants/{tenant_code}-{branch_code}/device-db-snapshots/{month_part}/{ts_part}_DEV-{scope['did']}_{short8}"
+    )
+    db_r2_key = f"{folder_prefix}/device_{scope['did']}.db"
+    backup_r2_key = f"{folder_prefix}/device_{scope['did']}.kallahbackup"
+
+    try:
+        r2 = get_r2_client()
+        bucket = bucket_name()
+        db_upload_url = r2.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": bucket, "Key": db_r2_key, "ContentType": "application/octet-stream"},
+            ExpiresIn=600,
+        )
+        backup_upload_url = r2.generate_presigned_url(
+            "put_object",
+            Params={"Bucket": bucket, "Key": backup_r2_key, "ContentType": "application/octet-stream"},
+            ExpiresIn=600,
+        )
+    except Exception:
+        raise ApiError(503, "SNAPSHOT_STORAGE_UNAVAILABLE", "R2 snapshot storage is unavailable") from None
+
+    return {
+        "bucket": bucket,
+        "folder_prefix": folder_prefix,
+        "db_r2_key": db_r2_key,
+        "db_upload_url": db_upload_url,
+        "backup_r2_key": backup_r2_key,
+        "backup_upload_url": backup_upload_url,
+        "content_type": "application/octet-stream",
+        "expires_in": 600,
     }
 
 
