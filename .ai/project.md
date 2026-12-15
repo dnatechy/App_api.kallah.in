@@ -515,3 +515,13 @@ Fixed the live Cash-sale open-drawer sync crash and hardened the entire v2 sync 
   - **`_v2_apply_regional_name` (`app/modules/sync/service.py`):** Keep strict alias `CONFLICT` when `force_overwrite=False`, and update the canonical existing row cleanly when `force_overwrite=True` (previously even forced resolution failed on alias `record_uid` duplicates). Added specific conflict reason messages (`name_changed` vs `alias_duplicate` vs `hosting vN vs device vM`).
   - **`v2_commands` (`app/modules/sync/service.py`):** Record `base_revision = new_rev - 1` and canonical `aggregate_uid` in `ops_replica_log` on `APPLIED` forced overwrites so peer devices pull cleanly without `missing_predecessor`.
   - **Verification:** `test_v1_final_features.py` **10/10** + `test_operational_sync.py` **42/42** passed (52/52). Zero SQL migrations required. Pending: owner DEV deploy (`bash Scripts/hosting/deploy.sh --dev`) and live multi-device acceptance.
+
+
+## 2026-12-15 — Targeted Per-Device Remote SQLite Repair (`device.sqlite_repair`)
+- **Problem**: When a single POS device develops a local SQLite sync/state mismatch, operators need a safe way to send targeted SQLite repair statements via API to ONLY that exact device so it fixes its local DB and re-syncs 100% with hosting.
+- **Changes**:
+  - `app/modules/devices/service.py`: Added `DEVICE_SQLITE_REPAIR_SPEC`, SQL allowlist validator (`SELECT`/`INSERT`/`UPDATE`/`DELETE` only; rejects DDL/PRAGMA/ATTACH/multi-statement/comments), `admin_create_device_sqlite_repair()`, `admin_get_device_command()`, and `admin_list_device_commands()`. Reuses `ops_device_commands` + Ed25519 `cmd1.` signed envelopes bound to `(tenant_id, branch_id, device_id, installation_uid)`.
+  - `app/modules/platform_admin/routes.py`: Added Platform-Admin-only endpoints `POST /api/v1/admin/devices/<int:device_id>/sqlite-repair`, `GET /api/v1/admin/devices/<int:device_id>/commands`, and `GET /api/v1/admin/devices/commands/<request_uid>`.
+  - `.ai/tests/test_v1_final_features.py`: Added `RemoteSqliteRepairTests` covering SQL safety, targeted single-device delivery, Ed25519 `cmd1.` verification, and result retrieval.
+- **Verification**: `test_v1_final_features.py` (12/12 PASS) and `test_app_updates.py` (31/31 PASS).
+- **Hosting / Deployment**: Deploy updated API to DEV/TST/PRD (`deploy.sh --dev` / `--tst` / `--prd`). No new SQL migration required (reuses existing `ops_device_commands` table from `20261122_ops_device_commands.sql`).
