@@ -164,6 +164,15 @@ def submit_device_command_result(command_uid):
     return success(service.submit_device_command_result(g.auth_session, command_uid, body))
 
 
+@blueprint.post("/devices/commands/<command_uid>/snapshot-upload-urls")
+@require_authentication
+def create_device_snapshot_upload_urls(command_uid):
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.create_device_snapshot_upload_urls(g.auth_session, command_uid, body))
+
+
 @blueprint.post("/devices/owner/enroll")
 @require_authentication
 def owner_enroll_device():

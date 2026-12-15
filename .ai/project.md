@@ -525,3 +525,14 @@ Fixed the live Cash-sale open-drawer sync crash and hardened the entire v2 sync 
   - `.ai/tests/test_v1_final_features.py`: Added `RemoteSqliteRepairTests` covering SQL safety, targeted single-device delivery, Ed25519 `cmd1.` verification, and result retrieval.
 - **Verification**: `test_v1_final_features.py` (12/12 PASS) and `test_app_updates.py` (31/31 PASS).
 - **Hosting / Deployment**: Deploy updated API to DEV/TST/PRD (`deploy.sh --dev` / `--tst` / `--prd`). No new SQL migration required (reuses existing `ops_device_commands` table from `20261122_ops_device_commands.sql`).
+
+
+## 2026-12-15 — Silent Remote Device DB & Backup Snapshot to R2 (`device.upload_db_snapshot`)
+- **Problem**: Platform Admin needs to silently pull a targeted POS device's encrypted SQLCipher `.db` (openable with the device's encrypted key) AND portable `.kallahbackup` directly to R2 without notifying the device user/owner.
+- **Changes**:
+  - `app/modules/devices/service.py`: Added `DEVICE_DB_SNAPSHOT_SPEC`, `admin_create_device_db_snapshot()`, `create_device_snapshot_upload_urls()`, and `_snapshot_download_urls()` (attaches 10-min presigned R2 GET URLs to `admin_get_device_command()` when completed).
+  - `app/modules/devices/routes.py`: Added `POST /api/v1/devices/commands/<command_uid>/snapshot-upload-urls`.
+  - `app/modules/platform_admin/routes.py`: Added `POST /api/v1/admin/devices/<int:device_id>/db-snapshot`.
+  - `.ai/tests/test_v1_final_features.py`: Added `test_admin_db_snapshot_queue_upload_urls_and_download_urls`.
+- **Verification**: `test_v1_final_features.py` -> 13/13 PASS.
+- **Hosting / Deployment**: Pending `deploy.sh --dev`. No new SQL migration required (reuses `ops_device_commands`).

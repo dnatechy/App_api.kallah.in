@@ -750,6 +750,138 @@ class RemoteSqliteRepairTests(unittest.TestCase):
             self.assertEqual(status["result"]["rows"][0]["affected_rows"], 1)
             self.assertEqual(len(listed["commands"]), 1)
 
+    def test_admin_db_snapshot_queue_upload_urls_and_download_urls(self):
+        import os
+        from unittest.mock import MagicMock, patch
+        from sqlalchemy import create_engine, text
+        from app.modules.devices import service as device_service
+        from app.core.device_crypto import verify_signed_envelope
+
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as db:
+            db.execute(text("""
+                CREATE TABLE org_devices (
+                    tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL,
+                    device_id INTEGER PRIMARY KEY,
+                    installation_instance_id TEXT,
+                    status TEXT NOT NULL,
+                    revoked_at TEXT,
+                    activation_claimed_at TEXT
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE ops_device_commands (
+                    tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL,
+                    device_id INTEGER NOT NULL,
+                    installation_uid TEXT NOT NULL,
+                    request_uid TEXT NOT NULL,
+                    command_uid TEXT NOT NULL,
+                    requester_user_id INTEGER NOT NULL,
+                    query_id TEXT NOT NULL,
+                    query_version INTEGER NOT NULL,
+                    purpose TEXT NOT NULL,
+                    permission TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    signed_envelope TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    reason TEXT,
+                    result_json TEXT,
+                    created_ms INTEGER NOT NULL,
+                    expires_ms INTEGER NOT NULL,
+                    claimed_ms INTEGER,
+                    completed_ms INTEGER,
+                    modified_at_ms INTEGER NOT NULL
+                )
+            """))
+            db.execute(text("""
+                INSERT INTO org_devices VALUES
+                (7, 11, 41, 'inst-snap-41', 'active', NULL, '2026-12-01T00:00:00Z')
+            """))
+
+        mock_r2 = MagicMock()
+        mock_r2.generate_presigned_url.side_effect = (
+            lambda op, Params, ExpiresIn: f"https://r2.example/{op}/{Params['Bucket']}/{Params['Key']}"
+        )
+        test_priv_hex = "22" * 32
+        with patch.dict(os.environ, {"KALLAH_LEASE_PRIVATE_KEY_HEX": test_priv_hex}), \
+                patch.object(device_service, "get_engine", return_value=engine), \
+                patch("app.integrations.r2.get_r2_client", return_value=mock_r2), \
+                patch("app.integrations.r2.bucket_name", return_value="kallah-dev"), \
+                patch("app.integrations.r2.mutable_object_key", side_effect=lambda k: k):
+            with engine.begin() as db:
+                queued = device_service.admin_create_device_db_snapshot(
+                    db,
+                    {"installation_id": "adm-1"},
+                    41,
+                    {"include_raw_db": True, "include_backup": True, "reason": "Inspect sync issue"},
+                )
+            self.assertEqual(queued["query_id"], "device.upload_db_snapshot")
+            self.assertEqual(queued["status"], "PENDING")
+
+            with patch("app.core.business_access.load_business_policy",
+                       return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
+                claimed = device_service.claim_device_commands(
+                    {}, {"installation_uid": "inst-snap-41", "limit": "1"}
+                )
+                decoded = verify_signed_envelope(claimed["commands"][0]["signed_envelope"], "cmd1")
+                self.assertEqual(decoded["query_id"], "device.upload_db_snapshot")
+
+                urls = device_service.create_device_snapshot_upload_urls(
+                    {"tenant_code": "K46680", "branch_code": "B46"},
+                    queued["command_uid"],
+                    {
+                        "request_uid": queued["request_uid"],
+                        "installation_uid": "inst-snap-41",
+                        "db_size_bytes": 4096,
+                        "backup_size_bytes": 2048,
+                    },
+                )
+                self.assertEqual(urls["bucket"], "kallah-dev")
+                self.assertTrue(urls["db_r2_key"].endswith("device_41.db"))
+                self.assertTrue(urls["backup_r2_key"].endswith("device_41.kallahbackup"))
+                self.assertIn("put_object", urls["db_upload_url"])
+                self.assertIn("put_object", urls["backup_upload_url"])
+
+                receipt = device_service.submit_device_command_result(
+                    {},
+                    queued["command_uid"],
+                    {
+                        "request_uid": queued["request_uid"],
+                        "command_uid": queued["command_uid"],
+                        "installation_uid": "inst-snap-41",
+                        "tenant_uid": "7",
+                        "branch_uid": "11",
+                        "device_uid": "41",
+                        "status": "COMPLETED",
+                        "query_id": "device.upload_db_snapshot",
+                        "query_version": 1,
+                        "executed_ms": queued["created_ms"] + 100,
+                        "fields": ["ok", "bucket", "db_r2_key", "backup_r2_key"],
+                        "row_count": 1,
+                        "truncated": False,
+                        "rows": [{
+                            "ok": True,
+                            "bucket": "kallah-dev",
+                            "folder_prefix": urls["folder_prefix"],
+                            "db_r2_key": urls["db_r2_key"],
+                            "db_size_bytes": 4096,
+                            "backup_r2_key": urls["backup_r2_key"],
+                            "backup_size_bytes": 2048,
+                        }],
+                    },
+                )
+                self.assertTrue(receipt["accepted"])
+
+            with engine.connect() as db:
+                detail = device_service.admin_get_device_command(db, queued["request_uid"])
+            self.assertEqual(detail["status"], "COMPLETED")
+            self.assertIn("snapshot", detail)
+            self.assertIn("get_object", detail["snapshot"]["db_download_url"])
+            self.assertIn("get_object", detail["snapshot"]["backup_download_url"])
+
 
 if __name__ == "__main__":
     unittest.main()
