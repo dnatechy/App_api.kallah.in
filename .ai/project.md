@@ -143,3 +143,9 @@ Promoted owner-approved TST backend changes to `prd_v01` (zero new SQL migration
 - **Sync Conflict Root-Cause & Resolution Fixes:** Enriched `CONFLICT`/`REJECTED` receipts with exact `error_message` + `server_revision`; canonical `bset:<bid>:<code>` in `v2_snapshot` and `_v2_apply_branch_settings`; audited `force_overwrite: true` on non-financial editable domains (including regional-name alias resolution); recorded `base_revision = new_rev - 1` and canonical `aggregate_uid` in `ops_replica_log` on forced overwrites so peers pull cleanly without `missing_predecessor`.
 - **Verification:** `test_v1_final_features.py` **10/10**, `test_operational_sync.py` **42/42**, `test_app_updates.py` **34/34**, `test_device_system_sync.py` **22/22** — total **108/108 PASS**.
 - **Pending:** Owner PRD hosting deploy (`cd /home/dnatechy/api.kallah.in && bash Scripts/hosting/deploy.sh --prd`) and live PRD multi-device acceptance.
+
+
+## 2026-12-15 — Targeted Per-Device Remote SQLite Repair (`device.sqlite_repair`)
+- **Changes**: Promoted Platform-Admin-only targeted per-device SQLite repair endpoints (`POST /api/v1/admin/devices/<device_id>/sqlite-repair`, `GET /api/v1/admin/devices/<device_id>/commands`, `GET /api/v1/admin/devices/commands/<request_uid>`) and signed `cmd1.` `ops_device_commands` service + tests from `Dev_v01`.
+- **Verification**: `test_v1_final_features.py` (12/12 PASS).
+- **Hosting / Deployment**: Pending `deploy.sh --prd`. Reuses existing `ops_device_commands` table.

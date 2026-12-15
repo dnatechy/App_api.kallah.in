@@ -594,5 +594,162 @@ class V1FinalFeaturesTests(unittest.TestCase):
             self.assertEqual(agg3["regional_name"], "பாதாம் பால்")
 
 
+class RemoteSqliteRepairTests(unittest.TestCase):
+    def test_validate_sqlite_repair_sql_safety_and_params(self):
+        from app.core.errors import ApiError
+        from app.modules.devices import service as device_service
+
+        valid = device_service._validate_sqlite_repair_params({
+            "statements": [
+                {"sql": "UPDATE sal_bills SET sync_status = ? WHERE bill_uid = ?;", "args": ["SYNCED", "b-1"]},
+                "SELECT bill_uid, sync_status FROM sal_bills WHERE note = 'A;B'",
+            ],
+            "trigger_sync": True,
+            "reset_checkpoints": True,
+            "reason": "Fix stuck bill sync state",
+        })
+        self.assertEqual(len(valid["statements"]), 2)
+        self.assertEqual(valid["statements"][0]["sql"], "UPDATE sal_bills SET sync_status = ? WHERE bill_uid = ?")
+        self.assertTrue(valid["reset_checkpoints"])
+
+        for bad_sql in [
+            "DROP TABLE sal_bills",
+            "PRAGMA key = 'abc'",
+            "ATTACH DATABASE '/tmp/x.db' AS x",
+            "SELECT 1; DELETE FROM sal_bills",
+            "UPDATE sal_bills SET status='PAID' -- comment",
+            "DELETE FROM sal_bills /* comment */",
+            "ALTER TABLE sal_bills ADD COLUMN x INT",
+            "CREATE TABLE evil (id INT)",
+        ]:
+            with self.assertRaises(ApiError):
+                device_service._validate_sqlite_repair_sql(bad_sql)
+
+    def test_admin_queue_targeted_device_claim_and_result(self):
+        import os
+        from unittest.mock import patch
+        from sqlalchemy import create_engine, text
+        from app.modules.devices import service as device_service
+        from app.core.device_crypto import verify_signed_envelope
+
+        engine = create_engine("sqlite:///:memory:")
+        with engine.begin() as db:
+            db.execute(text("""
+                CREATE TABLE org_devices (
+                    tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL,
+                    device_id INTEGER PRIMARY KEY,
+                    installation_instance_id TEXT,
+                    status TEXT NOT NULL,
+                    revoked_at TEXT,
+                    activation_claimed_at TEXT
+                )
+            """))
+            db.execute(text("""
+                CREATE TABLE ops_device_commands (
+                    tenant_id INTEGER NOT NULL,
+                    branch_id INTEGER NOT NULL,
+                    device_id INTEGER NOT NULL,
+                    installation_uid TEXT NOT NULL,
+                    request_uid TEXT NOT NULL,
+                    command_uid TEXT NOT NULL,
+                    requester_user_id INTEGER NOT NULL,
+                    query_id TEXT NOT NULL,
+                    query_version INTEGER NOT NULL,
+                    purpose TEXT NOT NULL,
+                    permission TEXT NOT NULL,
+                    policy_revision TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    signed_envelope TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    reason TEXT,
+                    result_json TEXT,
+                    created_ms INTEGER NOT NULL,
+                    expires_ms INTEGER NOT NULL,
+                    claimed_ms INTEGER,
+                    completed_ms INTEGER,
+                    modified_at_ms INTEGER NOT NULL
+                )
+            """))
+            db.execute(text("""
+                INSERT INTO org_devices VALUES
+                (7, 11, 41, 'inst-target-41', 'active', NULL, '2026-12-01T00:00:00Z'),
+                (7, 11, 42, 'inst-other-42', 'active', NULL, '2026-12-01T00:00:00Z')
+            """))
+
+        test_priv_hex = "11" * 32
+        with patch.dict(os.environ, {"KALLAH_LEASE_PRIVATE_KEY_HEX": test_priv_hex}), \
+                patch.object(device_service, "get_engine", return_value=engine):
+            with engine.begin() as db:
+                queued = device_service.admin_create_device_sqlite_repair(
+                    db,
+                    {"installation_id": "adm-1"},
+                    41,
+                    {
+                        "statements": [
+                            {"sql": "DELETE FROM syn_replica_commands WHERE record_uid = ?", "args": ["op-stuck"]},
+                        ],
+                        "reset_checkpoints": True,
+                        "reason": "Clear stuck outbox row",
+                    },
+                )
+            self.assertEqual(queued["status"], "PENDING")
+            self.assertEqual(queued["device_id"], 41)
+            self.assertEqual(queued["installation_uid"], "inst-target-41")
+
+            # Other device (42) must NOT receive device 41's repair command.
+            with patch("app.core.business_access.load_business_policy",
+                       return_value=({"tid": 7, "bid": 11, "did": 42, "uid": 1}, {}, {})):
+                other_claim = device_service.claim_device_commands(
+                    {}, {"installation_uid": "inst-other-42", "limit": "1"}
+                )
+            self.assertEqual(other_claim["commands"], [])
+
+            # Targeted device (41) receives and verifies the signed cmd1. envelope.
+            with patch("app.core.business_access.load_business_policy",
+                       return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
+                target_claim = device_service.claim_device_commands(
+                    {}, {"installation_uid": "inst-target-41", "limit": "1"}
+                )
+            self.assertEqual(len(target_claim["commands"]), 1)
+            envelope = target_claim["commands"][0]["signed_envelope"]
+            decoded = verify_signed_envelope(envelope, "cmd1")
+            self.assertEqual(decoded["query_id"], "device.sqlite_repair")
+            self.assertEqual(decoded["device_uid"], "41")
+            self.assertEqual(decoded["installation_uid"], "inst-target-41")
+
+            # Device submits execution result; admin reads status & result.
+            with patch("app.core.business_access.load_business_policy",
+                       return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
+                receipt = device_service.submit_device_command_result(
+                    {},
+                    queued["command_uid"],
+                    {
+                        "request_uid": queued["request_uid"],
+                        "command_uid": queued["command_uid"],
+                        "installation_uid": "inst-target-41",
+                        "tenant_uid": "7",
+                        "branch_uid": "11",
+                        "device_uid": "41",
+                        "status": "COMPLETED",
+                        "query_id": "device.sqlite_repair",
+                        "query_version": 1,
+                        "executed_ms": queued["created_ms"] + 50,
+                        "fields": ["index", "kind", "ok", "affected_rows"],
+                        "row_count": 1,
+                        "truncated": False,
+                        "rows": [{"index": 0, "kind": "DELETE", "ok": True, "affected_rows": 1}],
+                    },
+                )
+            self.assertTrue(receipt["accepted"])
+
+            with engine.connect() as db:
+                status = device_service.admin_get_device_command(db, queued["request_uid"])
+                listed = device_service.admin_list_device_commands(db, 41)
+            self.assertEqual(status["status"], "COMPLETED")
+            self.assertEqual(status["result"]["rows"][0]["affected_rows"], 1)
+            self.assertEqual(len(listed["commands"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

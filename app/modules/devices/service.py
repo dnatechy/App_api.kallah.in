@@ -783,6 +783,295 @@ def submit_device_command_result(session: dict, command_uid: str, body: dict) ->
 
 
 # ---------------------------------------------------------------------------
+# Platform-Admin-only targeted per-device SQLite repair command inbox.
+# Reuses ops_device_commands + Ed25519 cmd1. signed envelopes so ONLY the
+# exact targeted (tenant_id, branch_id, device_id, installation_uid) executes
+# the atomic SQLite repair transaction and reports results back.
+# ---------------------------------------------------------------------------
+
+DEVICE_SQLITE_REPAIR_SPEC = {
+    "query_id": "device.sqlite_repair",
+    "version": 1,
+    "purpose": "platform_sqlite_repair",
+    "permission": "platform.device.sqlite.repair",
+    "max_ttl_seconds": 24 * 60 * 60,
+    "default_ttl_seconds": 60 * 60,
+    "max_statements": 25,
+    "max_sql_length": 4000,
+    "max_args_per_statement": 100,
+}
+_REPAIR_ALLOWED_PREFIXES = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"})
+_REPAIR_FORBIDDEN_TOKEN_RE = re.compile(
+    r"\b(?:DROP|ALTER|ATTACH|DETACH|PRAGMA|CREATE|VACUUM|REINDEX|TRIGGER|SQLITE_MASTER|SQLITE_TEMP_MASTER)\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_sql_single_quoted(sql: str) -> str:
+    """Replace single-quoted string literals with empty quotes for safe token checks."""
+    out = []
+    i = 0
+    n = len(sql)
+    in_quote = False
+    while i < n:
+        ch = sql[i]
+        if in_quote:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+                out.append("'")
+            i += 1
+        else:
+            if ch == "'":
+                in_quote = True
+                out.append("'")
+            else:
+                out.append(ch)
+            i += 1
+    if in_quote:
+        raise ApiError(400, "INVALID_SQL", "Unterminated SQL string literal")
+    return "".join(out)
+
+
+def _validate_sqlite_repair_sql(sql_raw) -> str:
+    if not isinstance(sql_raw, str):
+        raise ApiError(400, "INVALID_SQL", "Each SQL statement must be a string")
+    sql = sql_raw.strip()
+    if sql.endswith(";"):
+        sql = sql[:-1].strip()
+    if not sql or len(sql) > DEVICE_SQLITE_REPAIR_SPEC["max_sql_length"]:
+        raise ApiError(400, "INVALID_SQL", "SQL statement is empty or exceeds max length")
+    unquoted = _strip_sql_single_quoted(sql)
+    if ";" in unquoted or "--" in unquoted or "/*" in unquoted or "*/" in unquoted:
+        raise ApiError(400, "INVALID_SQL", "Multiple statements and SQL comments are not allowed")
+    first_token = unquoted.split(None, 1)[0].upper() if unquoted.split(None, 1) else ""
+    if first_token not in _REPAIR_ALLOWED_PREFIXES:
+        raise ApiError(400, "INVALID_SQL", "Only SELECT, INSERT, UPDATE, or DELETE statements are allowed")
+    if _REPAIR_FORBIDDEN_TOKEN_RE.search(unquoted):
+        raise ApiError(400, "INVALID_SQL", "DDL, PRAGMA, ATTACH, and system catalog statements are not allowed")
+    return sql
+
+
+def _validate_sqlite_repair_params(body: dict) -> dict:
+    raw_statements = body.get("statements")
+    if (not isinstance(raw_statements, list)
+            or not 1 <= len(raw_statements) <= DEVICE_SQLITE_REPAIR_SPEC["max_statements"]):
+        raise ApiError(
+            400,
+            "INVALID_PARAMETERS",
+            f"statements must be a list of 1 to {DEVICE_SQLITE_REPAIR_SPEC['max_statements']} SQL operations",
+        )
+    cleaned_statements = []
+    for item in raw_statements:
+        if isinstance(item, str):
+            sql = _validate_sqlite_repair_sql(item)
+            args = []
+        elif isinstance(item, dict):
+            sql = _validate_sqlite_repair_sql(item.get("sql"))
+            raw_args = item.get("args", [])
+            if not isinstance(raw_args, list) or len(raw_args) > DEVICE_SQLITE_REPAIR_SPEC["max_args_per_statement"]:
+                raise ApiError(400, "INVALID_PARAMETERS", "Statement args must be a bounded list")
+            args = []
+            for v in raw_args:
+                if v is not None and not isinstance(v, (bool, int, float, str)):
+                    raise ApiError(400, "INVALID_PARAMETERS", "Statement args must be JSON primitives")
+                args.append(v)
+        else:
+            raise ApiError(400, "INVALID_PARAMETERS", "Each statement must be a SQL string or {sql, args} object")
+        cleaned_statements.append({"sql": sql, "args": args})
+
+    trigger_sync = body.get("trigger_sync", True)
+    reset_checkpoints = body.get("reset_checkpoints", False)
+    reason = (body.get("reason") or "").strip()
+    if type(trigger_sync) is not bool or type(reset_checkpoints) is not bool:
+        raise ApiError(400, "INVALID_PARAMETERS", "trigger_sync and reset_checkpoints must be booleans")
+    if len(reason) > 200:
+        raise ApiError(400, "INVALID_PARAMETERS", "reason must be at most 200 characters")
+    return {
+        "statements": cleaned_statements,
+        "trigger_sync": trigger_sync,
+        "reset_checkpoints": reset_checkpoints,
+        "reason": reason,
+    }
+
+
+def admin_create_device_sqlite_repair(db, actor: dict, target_device_id: int, body: dict) -> dict:
+    from app.core.device_crypto import sign_device_command
+    if type(target_device_id) is not int or target_device_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "device_id must be a positive integer")
+    params = _validate_sqlite_repair_params(body)
+    ttl_seconds = body.get("ttl_seconds", DEVICE_SQLITE_REPAIR_SPEC["default_ttl_seconds"])
+    if (type(ttl_seconds) is not int
+            or not 60 <= ttl_seconds <= DEVICE_SQLITE_REPAIR_SPEC["max_ttl_seconds"]):
+        raise ApiError(400, "INVALID_INPUT", "ttl_seconds must be between 60 and 86400")
+
+    _require_device_commands_table(db)
+    target = db.execute(text("""
+        SELECT tenant_id, branch_id, device_id, installation_instance_id,
+               status, revoked_at, activation_claimed_at
+        FROM org_devices
+        WHERE device_id = :target_did
+    """), {"target_did": target_device_id}).mappings().first()
+    if (target is None or target["activation_claimed_at"] is None
+            or target["status"] != "active" or target["revoked_at"] is not None):
+        raise ApiError(404, "DEVICE_UNAVAILABLE", "Target device is not active")
+    installation_uid = (target["installation_instance_id"] or "").strip()
+    if not installation_uid:
+        raise ApiError(409, "INSTALLATION_REQUIRED", "Target device lacks installation identity")
+
+    tenant_id = int(target["tenant_id"])
+    branch_id = int(target["branch_id"])
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    expires_ms = now_ms + ttl_seconds * 1000
+    request_uid = str(uuid4())
+    command_uid = str(uuid4())
+    raw_actor = re.sub(r"[^A-Za-z0-9_-]+", "_", str(actor.get("installation_id") or "admin")).strip("_") or "admin"
+    requester = f"platform_admin_{raw_actor}"[:128]
+    policy_rev = "platform_admin_repair_v1"
+
+    claim = {
+        "request_uid": request_uid,
+        "command_uid": command_uid,
+        "installation_uid": installation_uid,
+        "tenant_uid": str(tenant_id),
+        "branch_uid": str(branch_id),
+        "device_uid": str(target_device_id),
+        "query_id": DEVICE_SQLITE_REPAIR_SPEC["query_id"],
+        "query_version": DEVICE_SQLITE_REPAIR_SPEC["version"],
+        "requester": requester,
+        "purpose": DEVICE_SQLITE_REPAIR_SPEC["purpose"],
+        "permission": DEVICE_SQLITE_REPAIR_SPEC["permission"],
+        "parameters": params,
+        "policy_revision": policy_rev,
+        "created_ms": now_ms,
+        "expires_ms": expires_ms,
+    }
+    try:
+        signed_envelope = sign_device_command(claim)
+    except RuntimeError as exc:
+        raise ApiError(503, "COMMAND_SIGNING_UNAVAILABLE", "Command signing key unavailable") from exc
+
+    db.execute(text("""
+        INSERT INTO ops_device_commands
+        (tenant_id,branch_id,device_id,installation_uid,request_uid,command_uid,
+         requester_user_id,query_id,query_version,purpose,permission,policy_revision,
+         parameters_json,signed_envelope,status,created_ms,expires_ms,modified_at_ms)
+        VALUES (:tid,:bid,:did,:inst,:ruid,:cuid,0,:qid,:qver,:purpose,:perm,:pol,
+                :pjson,:env,'PENDING',:now,:exp,:now)
+    """), {
+        "tid": tenant_id,
+        "bid": branch_id,
+        "did": target_device_id,
+        "inst": installation_uid,
+        "ruid": request_uid,
+        "cuid": command_uid,
+        "qid": DEVICE_SQLITE_REPAIR_SPEC["query_id"],
+        "qver": DEVICE_SQLITE_REPAIR_SPEC["version"],
+        "purpose": DEVICE_SQLITE_REPAIR_SPEC["purpose"],
+        "perm": DEVICE_SQLITE_REPAIR_SPEC["permission"],
+        "pol": policy_rev,
+        "pjson": json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        "env": signed_envelope,
+        "now": now_ms,
+        "exp": expires_ms,
+    })
+    return {
+        "request_uid": request_uid,
+        "command_uid": command_uid,
+        "tenant_id": tenant_id,
+        "branch_id": branch_id,
+        "device_id": target_device_id,
+        "installation_uid": installation_uid,
+        "query_id": DEVICE_SQLITE_REPAIR_SPEC["query_id"],
+        "statement_count": len(params["statements"]),
+        "trigger_sync": params["trigger_sync"],
+        "reset_checkpoints": params["reset_checkpoints"],
+        "status": "PENDING",
+        "created_ms": now_ms,
+        "expires_ms": expires_ms,
+    }
+
+
+def admin_get_device_command(db, request_uid: str) -> dict:
+    if not isinstance(request_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(request_uid):
+        raise ApiError(400, "INVALID_INPUT", "Invalid request_uid")
+    _require_device_commands_table(db)
+    row = db.execute(text("""
+        SELECT tenant_id, branch_id, device_id, installation_uid,
+               request_uid, command_uid, query_id, query_version,
+               purpose, status, reason, parameters_json, result_json,
+               created_ms, expires_ms, claimed_ms, completed_ms
+        FROM ops_device_commands
+        WHERE request_uid = :ruid
+        LIMIT 1
+    """), {"ruid": request_uid}).mappings().first()
+    if row is None:
+        raise ApiError(404, "REQUEST_NOT_FOUND", "Device command request not found")
+    return {
+        "tenant_id": int(row["tenant_id"]),
+        "branch_id": int(row["branch_id"]),
+        "device_id": int(row["device_id"]),
+        "installation_uid": row["installation_uid"],
+        "request_uid": row["request_uid"],
+        "command_uid": row["command_uid"],
+        "query_id": row["query_id"],
+        "query_version": int(row["query_version"]),
+        "purpose": row["purpose"],
+        "status": row["status"],
+        "reason": row["reason"],
+        "parameters": json.loads(row["parameters_json"]) if row["parameters_json"] else None,
+        "result": json.loads(row["result_json"]) if row["result_json"] else None,
+        "created_ms": int(row["created_ms"]),
+        "expires_ms": int(row["expires_ms"]),
+        "claimed_ms": int(row["claimed_ms"]) if row["claimed_ms"] is not None else None,
+        "completed_ms": int(row["completed_ms"]) if row["completed_ms"] is not None else None,
+    }
+
+
+def admin_list_device_commands(db, target_device_id: int, limit: int = 20) -> dict:
+    if type(target_device_id) is not int or target_device_id <= 0:
+        raise ApiError(400, "INVALID_INPUT", "device_id must be a positive integer")
+    bounded_limit = max(1, min(int(limit), 50))
+    _require_device_commands_table(db)
+    rows = db.execute(text("""
+        SELECT tenant_id, branch_id, device_id, installation_uid,
+               request_uid, command_uid, query_id, query_version,
+               purpose, status, reason, result_json,
+               created_ms, expires_ms, claimed_ms, completed_ms
+        FROM ops_device_commands
+        WHERE device_id = :did
+        ORDER BY created_ms DESC
+        LIMIT :lim
+    """), {"did": target_device_id, "lim": bounded_limit}).mappings().all()
+    return {
+        "device_id": target_device_id,
+        "commands": [
+            {
+                "tenant_id": int(r["tenant_id"]),
+                "branch_id": int(r["branch_id"]),
+                "device_id": int(r["device_id"]),
+                "installation_uid": r["installation_uid"],
+                "request_uid": r["request_uid"],
+                "command_uid": r["command_uid"],
+                "query_id": r["query_id"],
+                "query_version": int(r["query_version"]),
+                "purpose": r["purpose"],
+                "status": r["status"],
+                "reason": r["reason"],
+                "result": json.loads(r["result_json"]) if r["result_json"] else None,
+                "created_ms": int(r["created_ms"]),
+                "expires_ms": int(r["expires_ms"]),
+                "claimed_ms": int(r["claimed_ms"]) if r["claimed_ms"] is not None else None,
+                "completed_ms": int(r["completed_ms"]) if r["completed_ms"] is not None else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
 # POS Owner Device Management, Branch Permissions, Branch Settings & Work Items
 # Reuses existing Hosting tables only (org_devices, org_licenses, org_plans,
 # org_users, org_user_branches, org_tenant_role_permissions, ops_branch_settings,

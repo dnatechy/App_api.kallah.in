@@ -518,3 +518,31 @@ def update_branch_owner_device_policy(db, actor, branch_id):
     )
     s.audit(db, 'branch.owner_device_policy.update', str(branch_id), 'completed', actor)
     return result['record']
+
+
+@blueprint.post('/devices/<int:device_id>/sqlite-repair')
+@authenticated()
+def queue_device_sqlite_repair(db, actor, device_id):
+    from app.modules.devices import service as device_service
+    payload = body()
+    result = device_service.admin_create_device_sqlite_repair(db, actor, device_id, payload)
+    s.audit(db, 'device.sqlite_repair.queue', str(device_id), 'queued', actor)
+    return result
+
+
+@blueprint.get('/devices/<int:device_id>/commands')
+@authenticated()
+def list_device_commands(db, actor, device_id):
+    from app.modules.devices import service as device_service
+    try:
+        limit = int(request.args.get('limit', '20'))
+    except ValueError:
+        limit = 20
+    return device_service.admin_list_device_commands(db, device_id, limit=limit)
+
+
+@blueprint.get('/devices/commands/<request_uid>')
+@authenticated()
+def get_device_command_status(db, actor, request_uid):
+    from app.modules.devices import service as device_service
+    return device_service.admin_get_device_command(db, request_uid)
