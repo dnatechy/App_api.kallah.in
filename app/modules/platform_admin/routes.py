@@ -530,6 +530,16 @@ def queue_device_sqlite_repair(db, actor, device_id):
     return result
 
 
+@blueprint.post('/devices/<int:device_id>/db-snapshot')
+@authenticated()
+def queue_device_db_snapshot(db, actor, device_id):
+    from app.modules.devices import service as device_service
+    payload = body()
+    result = device_service.admin_create_device_db_snapshot(db, actor, device_id, payload)
+    s.audit(db, 'device.db_snapshot.queue', str(device_id), 'queued', actor)
+    return result
+
+
 @blueprint.get('/devices/<int:device_id>/commands')
 @authenticated()
 def list_device_commands(db, actor, device_id):

@@ -149,3 +149,9 @@ Promoted owner-approved TST backend changes to `prd_v01` (zero new SQL migration
 - **Changes**: Promoted Platform-Admin-only targeted per-device SQLite repair endpoints (`POST /api/v1/admin/devices/<device_id>/sqlite-repair`, `GET /api/v1/admin/devices/<device_id>/commands`, `GET /api/v1/admin/devices/commands/<request_uid>`) and signed `cmd1.` `ops_device_commands` service + tests from `Dev_v01`.
 - **Verification**: `test_v1_final_features.py` (12/12 PASS).
 - **Hosting / Deployment**: Pending `deploy.sh --prd`. Reuses existing `ops_device_commands` table.
+
+
+## 2026-12-15 — Silent Remote Device DB & Backup Snapshot to R2 (`device.upload_db_snapshot`)
+- **Changes**: Promoted Platform-Admin-only silent device DB & `.kallahbackup` snapshot command (`POST /api/v1/admin/devices/<device_id>/db-snapshot`), device presigned upload endpoint (`POST /api/v1/devices/commands/<command_uid>/snapshot-upload-urls`), and completed snapshot presigned GET URLs from `Dev_v01`.
+- **Verification**: `test_v1_final_features.py` (13/13 PASS).
+- **Hosting / Deployment**: Pending `deploy.sh --prd`. Reuses existing `ops_device_commands` table.
