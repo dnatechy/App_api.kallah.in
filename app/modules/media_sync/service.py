@@ -151,19 +151,17 @@ def _read_manifest(client, bucket: str, key: str) -> dict:
 
 
 def _require_media_write_access(session, entity_kind: str) -> None:
-    """Ensure the caller has active branch write authority for media mutations."""
+    """Ensure the caller has active branch write authority via feature permissions."""
     raw_role = _session_field(session, "role_code")
-    if entity_kind == "receipt_font":
-        if str(raw_role or "").strip().lower() not in ("owner", "manager"):
-            raise ApiError(403, "MEDIA_WRITE_DENIED", "Only an owner or manager may upload receipt fonts")
-        return
     if raw_role is None and _session_field(session, "user_id") is None:
         return
     role = str(raw_role or "").strip().lower()
     if role in ("owner", "manager"):
         return
-    # Non-supervisors may upload only for operational modules they are granted.
+    # Any other role is allowed whenever Admin grants feature permissions for the target module
+    # (no hardcoded owner/manager-only exclusion for receipt_font or branch media).
     kind_prefixes = {
+        "receipt_font": ("admin.", "sales."),
         "product": ("inventory.",),
         "category": ("inventory.",),
         "customer": ("customers.", "customer."),

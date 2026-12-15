@@ -2232,6 +2232,7 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             ).scalar_one()
             keys = [
                 "sales.billing.post_bill",
+                "customers.customer_directory.add_customer",
                 "sales.billing.checkout_cash",
                 "sales.billing.create_credit_bill",
                 "sales.billing.apply_bill_discount",
@@ -2860,6 +2861,92 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
                 "10.000",
             )
         self.applied(self.send(self.bill()))
+
+    def repair(self, rows, mode="preview", token=None, **overrides):
+        return self.client.post("/api/v1/sync/v2/record-check", headers=self.headers_a, json={
+            **self.scope, "aggregate_kind": "sales_document", "aggregate_uid": "sale-a",
+            "local": rows, "repair": mode, "repair_token": token, **overrides,
+        })
+
+    def test_manual_record_repair_inserts_missing_bill_once(self):
+        rows = self.bill()
+        preview = self.repair(rows)
+        self.assertEqual(preview.status_code, 200, preview.json)
+        self.assertIsNone(preview.json["data"]["hosting"])
+        token = preview.json["data"]["repair_token"]
+        applied = self.repair(rows, "apply", token)
+        self.assertEqual(applied.status_code, 200, applied.json)
+        self.assertEqual(self.repair(rows, "apply", token).json["data"], applied.json["data"])
+        with self.engine.connect() as db:
+            for table in ("ops_documents", "fin_payments", "inv_stock_movements", "ops_replica_log"):
+                self.assertEqual(db.execute(text("SELECT COUNT(*) FROM " + table)).scalar_one(), 1)
+            audit = db.execute(text(
+                "SELECT actor_uid,device_ref,after_patch FROM ops_revision_audit "
+                "WHERE aggregate_kind='manual_record_repair'"
+            )).one()
+            self.assertEqual(tuple(audit[:2]), ("31", "21"))
+            self.assertIn("POSTED", audit.after_patch)
+        self.assertEqual(self._held_sale_feed()[0]["revision"], 1)
+
+    def test_manual_record_repair_posts_existing_draft_and_rejects_stale_preview(self):
+        import copy
+        rows = self.bill(product="104")
+        held = copy.deepcopy(rows[:2])
+        held[0]["row"].update(status="DRAFT", posted_at_ms=None)
+        self.applied(self.send(held, key="sales.hold.resume_held_bill"))
+        preview = self.repair(rows)
+        self.assertEqual(preview.status_code, 200, preview.json)
+        self.assertEqual(preview.json["data"]["hosting"]["Bill"]["doc_status"], "draft")
+        token = preview.json["data"]["repair_token"]
+        changed = copy.deepcopy(rows)
+        changed[0]["row"]["total_paise"] += 1
+        self.assertEqual(self.repair(changed, "apply", token).status_code, 409)
+        self.assertEqual(self.repair(rows, "apply", token, branch_uid="99").status_code, 403)
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE ops_documents SET grand_total_amount='24.00'"))
+        self.assertEqual(self.repair(rows, "apply", token).status_code, 409)
+        preview = self.repair(rows)
+        applied = self.repair(rows, "apply", preview.json["data"]["repair_token"])
+        self.assertEqual(applied.status_code, 200, applied.json)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT doc_status FROM ops_documents")).scalar_one(), "posted")
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 1)
+        self.assertEqual([c["revision"] for c in self._held_sale_feed()], [1, 2])
+
+    def test_manual_record_repair_updates_customer_and_audits_previous_values(self):
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE mst_customers SET client_record_id='customer-a',address_line='Old' WHERE customer_id=105"))
+        local = dict(customer_uid="customer-a", customer_name="Customer",
+                     contact_name=None, phone_e164=None, email=None, address_line="New",
+                     gstin=None, status="active", deleted=False)
+        body = {**self.scope, "aggregate_kind": "customer", "aggregate_uid": "customer-a", "local": local}
+        url = "/api/v1/sync/v2/record-check"
+        preview = self.client.post(url, headers=self.headers_a, json={**body, "repair": "preview"})
+        self.assertEqual(preview.status_code, 200, preview.json)
+        self.assertEqual(preview.json["data"]["hosting"]["address_line"], "Old")
+        result = self.client.post(url, headers=self.headers_a, json={
+            **body, "repair": "apply", "repair_token": preview.json["data"]["repair_token"],
+        })
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(self.client.post(url, headers=self.headers_a, json=body).json["data"]["status"], "match")
+        with self.engine.connect() as db:
+            before, after = db.execute(text(
+                "SELECT before_patch,after_patch FROM ops_revision_audit WHERE aggregate_kind='manual_record_repair'"
+            )).one()
+            self.assertEqual(json.loads(before)["address_line"], "Old")
+            self.assertEqual(json.loads(after)["address_line"], "New")
+
+    def test_manual_record_repair_allows_permitted_non_owner_and_rejects_unrelated_bill(self):
+        rows = self.bill()
+        # Any branch role granted feature access in Admin can preview repair (no hardcoded role block).
+        allowed = self.client.post("/api/v1/sync/v2/record-check", headers=self.headers_b, json={
+            **self.scope, "device_uid": "22", "installation_uid": self.inst_b,
+            "aggregate_kind": "sales_document", "aggregate_uid": "sale-a",
+            "local": rows, "repair": "preview",
+        })
+        self.assertEqual(allowed.status_code, 200, allowed.json)
+        preview = self.repair(rows + self.bill(uid="sale-b"))
+        self.assertEqual(preview.status_code, 409)
 
     def test_unchanged_draft_posts_without_line_tombstone_column(self):
         import copy

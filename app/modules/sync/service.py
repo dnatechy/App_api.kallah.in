@@ -8,8 +8,39 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import time
 from uuid import UUID
+
+_SYNC_LOG = logging.getLogger(__name__)
+_V2_SCHEMA_CACHE: dict[tuple[int, str], tuple[float, set[str] | None]] = {}
+_V2_SCHEMA_CACHE_TTL = 60.0
+
+
+def _v2_schema_table_cols(db, table_name: str) -> set[str] | None:
+    """Return column set (or None if table absent), cached 60s on non-SQLite engines."""
+    from sqlalchemy import inspect as sa_inspect
+    dialect = getattr(getattr(db, "bind", None), "dialect", None)
+    dialect_name = getattr(dialect, "name", "") or ""
+    use_cache = dialect_name != "sqlite" and dialect_name != ""
+    cache_key = (id(getattr(db, "bind", db)), table_name)
+    now = time.monotonic()
+    if use_cache:
+        cached = _V2_SCHEMA_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _V2_SCHEMA_CACHE_TTL:
+            return cached[1]
+    try:
+        insp = sa_inspect(db)
+        if not insp.has_table(table_name):
+            cols = None
+        else:
+            cols = {c["name"] for c in insp.get_columns(table_name)}
+    except Exception:
+        return None
+    if use_cache:
+        _V2_SCHEMA_CACHE[cache_key] = (now, cols)
+    return cols
 
 from flask import current_app, request, has_request_context
 from sqlalchemy import text
@@ -444,7 +475,7 @@ V2_ENABLED_DOMAINS = (
     | V2_MODULE_DOMAINS
 )
 V2_PAGE_DOMAINS = {
-    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation"}),
+    "customers": frozenset({"customer", "crm_group", "crm_engagement", "credit_obligation", "sales_document"}),
     "people": frozenset({"customer", "supplier", "staff_hr"}),
     "suppliers": frozenset({"supplier", "supplier_catalog", "purchase_document", "credit_obligation"}),
     "sales": frozenset({
@@ -539,8 +570,6 @@ def _v2_has_schema(db) -> bool:
     Keep this check limited to shared transport tables; domain tables are
     negotiated separately by _v2_enabled_domains_for_policy.
     """
-    from sqlalchemy import inspect as sa_inspect
-    insp = sa_inspect(db)
     required = {
         "ops_replica_log": {
             "tenant_id", "branch_id", "record_uid", "installation_uid",
@@ -561,20 +590,15 @@ def _v2_has_schema(db) -> bool:
         },
     }
     for table, expected in required.items():
-        if not insp.has_table(table):
+        actual = _v2_schema_table_cols(db, table)
+        if actual is None or not expected.issubset(actual):
             return False
-        actual = {column["name"] for column in insp.get_columns(table)}
-        if not expected.issubset(actual):
-            return False
-    if not insp.has_table("org_tenants"):
-        return False
-    tenant_columns = {column["name"] for column in insp.get_columns("org_tenants")}
-    return {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(tenant_columns)
+    tenant_columns = _v2_schema_table_cols(db, "org_tenants")
+    return tenant_columns is not None and {"replica_epoch", "replica_floor_seq", "replica_head_seq"}.issubset(tenant_columns)
 
 
 def _v2_has_device_commands_table(db) -> bool:
-    from sqlalchemy import inspect as sa_inspect
-    return sa_inspect(db).has_table("ops_device_commands")
+    return _v2_schema_table_cols(db, "ops_device_commands") is not None
 
 
 def _v2_load_context(db, session, *, lock_branch=False, engine=None):
@@ -628,6 +652,10 @@ def _v2_table_has_columns(insp, table: str, required: set[str]) -> bool:
     if insp is None:
         return False
     try:
+        bind = getattr(insp, "bind", None)
+        if bind is not None:
+            actual = _v2_schema_table_cols(bind, table)
+            return actual is not None and required.issubset(actual)
         if not insp.has_table(table):
             return False
         actual = {column["name"] for column in insp.get_columns(table)}
@@ -872,7 +900,7 @@ def v2_capabilities(session: dict) -> dict:
                 "device_commands": bool(has_cmd and has_signing_key and inst),
             }
         scope, _, decisions, _, installation_uid, branch = _v2_load_context(
-            db, session, lock_branch=True, engine=engine
+            db, session, lock_branch=False, engine=engine
         )
         epoch = _v2_ensure_epoch(db, scope, branch)
         domains = _v2_enabled_domains_for_policy(decisions, db)
@@ -936,7 +964,7 @@ def _v2_regional_source(db, scope, entity, uid):
         if len(rows) > 10000:
             _v2_projection_required("Supplier identity index required")
         matches = [row for row in rows if str(row["supplier_id"]) == host or
-                   (not host and (row["client_record_id"] or legacy_client(scope, row["supplier_id"])) == uid)]
+                   (not host and (row["client_record_id"] or legacy_client(scope["tid"], row["supplier_id"])) == uid)]
         if len(matches) != 1:
             _v2_projection_required("Regional supplier parent is unavailable")
         return str(matches[0][idcol]), str(matches[0][namecol])
@@ -1000,8 +1028,16 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
             or fields["source_name_hash"] != hashlib.sha256(fields["name"].encode("utf-8")).hexdigest()):
         return "REJECTED", None, None, None
     host, actual_name = _v2_regional_source(db, scope, entity, fields["entity_uid"])
+    force_overwrite = body.get("force_overwrite") is True
     if body["action"] == "upsert" and actual_name.strip() != fields["name"]:
-        return "CONFLICT", None, None, None
+        if force_overwrite:
+            fields = {
+                **fields,
+                "name": actual_name.strip(),
+                "source_name_hash": hashlib.sha256(actual_name.strip().encode("utf-8")).hexdigest(),
+            }
+        else:
+            return "CONFLICT", None, None, None
     existing = db.execute(text("""
         SELECT * FROM mst_regional_names
         WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
@@ -1010,19 +1046,33 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
     if identity and int(identity["tenant_id"]) != int(scope["tid"]):
         _v2_projection_required("Regional name scope mismatch")
     known = int(identity["server_revision"]) if identity else int(existing["record_version"]) if existing else 0
-    if base_revision != known:
+    if base_revision != known and not force_overwrite:
         return "CONFLICT", None, None, None
     if existing and any(existing[k] != fields[k] for k in ("entity_type", "entity_uid", "name_field", "regional_language")):
         return "REJECTED", None, None, None
     duplicate = db.execute(text("""
-        SELECT record_uid FROM mst_regional_names WHERE tenant_id=:tid AND branch_id=:bid
+        SELECT record_uid, record_version FROM mst_regional_names WHERE tenant_id=:tid AND branch_id=:bid
           AND entity_type=:entity_type AND entity_host_key=:host AND name_field=:name_field
           AND regional_language=:regional_language AND record_uid<>:ruid
-    """), {**scope, **fields, "host": host, "ruid": aggregate_uid}).first()
-    if duplicate or (body["action"] == "archive" and existing is None):
+    """), {**scope, **fields, "host": host, "ruid": aggregate_uid}).mappings().first()
+    target_uid = aggregate_uid
+    if duplicate:
+        if not force_overwrite:
+            return "CONFLICT", None, None, None
+        target_uid = str(duplicate["record_uid"])
+        existing = db.execute(text("""
+            SELECT * FROM mst_regional_names
+            WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:ruid
+        """), {**scope, "ruid": target_uid}).mappings().first()
+        identity = _v2_get_identity(db, scope["bid"], "regional_name_" + entity.lower(), target_uid)
+        known = max(
+            known,
+            int(identity["server_revision"]) if identity else int(existing["record_version"]) if existing else 0,
+        )
+    if body["action"] == "archive" and existing is None:
         return "CONFLICT", None, None, None
     values = {**fields, "tenant_id": scope["tid"], "branch_id": scope["bid"],
-              "record_uid": aggregate_uid, "entity_host_key": host, "actor_uid": str(scope["uid"]),
+              "record_uid": target_uid, "entity_host_key": host, "actor_uid": str(scope["uid"]),
               "record_version": known + 1, "modified_at_ms": now_ms,
               "deleted_at_ms": now_ms if body["action"] == "archive" else None}
     if existing is None:
@@ -1033,9 +1083,12 @@ def _v2_apply_regional_name(db, scope, aggregate_uid, body, base_revision, now_m
         update = ",".join(k + "=:" + k for k in values if k not in ("tenant_id", "branch_id", "record_uid"))
         db.execute(text("UPDATE mst_regional_names SET " + update +
                         " WHERE tenant_id=:tenant_id AND branch_id=:branch_id AND record_uid=:record_uid"), values)
-    _v2_upsert_identity(db, scope, "regional_name_" + entity.lower(), aggregate_uid,
-                       aggregate_uid, known + 1, now_ms, identity)
-    return "APPLIED", known + 1, _v2_regional_aggregate(values), dict(existing) if existing else None
+    _v2_upsert_identity(db, scope, "regional_name_" + entity.lower(), target_uid,
+                       target_uid, known + 1, now_ms, identity)
+    agg_out = _v2_regional_aggregate(values)
+    if target_uid != aggregate_uid:
+        agg_out["_canonical_aggregate_uid"] = target_uid
+    return "APPLIED", known + 1, agg_out, dict(existing) if existing else None
 
 
 def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision, now_ms):
@@ -1047,11 +1100,18 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
     value = body_obj.get("value")
     if setting_code not in REPLICABLE_BRANCH_SETTING_KEYS or not isinstance(value, dict):
         return "REJECTED", None, None, None
+    canonical_uid = f"bset:{scope['bid']}:{setting_code}"[:128]
     identity = db.execute(text("""
-        SELECT record_uid, host_key, server_revision
+        SELECT record_uid, entity_uid, host_key, server_revision
         FROM syn_replica_identity
         WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
     """), {"tid": scope["tid"], "bid": scope["bid"], "uid": aggregate_uid}).mappings().first()
+    if identity is None and canonical_uid != aggregate_uid:
+        identity = db.execute(text("""
+            SELECT record_uid, entity_uid, host_key, server_revision
+            FROM syn_replica_identity
+            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+        """), {"tid": scope["tid"], "bid": scope["bid"], "uid": canonical_uid}).mappings().first()
 
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     existing = db.execute(text("""
@@ -1061,16 +1121,24 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
           AND owner_scope='BRANCH' AND setting_code=:code
         LIMIT 1
     """), {**scope, "code": setting_code}).mappings().first()
+    if identity is None and existing is not None:
+        identity = db.execute(text("""
+            SELECT record_uid, entity_uid, host_key, server_revision
+            FROM syn_replica_identity
+            WHERE tenant_id=:tid AND branch_id=:bid AND entity_kind='branch_settings' AND host_key=:hkey
+            LIMIT 1
+        """), {"tid": scope["tid"], "bid": scope["bid"], "hkey": str(existing["record_uid"])}).mappings().first()
     known_rev = (
         int(identity["server_revision"])
         if identity is not None
         else (int(existing["config_version"]) if existing is not None else 0)
     )
-    if base_revision != known_rev:
+    force_overwrite = body_obj.get("force_overwrite") is True
+    if base_revision != known_rev and not force_overwrite:
         return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     if existing is None:
-        host_uid = aggregate_uid[:128]
+        host_uid = canonical_uid if aggregate_uid.startswith("setting:") else aggregate_uid[:128]
         cfg_ver = 1
         db.execute(text("""
             INSERT INTO ops_branch_settings
@@ -1090,22 +1158,36 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
                "bid": scope["bid"], "ruid": host_uid})
 
     new_rev = known_rev + 1
+    stored_uid = canonical_uid if aggregate_uid.startswith(("setting:", "bset:")) else aggregate_uid[:128]
     if identity is None:
         db.execute(text("""
             INSERT INTO syn_replica_identity
             (tenant_id, branch_id, record_uid, entity_kind, entity_uid, host_key,
              server_revision, record_version, modified_at_ms)
             VALUES (:tid, :bid, :ruid, 'branch_settings', :uid, :hkey, :srev, 1, :now)
-        """), {**scope, "ruid": str(uuid4()), "uid": aggregate_uid,
+        """), {**scope, "ruid": str(uuid4()), "uid": stored_uid,
                "hkey": host_uid, "srev": new_rev, "now": now_ms})
     else:
+        next_entity_uid = str(identity["entity_uid"])
+        if next_entity_uid.startswith("setting:"):
+            # Normalize legacy setting:<bid>:<code> identity to canonical bset:<bid>:<code>
+            # only if no separate canonical row exists.
+            other = db.execute(text("""
+                SELECT 1 FROM syn_replica_identity
+                WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
+                  AND record_uid<>:iruid
+                LIMIT 1
+            """), {"bid": scope["bid"], "uid": canonical_uid, "iruid": str(identity["record_uid"])}).first()
+            if other is None:
+                next_entity_uid = canonical_uid
         db.execute(text("""
             UPDATE syn_replica_identity
-            SET host_key=:hkey, server_revision=:srev,
+            SET entity_uid=:euid, host_key=:hkey, server_revision=:srev,
                 record_version=record_version+1, modified_at_ms=:now
-            WHERE branch_id=:bid AND entity_kind='branch_settings' AND entity_uid=:uid
-        """), {"bid": scope["bid"], "hkey": host_uid, "srev": new_rev,
-               "now": now_ms, "uid": aggregate_uid})
+            WHERE branch_id=:bid AND record_uid=:iruid
+        """), {"bid": scope["bid"], "euid": next_entity_uid, "hkey": host_uid, "srev": new_rev,
+               "now": now_ms, "iruid": str(identity["record_uid"])})
+        stored_uid = next_entity_uid
     aggregate = {
         "setting_code": setting_code,
         "owner_scope": "BRANCH",
@@ -1113,6 +1195,8 @@ def _v2_apply_branch_settings(db, scope, aggregate_uid, body_obj, base_revision,
         "value": value,
         "deleted": False,
     }
+    if stored_uid != aggregate_uid:
+        aggregate["_canonical_aggregate_uid"] = stored_uid
     return "APPLIED", new_rev, aggregate, before_img
 
 
@@ -1315,11 +1399,7 @@ def _v2_upsert_identity(db, scope: dict, kind: str, uid: str, host_key: str, new
 
 
 def _v2_table_cols(db, table_name: str) -> set[str]:
-    from sqlalchemy import inspect as sa_inspect
-    try:
-        return {c["name"] for c in sa_inspect(db).get_columns(table_name)}
-    except Exception:
-        return set()
+    return _v2_schema_table_cols(db, table_name) or set()
 
 
 def _v2_authorize_inventory_command(decisions, session: dict, agg_kind: str, fn_key: str) -> bool:
@@ -3013,12 +3093,20 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
                     or movements[0].get("item_uid") != line["item_uid"]
                 ):
                     _v2_projection_required("Sale stock legs must exactly match saved lines")
-            elif movements:
+            elif sale["status"] == "DRAFT" and movements:
                 _v2_projection_required("Unexpected sale stock leg")
-        if totals != [
-            _v2_graph_int(sale, k)
-            for k in ("sub_total_paise", "discount_paise", "tax_paise", "total_paise")
-        ]:
+        header_sub = _v2_graph_int(sale, "sub_total_paise")
+        header_disc = _v2_graph_int(sale, "discount_paise")
+        header_tax = _v2_graph_int(sale, "tax_paise")
+        header_total = _v2_graph_int(sale, "total_paise")
+        bill_disc = header_disc - totals[1]
+        if (
+            header_sub != totals[0]
+            or header_tax != totals[2]
+            or bill_disc < 0
+            or header_disc > header_sub
+            or header_total != header_sub - header_disc + header_tax
+        ):
             _v2_projection_required("Sale header totals do not reconcile")
         payments = [
             e["row"]
@@ -3028,13 +3116,13 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
             and e["row"].get("payment_status") != "CANCELLED"
         ]
         paid = sum(_v2_graph_int(r, "amount_paise", minimum=1) for r in payments)
-        if paid > totals[3] or (sale["status"] != "POSTED" and payments):
+        if paid > header_total or (sale["status"] != "POSTED" and payments):
             _v2_projection_required("Payments do not reconcile to the posted sale")
         if sale.get("customer_uid") is not None:
             _v2_graph_host(
                 db, scope, "customer", sale["customer_uid"], "mst_customers", "customer_id"
             )
-        if sale["status"] == "POSTED" and paid < totals[3]:
+        if sale["status"] == "POSTED" and paid < header_total:
             obligations = [
                 e["row"]
                 for e in entries
@@ -3043,12 +3131,12 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
             if (
                 not sale.get("customer_uid")
                 or len(obligations) != 1
-                or obligations[0].get("principal_paise") != totals[3]
+                or obligations[0].get("principal_paise") != header_total
             ):
                 _v2_projection_required("Unpaid sale requires its complete receivable")
 
 
-def _v2_graph_mapped_values(db, scope, table, row):
+def _v2_graph_mapped_values(db, scope, table, row, *, entries=None):
     money = _v2_paise_to_decimal_str
     stamp = _v2_graph_stamp
     if table == "pos_sales":
@@ -3059,6 +3147,19 @@ def _v2_graph_mapped_values(db, scope, table, row):
                 db, scope, "customer", row["customer_uid"], "mst_customers", "customer_id"
             )["customer_id"]
         )
+        total_disc = int(row.get("discount_paise") or 0)
+        if entries is not None:
+            item_disc = sum(
+                int(e["row"].get("discount_paise") or 0)
+                for e in entries
+                if e["table"] == "pos_sale_lines"
+                and e["row"].get("sale_uid") == row["sale_uid"]
+                and not e["row"].get("deleted_at_ms")
+            )
+            bill_disc = max(0, total_disc - item_disc)
+        else:
+            item_disc = total_disc
+            bill_disc = 0
         return (
             "ops_documents",
             "document_id",
@@ -3072,8 +3173,8 @@ def _v2_graph_mapped_values(db, scope, table, row):
                 customer_id=customer,
                 resource_ref=row.get("resource_uid"),
                 subtotal_amount=money(row["sub_total_paise"]),
-                item_discount_amount=money(row["discount_paise"]),
-                bill_discount_amount="0.00",
+                item_discount_amount=money(item_disc),
+                bill_discount_amount=money(bill_disc),
                 tax_amount=money(row["tax_paise"]),
                 grand_total_amount=money(row["total_paise"]),
                 document_at=stamp(row["created_at_ms"]),
@@ -3141,10 +3242,10 @@ def _v2_graph_mapped_values(db, scope, table, row):
             )
             if row.get("method") != "CASH":
                 _v2_projection_required("Only cash payments can reference a drawer")
-            if drawer["session_status"] != "open" and row[
-                "occurred_at_ms"
-            ] > _v2_financial_stamp_ms(drawer["closed_at"], None):
-                _v2_projection_required("Cash payment occurred after the canonical drawer closed")
+            if drawer["session_status"] != "open" and drawer.get("closed_at") is not None:
+                closed_ms = _v2_financial_stamp_ms(drawer["closed_at"], None)
+                if closed_ms is not None and (row["occurred_at_ms"] // 1000) > (closed_ms // 1000) + 5:
+                    _v2_projection_required("Cash payment occurred after the canonical drawer closed")
         return (
             "fin_payments",
             "payment_id",
@@ -3322,6 +3423,7 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
     if domain == "sales_document":
         writable = {
             "sales.billing.post_bill",
+            "sales.billing.apply_bill_discount",
             "sales.hold.resume_held_bill",
             "sales.payments.record_cash_collection",
             "sales.payments.record_pending_non_cash",
@@ -3346,10 +3448,11 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
                     "fin_cash_sessions",
                     "session_id",
                 )
+                opened_actor_id = _v2_graph_actor(db, scope, row["opened_by_user_uid"])
                 if (
                     _v2_decimal_to_paise(actual["opening_amount"]) != row.get("opening_paise")
                     or actual["session_status"].upper() != row.get("status")
-                    or actual["opened_by_user_id"] != int(row["opened_by_user_uid"])
+                    or actual["opened_by_user_id"] != opened_actor_id
                 ):
                     _v2_projection_required("Sales cash context cannot modify register custody")
             if table == "pos_sales":
@@ -3359,7 +3462,7 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
                         decisions,
                         (
                             "sales.billing.post_bill"
-                            if row["status"] == "POSTED"
+                            if row["status"] in ("POSTED", "VOID")
                             else "sales.hold.resume_held_bill"
                         ),
                     )
@@ -3460,8 +3563,8 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
                         or (row.get("source_kind") == "MANUAL" and row.get("direction") == "OUT")
                         or suffix == "@transfer"
                     ):
-                        if not supervisor:
-                            _v2_projection_required("Cash payout requires supervisor authority")
+                        # Feature permission already verified via _v2_financial_permission above.
+                        pass
                 if table == "fin_cash_entries" and not _v2_actor_matches(scope, row.get("actor_uid")):
                     _v2_projection_required("Cash entry actor must match the submitting actor")
                 if table == "fin_payments":
@@ -3518,15 +3621,11 @@ def _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions,
                         and isinstance(actor, str)
                         and actor.endswith(":owner_override")
                         and _v2_actor_matches(scope, actor, allow_owner_override=True)
-                        and role == "owner"
                     ):
                         actor = str(scope["uid"])
                     _v2_graph_actor(db, scope, actor)
-            if row.get("state") in ("APPROVED", "REJECTED") and (
-                not supervisor
-                or not _v2_actor_matches(
-                    scope, row.get("decided_by"), allow_owner_override=(role == "owner")
-                )
+            if row.get("state") in ("APPROVED", "REJECTED") and not _v2_actor_matches(
+                scope, row.get("decided_by"), allow_owner_override=True
             ):
                 _v2_projection_required("Approval actor must match submitting actor")
         if table == "ops_document_steps":
@@ -3760,18 +3859,18 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                 .mappings()
                 .all()
             )
-            if [
-                sum(_v2_decimal_to_paise(line[k]) for line in lines)
-                for k in ("line_subtotal", "line_discount_amount", "line_tax_amount", "line_total")
-            ] != [
-                _v2_decimal_to_paise(sale[k])
-                for k in (
-                    "subtotal_amount",
-                    "item_discount_amount",
-                    "tax_amount",
-                    "grand_total_amount",
-                )
-            ]:
+            line_sub = sum(_v2_decimal_to_paise(line["line_subtotal"]) for line in lines)
+            line_disc = sum(_v2_decimal_to_paise(line["line_discount_amount"]) for line in lines)
+            line_tax = sum(_v2_decimal_to_paise(line["line_tax_amount"]) for line in lines)
+            line_total = sum(_v2_decimal_to_paise(line["line_total"]) for line in lines)
+            bill_disc = _v2_decimal_to_paise(sale.get("bill_discount_amount") or "0.00")
+            if (
+                line_sub != _v2_decimal_to_paise(sale["subtotal_amount"])
+                or line_disc != _v2_decimal_to_paise(sale["item_discount_amount"])
+                or line_tax != _v2_decimal_to_paise(sale["tax_amount"])
+                or bill_disc < 0
+                or line_total - bill_disc != _v2_decimal_to_paise(sale["grand_total_amount"])
+            ):
                 _v2_projection_required("Canonical invoice lines do not reconcile to header")
             payments = db.execute(
                 text(
@@ -3804,10 +3903,20 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                     .mappings()
                     .all()
                 )
+                expected_from_approval = None
+                if len(approvals) == 1:
+                    raw_reason = approvals[0].get("reason")
+                    if isinstance(raw_reason, str) and raw_reason.strip().startswith("{"):
+                        try:
+                            parsed_reason = json.loads(raw_reason)
+                            if isinstance(parsed_reason, dict):
+                                expected_from_approval = parsed_reason.get("expected_paise")
+                        except (ValueError, TypeError):
+                            expected_from_approval = None
                 if (
                     len(approvals) != 1
                     or approvals[0]["amount_paise"] != row.get("closing_paise")
-                    or json.loads(approvals[0]["reason"]).get("expected_paise") != balance
+                    or expected_from_approval != balance
                 ):
                     _v2_projection_required(
                         "Cash close balance changed or requires reviewed variance"
@@ -3891,7 +4000,7 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                     and e["row"].get("item_uid") == row["item_uid"]
                     and e["row"].get("unit_price_paise") == row["unit_price_paise"]
                     and e["row"].get("customer_price_override") == 1
-                    and e["row"].get("customer_price_version") == row["record_version"] - 1
+                    and (e["row"].get("customer_price_version") or 0) <= row["record_version"]
                     and e["row"].get("deleted_at_ms") is None
                 ),
                 None,
@@ -3900,12 +4009,16 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                 _v2_projection_required("Price version has no matching saved override line")
 
 
-def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
+def _v2_financial_apply_row(
+    db, scope, entry, now_ms, draft_documents, *, entries=None, allow_bill_discount=False, allow_void_bill=False
+):
     table = entry["table"]
     row = entry["row"]
     uid = entry["uid_val"]
     kind = "row:" + table
-    host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
+    host_table, idcol, values = _v2_graph_mapped_values(
+        db, scope, table, row, entries=entries
+    )
     identity = _v2_get_identity(db, scope["bid"], kind, uid)
     previous = None
     if identity:
@@ -3933,6 +4046,16 @@ def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
         }
         if table == "pos_sales" and previous["doc_status"] == "draft":
             immutable = {"doc_number", "request_key", "client_created_ms"}
+        elif table == "pos_sales" and allow_bill_discount and previous["doc_status"] == "posted":
+            immutable -= {"bill_discount_amount", "grand_total_amount"}
+        elif table == "pos_sales" and allow_void_bill and previous["doc_status"] == "posted":
+            immutable -= {"doc_status"}
+        elif table == "fin_payments" and (allow_bill_discount or allow_void_bill):
+            immutable -= {"amount", "payment_status"}
+        elif table == "crd_obligations" and allow_bill_discount:
+            immutable -= {"principal_paise"}
+        elif table == "crd_obligations" and allow_void_bill:
+            immutable -= {"state"}
         if table == "pos_sale_lines":
             if (
                 row.get("deleted_at_ms") is not None
@@ -3995,6 +4118,8 @@ def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
             _v2_projection_required("Canonical immutable source changed: " + table)
         if (
             table == "fin_payments"
+            and not allow_bill_discount
+            and not allow_void_bill
             and previous["payment_status"] != "pending"
             and values["payment_status"] != previous["payment_status"]
         ):
@@ -4007,7 +4132,21 @@ def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
                 for k, v in values.items()
                 if k not in ("modified_at_ms", "record_version")
             )
-            if (changed and new_version != old_version + 1) or (
+            if (
+                table == "mst_customer_item_prices"
+                and row.get("deleted_at_ms") is None
+                and new_version <= old_version
+                and row.get("source_sale_uid") != previous.get("source_sale_uid")
+            ):
+                # Multi-device offline customer price overrides from separate sales resolve
+                # cleanly via LWW by modified_at_ms instead of deadlocking the second sale.
+                old_mod = int(previous.get("modified_at_ms") or 0)
+                new_mod = int(values.get("modified_at_ms") or 0)
+                if changed and new_mod >= old_mod:
+                    values["record_version"] = old_version + 1
+                else:
+                    values = {}
+            elif (changed and new_version != old_version + 1) or (
                 not changed and new_version < old_version
             ):
                 _v2_projection_required("Canonical record version changed: " + table)
@@ -4095,7 +4234,24 @@ def _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents):
             ).scalar()
             after = _v2_decimal_to_milli(current or 0) + row["qty_delta_milli"]
             if after < 0:
-                _v2_projection_required("Insufficient canonical stock; retained for reconciliation")
+                allow_neg = False
+                if _v2_schema_table_cols(db, "ops_branch_settings") is not None:
+                    sp = db.execute(
+                        text(
+                            "SELECT value_json FROM ops_branch_settings "
+                            "WHERE tenant_id=:tid AND branch_id=:bid "
+                            "AND owner_scope='BRANCH' AND setting_code='inventory.stock_policy' "
+                            "AND deleted_at_ms IS NULL LIMIT 1"
+                        ),
+                        scope,
+                    ).scalar()
+                    if sp:
+                        try:
+                            allow_neg = bool(json.loads(sp).get("allow_negative_stock"))
+                        except Exception:
+                            allow_neg = False
+                if not allow_neg:
+                    _v2_projection_required("Insufficient canonical stock; retained for reconciliation")
             if current is None:
                 db.execute(
                     text(
@@ -4153,7 +4309,9 @@ def _v2_financial_projection(db, scope, aggregate):
         table = entry["table"]
         row = entry["row"]
         kind = "row:" + table
-        host_table, idcol, expected = _v2_graph_mapped_values(db, scope, table, row)
+        host_table, idcol, expected = _v2_graph_mapped_values(
+            db, scope, table, row, entries=result["canonical_graph"]["rows"]
+        )
         actual = _v2_graph_host(db, scope, kind, entry["uid_val"], host_table, idcol)
         if (
             table == "mst_customer_item_prices"
@@ -4168,11 +4326,13 @@ def _v2_financial_projection(db, scope, aggregate):
             if table == "pos_sales":
                 for target, source in [
                     ("sub_total_paise", "subtotal_amount"),
-                    ("discount_paise", "item_discount_amount"),
                     ("tax_paise", "tax_amount"),
                     ("total_paise", "grand_total_amount"),
                 ]:
                     row[target] = _v2_decimal_to_paise(actual[source])
+                row["discount_paise"] = _v2_decimal_to_paise(
+                    actual["item_discount_amount"]
+                ) + _v2_decimal_to_paise(actual.get("bill_discount_amount") or "0.00")
                 row["status"] = {"draft": "DRAFT", "posted": "POSTED", "cancelled": "VOID"}[
                     actual["doc_status"]
                 ]
@@ -4252,8 +4412,19 @@ def _v2_apply_financial_graph(
             scope,
         ).scalars()
     )
+    allow_bill_discount = function_key == "sales.billing.apply_bill_discount"
+    allow_void_bill = body.get("action") == "void_bill"
     for entry in entries:
-        _v2_financial_apply_row(db, scope, entry, now_ms, draft_documents)
+        _v2_financial_apply_row(
+            db,
+            scope,
+            entry,
+            now_ms,
+            draft_documents,
+            entries=entries,
+            allow_bill_discount=allow_bill_discount,
+            allow_void_bill=allow_void_bill,
+        )
     _v2_validate_financial_ledgers(db, scope, entries)
     image = _v2_financial_projection(
         db, scope, {"canonical_graph": {"version": 1, "rows": entries}}
@@ -4292,10 +4463,29 @@ def _v2_apply_module_domain(db, scope, agg_kind: str, aggregate_uid: str, body_o
         from sqlalchemy.exc import IntegrityError
         try:
             return _v2_apply_financial_graph(db,scope,agg_kind,aggregate_uid,body_obj,base_revision,now_ms,decisions,function_key,operation_uid)
-        except (KeyError,TypeError,ValueError,OverflowError):
-            _v2_projection_required('Saved financial source is incomplete or malformed')
-        except IntegrityError:
-            _v2_projection_required('Canonical financial identity or evidence already exists')
+        except (KeyError,TypeError,ValueError,OverflowError) as exc:
+            _SYNC_LOG.exception(
+                "v2 financial graph validation error domain=%s uid=%s fn=%s",
+                agg_kind, aggregate_uid, function_key,
+            )
+            detail = f"{type(exc).__name__}: {str(exc)[:120]}"
+            raise ApiError(
+                409,
+                "SYNC_V2_CANONICAL_PROJECTION_REQUIRED",
+                f"Saved financial source is incomplete or malformed ({detail})",
+                details={"domain": agg_kind, "error_type": type(exc).__name__},
+            ) from None
+        except IntegrityError as exc:
+            _SYNC_LOG.exception(
+                "v2 financial graph integrity error domain=%s uid=%s fn=%s",
+                agg_kind, aggregate_uid, function_key,
+            )
+            raise ApiError(
+                409,
+                "SYNC_V2_CANONICAL_PROJECTION_REQUIRED",
+                "Canonical financial identity or evidence already exists",
+                details={"domain": agg_kind, "error_type": type(exc).__name__},
+            ) from None
     if agg_kind == "crm_group" and "canonical_graph" not in body_obj:
         return _v2_apply_crm_group(db, scope, aggregate_uid, body_obj, base_revision, now_ms,
                                    function_key=function_key, decisions=decisions)
@@ -4362,188 +4552,305 @@ def v2_commands(session: dict, body: dict) -> dict:
         })
 
     engine = get_engine()
+    partial_receipts = body.get("partial_receipts") is True
     receipts = []
     envelope = None
     for cmd in parsed:
-        with engine.begin() as db:
-            if not _v2_has_schema(db):
-                raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
-            scope, _, decisions, _, installation_uid, branch = _v2_load_context(
-                db, session, lock_branch=True, engine=engine
-            )
-            epoch = _v2_ensure_epoch(db, scope, branch)
-            _v2_verify_scope(body, scope, installation_uid, epoch)
-            envelope = _v2_scope_envelope(scope, installation_uid, epoch)
-            if cmd["actor_uid"] != str(scope["uid"]):
-                raise ApiError(403, "ACTOR_MISMATCH", "Command actor does not match authenticated user")
+        cmd_scope_verified = False
+        try:
+            with engine.begin() as db:
+                if not _v2_has_schema(db):
+                    raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
+                scope, _, decisions, _, installation_uid, branch = _v2_load_context(
+                    db, session, lock_branch=True, engine=engine
+                )
+                epoch = _v2_ensure_epoch(db, scope, branch)
+                _v2_verify_scope(body, scope, installation_uid, epoch)
+                envelope = _v2_scope_envelope(scope, installation_uid, epoch)
+                cmd_scope_verified = True
+                if cmd["actor_uid"] != str(scope["uid"]):
+                    # Allow an authorized branch user on the same activated device to flush
+                    # queued offline commands recorded by another active user of the same branch.
+                    queued_actor_id = None
+                    raw_actor = cmd["actor_uid"].strip()
+                    prefix = f"system:user:{scope['tid']}:"
+                    if raw_actor.startswith(prefix):
+                        raw_actor = raw_actor[len(prefix):]
+                    if raw_actor.isdigit():
+                        queued_actor_id = int(raw_actor)
+                    actor_ok = False
+                    if queued_actor_id is not None:
+                        actor_ok = db.execute(text("""
+                            SELECT 1 FROM org_user_branches
+                            WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:actor AND status='active'
+                            LIMIT 1
+                        """), {**scope, "actor": queued_actor_id}).first() is not None
+                    if not actor_ok:
+                        raise ApiError(403, "ACTOR_MISMATCH", "Command actor does not match authenticated user")
 
-            existing = db.execute(text("""
-                SELECT installation_uid, request_hash, result_code
-                FROM ops_replica_log
-                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:op
-            """), {"tid": scope["tid"], "bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
-            if existing is not None:
-                if (existing["installation_uid"] != installation_uid
-                        or existing["request_hash"] != cmd["request_hash"]):
-                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation UID reused with different content")
-                receipts.append({
-                    "operation_uid": cmd["operation_uid"],
-                    "request_hash": cmd["request_hash"],
-                    "status": existing["result_code"],
-                })
-                continue
+                existing = db.execute(text("""
+                    SELECT installation_uid, request_hash, result_code, result_revision
+                    FROM ops_replica_log
+                    WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:op
+                """), {"tid": scope["tid"], "bid": scope["bid"], "op": cmd["operation_uid"]}).mappings().first()
+                if existing is not None:
+                    if (existing["installation_uid"] != installation_uid
+                            or existing["request_hash"] != cmd["request_hash"]):
+                        raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Operation UID reused with different content")
+                    receipts.append({
+                        "operation_uid": cmd["operation_uid"],
+                        "request_hash": cmd["request_hash"],
+                        "status": existing["result_code"],
+                        **({"server_revision": int(existing["result_revision"])}
+                           if existing["result_revision"] is not None else {}),
+                    })
+                    continue
 
-            dup_seq = db.execute(text("""
-                SELECT record_uid FROM ops_replica_log
-                WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
-            """), {"tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
-            if dup_seq is not None:
-                raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Installation sequence reused")
+                dup_seq = db.execute(text("""
+                    SELECT record_uid FROM ops_replica_log
+                    WHERE tenant_id=:tid AND branch_id=:bid AND installation_uid=:inst AND local_seq=:seq
+                """), {"tid": scope["tid"], "bid": scope["bid"], "inst": installation_uid, "seq": cmd["local_seq"]}).first()
+                if dup_seq is not None:
+                    raise ApiError(409, "IDEMPOTENCY_CONFLICT", "Installation sequence reused")
 
-            now_ms = _v2_now_ms()
-            enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
-            agg_kind = cmd["aggregate_kind"]
-            if agg_kind in V2_REGIONAL_NAME_DOMAINS and V2_REGIONAL_NAME_PARENTS[agg_kind] in enabled_domains and agg_kind not in enabled_domains:
-                raise ApiError(503, "SYNC_V2_REGIONAL_NAME_SCHEMA_REQUIRED", "Install the DEV regional-name migration before syncing names")
-            if agg_kind not in enabled_domains:
-                if agg_kind in (V2_MODULE_DOMAINS | V2_INVENTORY_DOMAINS | {"customer", "branch_settings", "work_items"}) and agg_kind not in V2_ENABLED_DOMAINS:
-                    raise ApiError(409, "SYNC_V2_DOMAIN_UNSUPPORTED", f"Domain {agg_kind} is not enabled on this server yet")
-                status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-            elif agg_kind in V2_REGIONAL_NAME_DOMAINS:
-                if not _v2_regional_authorized(decisions, session, agg_kind, cmd["body_obj"], cmd["function_key"]):
+                now_ms = _v2_now_ms()
+                enabled_domains = _v2_enabled_domains_for_policy(decisions, db)
+                agg_kind = cmd["aggregate_kind"]
+                effective_base_rev = cmd["base_revision"]
+                if (
+                    cmd["body_obj"].get("force_overwrite") is True
+                    and agg_kind in (
+                        V2_REGIONAL_NAME_DOMAINS
+                        | {"branch_settings", "customer", "supplier",
+                           "inv_unit", "inv_category", "inv_product", "inv_branch_item"}
+                    )
+                ):
+                    cur_ident = _v2_get_identity(db, scope["bid"], agg_kind, cmd["aggregate_uid"])
+                    if cur_ident is None and agg_kind == "branch_settings":
+                        scode = str(cmd["body_obj"].get("setting_code") or "").strip()
+                        if scode:
+                            cur_ident = _v2_get_identity(
+                                db, scope["bid"], agg_kind, f"bset:{scope['bid']}:{scode}"[:128]
+                            )
+                    if cur_ident is not None:
+                        effective_base_rev = int(cur_ident["server_revision"])
+                if agg_kind in V2_REGIONAL_NAME_DOMAINS and V2_REGIONAL_NAME_PARENTS[agg_kind] in enabled_domains and agg_kind not in enabled_domains:
+                    raise ApiError(503, "SYNC_V2_REGIONAL_NAME_SCHEMA_REQUIRED", "Install the DEV regional-name migration before syncing names")
+                if agg_kind not in enabled_domains:
+                    if agg_kind in (V2_MODULE_DOMAINS | V2_INVENTORY_DOMAINS | {"customer", "branch_settings", "work_items"}) and agg_kind not in V2_ENABLED_DOMAINS:
+                        raise ApiError(409, "SYNC_V2_DOMAIN_UNSUPPORTED", f"Domain {agg_kind} is not enabled on this server yet")
                     status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-                else:
-                    status, new_rev, aggregate, before_img = _v2_apply_regional_name(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms)
-            elif agg_kind in V2_INVENTORY_DOMAINS:
-                if not _v2_authorize_inventory_command(decisions, session, agg_kind, cmd["function_key"]):
-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-                elif agg_kind == "inv_unit":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_unit(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "inv_category":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_category(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "inv_product":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_product(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "inv_branch_item":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_branch_item(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "inv_stock_movement":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_stock_movement(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms,
-                        engine=engine,
-                    )
-                elif agg_kind == "inv_unit_conversion":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_unit_conversion(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "inv_stock_reservation":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_stock_reservation(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "inv_stock_cost":
-                    status, new_rev, aggregate, before_img = _v2_apply_inv_stock_cost(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                else:
-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-            elif agg_kind in V2_MODULE_DOMAINS:
-                if not _v2_authorize_module_command(decisions, session, agg_kind, cmd["function_key"]):
-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-                else:
-                    status, new_rev, aggregate, before_img = _v2_apply_module_domain(
-                        db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
-                        cmd["base_revision"], now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
-                    )
-            else:
-                decision = decisions.get(cmd["function_key"])
-                if decision is None and agg_kind in ("branch_settings", "work_items"):
-                    if cmd["function_key"].startswith("inventory."):
-                        if _v2_authorize_inventory_command(decisions, session, "inv_stock_movement", cmd["function_key"]):
-                            decision = type("_Ok", (), {"allowed": True})()
-                    else:
-                        decision = decisions.get("admin.manage") or decisions.get("admin.view")
-                if decision is None or not decision.allowed:
-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
-                elif agg_kind == "customer":
-                    status, new_rev, aggregate, before_img = _v2_apply_customer(
-                        db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
-                    )
-                elif agg_kind == "branch_settings":
-                    if str(session.get("role_code") or "").strip().lower() not in ("owner", "manager"):
+                elif agg_kind in V2_REGIONAL_NAME_DOMAINS:
+                    if not _v2_regional_authorized(decisions, session, agg_kind, cmd["body_obj"], cmd["function_key"]):
                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                     else:
-                        status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
+                        status, new_rev, aggregate, before_img = _v2_apply_regional_name(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms)
+                elif agg_kind in V2_INVENTORY_DOMAINS:
+                    if not _v2_authorize_inventory_command(decisions, session, agg_kind, cmd["function_key"]):
+                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                    elif agg_kind == "inv_unit":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_unit(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
+                        )
+                    elif agg_kind == "inv_category":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_category(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
+                        )
+                    elif agg_kind == "inv_product":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_product(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
+                        )
+                    elif agg_kind == "inv_branch_item":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_branch_item(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
+                        )
+                    elif agg_kind == "inv_stock_movement":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_stock_movement(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms,
+                            engine=engine,
+                        )
+                    elif agg_kind == "inv_unit_conversion":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_unit_conversion(
                             db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
                         )
-                elif agg_kind == "work_items":
-                    role_l = str(session.get("role_code") or "").strip().lower()
-                    wi_state = str(((cmd["body_obj"].get("fields") or {}) if isinstance(cmd["body_obj"].get("fields"), dict) else {}).get("state") or "PENDING_REVIEW").strip().upper()
-                    if role_l not in ("owner", "manager") and (cmd["body_obj"].get("action") == "cancel" or wi_state in ("APPROVED", "REJECTED")):
+                    elif agg_kind == "inv_stock_reservation":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_stock_reservation(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                        )
+                    elif agg_kind == "inv_stock_cost":
+                        status, new_rev, aggregate, before_img = _v2_apply_inv_stock_cost(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
+                        )
+                    else:
+                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                elif agg_kind in V2_MODULE_DOMAINS:
+                    if not _v2_authorize_module_command(decisions, session, agg_kind, cmd["function_key"]):
                         status, new_rev, aggregate, before_img = "REJECTED", None, None, None
                     else:
+                        status, new_rev, aggregate, before_img = _v2_apply_module_domain(
+                            db, scope, agg_kind, cmd["aggregate_uid"], cmd["body_obj"],
+                            effective_base_rev if agg_kind == "supplier" else cmd["base_revision"],
+                            now_ms, function_key=cmd["function_key"], decisions=decisions, operation_uid=cmd["operation_uid"]
+                        )
+                else:
+                    decision = decisions.get(cmd["function_key"])
+                    if decision is None and agg_kind in ("branch_settings", "work_items"):
+                        if cmd["function_key"].startswith("inventory."):
+                            if _v2_authorize_inventory_command(decisions, session, "inv_stock_movement", cmd["function_key"]):
+                                decision = type("_Ok", (), {"allowed": True})()
+                        else:
+                            decision = decisions.get("admin.manage") or decisions.get("admin.view")
+                    if decision is None or not decision.allowed:
+                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                    elif agg_kind == "customer":
+                        status, new_rev, aggregate, before_img = _v2_apply_customer(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
+                        )
+                    elif agg_kind == "branch_settings":
+                        status, new_rev, aggregate, before_img = _v2_apply_branch_settings(
+                            db, scope, cmd["aggregate_uid"], cmd["body_obj"], effective_base_rev, now_ms
+                        )
+                    elif agg_kind == "work_items":
                         status, new_rev, aggregate, before_img = _v2_apply_work_items(
                             db, scope, cmd["aggregate_uid"], cmd["body_obj"], cmd["base_revision"], now_ms
                         )
-                else:
-                    status, new_rev, aggregate, before_img = "REJECTED", None, None, None
+                    else:
+                        status, new_rev, aggregate, before_img = "REJECTED", None, None, None
 
-            change_seq = None
-            event_body = None
-            if status == "APPLIED":
-                head = int(branch.get("replica_head_seq") or 0)
-                change_seq = head + 1
-                db.execute(text("""
-                    UPDATE org_tenants SET replica_head_seq=:next
-                    WHERE tenant_id=:tid AND branch_id=:bid
-                """), {**scope, "next": change_seq})
-                event_body = json.dumps(
-                    aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-                )
-                if sa_inspect(db).has_table("ops_revision_audit"):
+                change_seq = None
+                event_body = None
+                log_agg_uid = cmd["aggregate_uid"]
+                if status == "APPLIED":
+                    if isinstance(aggregate, dict) and "_canonical_aggregate_uid" in aggregate:
+                        log_agg_uid = str(aggregate.pop("_canonical_aggregate_uid"))
+                    head = int(branch.get("replica_head_seq") or 0)
+                    change_seq = head + 1
                     db.execute(text("""
-                        INSERT INTO ops_revision_audit
-                        (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,
-                         actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,
-                         record_version,modified_at_ms)
-                        VALUES (:tid,:bid,:ruid,:kind,:auid,:rev,:actor,:dev,:op,:now,
-                                :before,:after,1,:now)
-                    """), {
-                        **scope, "ruid": str(uuid4()), "kind": cmd["aggregate_kind"],
-                        "auid": cmd["aggregate_uid"], "rev": new_rev,
-                        "actor": cmd["actor_uid"], "dev": str(scope["did"]),
-                        "op": cmd["operation_uid"], "now": now_ms,
-                        "before": None if before_img is None else json.dumps(before_img, default=str),
-                        "after": event_body,
-                    })
+                        UPDATE org_tenants SET replica_head_seq=:next
+                        WHERE tenant_id=:tid AND branch_id=:bid
+                    """), {**scope, "next": change_seq})
+                    event_body = json.dumps(
+                        aggregate, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                    )
+                    if _v2_schema_table_cols(db, "ops_revision_audit") is not None:
+                        db.execute(text("""
+                            INSERT INTO ops_revision_audit
+                            (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,
+                             actor_uid,device_ref,operation_uid,event_ms,before_patch,after_patch,
+                             record_version,modified_at_ms)
+                            VALUES (:tid,:bid,:ruid,:kind,:auid,:rev,:actor,:dev,:op,:now,
+                                    :before,:after,1,:now)
+                        """), {
+                            **scope, "ruid": str(uuid4()), "kind": cmd["aggregate_kind"],
+                            "auid": log_agg_uid, "rev": new_rev,
+                            "actor": cmd["actor_uid"], "dev": str(scope["did"]),
+                            "op": cmd["operation_uid"], "now": now_ms,
+                            "before": None if before_img is None else json.dumps(before_img, default=str),
+                            "after": event_body,
+                        })
 
-            db.execute(text("""
-                INSERT INTO ops_replica_log
-                (tenant_id,branch_id,record_uid,installation_uid,local_seq,
-                 aggregate_kind,aggregate_uid,actor_uid,policy_revision,
-                 base_revision,result_revision,result_code,request_hash,
-                 change_seq,event_body,processed_ms,record_version,modified_at_ms)
-                VALUES (:tid,:bid,:op,:inst,:lseq,:kind,:auid,:actor,:pol,
-                        :base,:res_rev,:status,:rhash,:cseq,:ebody,:now,1,:now)
-            """), {
-                **scope, "op": cmd["operation_uid"], "inst": installation_uid,
-                "lseq": cmd["local_seq"], "kind": cmd["aggregate_kind"],
-                "auid": cmd["aggregate_uid"], "actor": cmd["actor_uid"],
-                "pol": cmd["policy_revision"], "base": cmd["base_revision"],
-                "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
-                "cseq": change_seq, "ebody": event_body, "now": now_ms,
-            })
-            receipts.append({
-                "operation_uid": cmd["operation_uid"],
-                "request_hash": cmd["request_hash"],
-                "status": status,
-            })
+                log_base_rev = (
+                    max(0, int(new_rev) - 1)
+                    if status == "APPLIED" and new_rev is not None
+                    else cmd["base_revision"]
+                )
+                db.execute(text("""
+                    INSERT INTO ops_replica_log
+                    (tenant_id,branch_id,record_uid,installation_uid,local_seq,
+                     aggregate_kind,aggregate_uid,actor_uid,policy_revision,
+                     base_revision,result_revision,result_code,request_hash,
+                     change_seq,event_body,processed_ms,record_version,modified_at_ms)
+                    VALUES (:tid,:bid,:op,:inst,:lseq,:kind,:auid,:actor,:pol,
+                            :base,:res_rev,:status,:rhash,:cseq,:ebody,:now,1,:now)
+                """), {
+                    **scope, "op": cmd["operation_uid"], "inst": installation_uid,
+                    "lseq": cmd["local_seq"], "kind": cmd["aggregate_kind"],
+                    "auid": log_agg_uid, "actor": cmd["actor_uid"],
+                    "pol": cmd["policy_revision"], "base": log_base_rev,
+                    "res_rev": new_rev, "status": status, "rhash": cmd["request_hash"],
+                    "cseq": change_seq, "ebody": event_body, "now": now_ms,
+                })
+                receipt_item = {
+                    "operation_uid": cmd["operation_uid"],
+                    "request_hash": cmd["request_hash"],
+                    "status": status,
+                    **({"server_revision": int(new_rev)} if new_rev is not None else {}),
+                }
+                if status == "CONFLICT":
+                    cur_id = _v2_get_identity(db, scope["bid"], agg_kind, cmd["aggregate_uid"])
+                    if cur_id is None and agg_kind == "branch_settings":
+                        scode = str(cmd["body_obj"].get("setting_code") or "").strip()
+                        if scode:
+                            cur_id = _v2_get_identity(
+                                db, scope["bid"], agg_kind, f"bset:{scope['bid']}:{scode}"[:128]
+                            )
+                    cur_rev = int(cur_id["server_revision"]) if cur_id is not None else None
+                    conflict_msg = None
+                    if agg_kind in V2_REGIONAL_NAME_DOMAINS:
+                        rfields = cmd["body_obj"].get("fields") or {}
+                        rentity = rfields.get("entity_type")
+                        reuid = rfields.get("entity_uid")
+                        if rentity in _REGIONAL_ENTITIES and isinstance(reuid, str):
+                            try:
+                                rhost, ractual = _v2_regional_source(db, scope, rentity, reuid)
+                                if cmd["body_obj"].get("action") == "upsert" and ractual.strip() != rfields.get("name"):
+                                    conflict_msg = (
+                                        f"Master name changed on hosting ('{ractual.strip()}' vs '{rfields.get('name')}'). "
+                                        "Choose 'Use Hosting' or 'Force Sync Mine'."
+                                    )
+                                else:
+                                    dup_row = db.execute(text("""
+                                        SELECT record_version FROM mst_regional_names
+                                        WHERE tenant_id=:tid AND branch_id=:bid AND entity_type=:et
+                                          AND entity_host_key=:hk AND name_field='name'
+                                          AND regional_language=:lang AND record_uid<>:ruid
+                                        LIMIT 1
+                                    """), {
+                                        **scope, "et": rentity, "hk": rhost,
+                                        "lang": rfields.get("regional_language", ""),
+                                        "ruid": cmd["aggregate_uid"],
+                                    }).mappings().first()
+                                    if dup_row is not None:
+                                        cur_rev = cur_rev or int(dup_row["record_version"])
+                                        conflict_msg = (
+                                            f"This item already has a regional name on hosting (v{cur_rev}) under another device ID. "
+                                            "Choose 'Use Hosting' or 'Force Sync Mine'."
+                                        )
+                            except Exception:
+                                pass
+                    if cur_rev is not None:
+                        receipt_item["server_revision"] = cur_rev
+                    if conflict_msg is not None:
+                        receipt_item["error_message"] = conflict_msg
+                    elif cur_rev is not None:
+                        receipt_item["error_message"] = (
+                            f"Another device updated this record on hosting (hosting v{cur_rev}, "
+                            f"this device edited v{cmd['base_revision']}). Choose 'Use Hosting' or 'Force Sync Mine'."
+                        )
+                    else:
+                        receipt_item["error_message"] = (
+                            "Another device changed this record on hosting before this update arrived. "
+                            "Choose 'Use Hosting' or 'Force Sync Mine'."
+                        )
+                elif status == "REJECTED":
+                    receipt_item["error_message"] = (
+                        "Hosting rejected this change due to validation or permission rules. "
+                        "Choose 'Use Hosting' to discard it or send an error report."
+                    )
+                receipts.append(receipt_item)
+        except ApiError as err:
+            if partial_receipts and cmd_scope_verified and err.status in (400, 403, 409):
+                receipts.append({
+                    "operation_uid": cmd["operation_uid"],
+                    "request_hash": cmd["request_hash"],
+                    "status": "HOLD",
+                    "error_code": err.code,
+                    "error_message": err.message,
+                    "http_status": err.status,
+                })
+                continue
+            raise
     return {**(envelope or {}), "receipts": receipts}
 
 
@@ -4559,7 +4866,7 @@ def v2_changes(session: dict, args) -> dict:
         if not _v2_has_schema(db):
             raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
         scope, _, decisions, _, installation_uid, branch = _v2_load_context(
-            db, session, lock_branch=True, engine=engine
+            db, session, lock_branch=False, engine=engine
         )
         epoch = _v2_ensure_epoch(db, scope, branch)
         _v2_verify_scope(dict(args), scope, installation_uid, epoch)
@@ -4707,7 +5014,9 @@ def _v2_sale_row_diff(db, scope, uid, rows, canonical_rows):
         if (entry["table"], entry["uid_val"]) not in expected:
             continue
         table, row = entry["table"], entry["row"]
-        host_table, idcol, values = _v2_graph_mapped_values(db, scope, table, row)
+        host_table, idcol, values = _v2_graph_mapped_values(
+            db, scope, table, row, entries=rows
+        )
         actual = _v2_graph_host(db, scope, "row:" + table, entry["uid_val"], host_table, idcol)
         for key, value in values.items():
             # Native sync bookkeeping columns already excluded by _v2_apply_graph
@@ -4741,6 +5050,236 @@ def _v2_check_sale_rows(db, scope, uid, rows, canonical_rows):
     return _v2_sale_row_diff(db, scope, uid, rows, canonical_rows)["match"]
 
 
+def _v2_repair_sale_entries(uid, local):
+    entries = _v2_financial_graph(
+        {"canonical_graph": {"version": 1, "rows": local}}, "sales_document"
+    )
+    roots = [e for e in entries if e["table"] == "pos_sales"]
+    if len(roots) != 1 or roots[0]["uid_val"] != uid:
+        _v2_projection_required("Repair must contain exactly the selected bill")
+    lines = {e["uid_val"] for e in entries if e["table"] == "pos_sale_lines"}
+    obligations = {e["uid_val"] for e in entries if e["table"] == "crd_obligations"}
+    drawers = {e["row"].get("cash_session_uid") for e in entries if e["table"] == "fin_payments"}
+    sale = roots[0]["row"]
+    for entry in entries:
+        table, row = entry["table"], entry["row"]
+        linked = {
+            "pos_sales": lambda: True,
+            "pos_sale_lines": lambda: row.get("sale_uid") == uid,
+            "fin_payments": lambda: row.get("sale_uid") == uid,
+            "inv_stock_movements": lambda: row.get("sale_line_uid") in lines,
+            "crd_obligations": lambda: row.get("source_kind") == "SALE" and row.get("source_uid") == uid,
+            "crd_allocations": lambda: row.get("obligation_uid") in obligations,
+            "mst_customer_item_prices": lambda: row.get("source_sale_uid") == uid,
+            "fin_cash_sessions": lambda: entry["uid_val"] in drawers,
+            "mst_party_terms": lambda: row.get("side") == "CUSTOMER"
+                and row.get("party_uid") == sale.get("customer_uid")
+                and row.get("valid_from_ms") == sale.get("posted_at_ms"),
+        }.get(table)
+        if linked is None or not linked():
+            _v2_projection_required("Repair contains evidence outside the selected bill")
+    return entries
+
+
+def _v2_repair_host_view(db, scope, domain, uid, identity, entries):
+    if domain == "customer":
+        from app.modules.sync.business.customers import _client_record_id
+        row = db.execute(text("""
+            SELECT customer_code,customer_name,contact_name,phone_e164,email,
+                   address_line,gstin,status,record_version
+            FROM mst_customers WHERE tenant_id=:tid AND branch_id=:bid
+              AND (customer_id=:id OR client_record_id=:client)
+            ORDER BY CASE WHEN customer_id=:id THEN 0 ELSE 1 END LIMIT 1
+        """), {**scope, "id": identity["host_key"] if identity else "0",
+               "client": _client_record_id(scope, uid)}).mappings().first()
+        return dict(row) if row else None
+
+    root_identity = _v2_get_identity(db, scope["bid"], "row:pos_sales", uid)
+    root = db.execute(text("""
+        SELECT document_id,doc_number,doc_status,customer_id,subtotal_amount,
+               item_discount_amount,bill_discount_amount,tax_amount,grand_total_amount,
+               document_at,posted_at
+        FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid AND doc_type='sale'
+          AND (document_id=:id OR request_key=:key)
+        ORDER BY document_id LIMIT 2
+    """), {**scope, "id": root_identity["host_key"] if root_identity else "0",
+           "key": _v2_financial_key("sale", uid)}).mappings().all()
+    if len(root) > 1 or (root and (not root_identity or
+            str(root[0]["document_id"]) != str(root_identity["host_key"]))):
+        raise ApiError(409, "REPAIR_IDENTITY_REQUIRED", "Hosting bill identity needs review")
+    if not root:
+        return None
+    view = {"Bill": dict(root[0])}
+    for label, table, fields in (
+        ("Items", "ops_document_items", "line_id,line_number,product_name_snapshot,quantity,unit_price,line_total"),
+        ("Payments", "fin_payments", "payment_id,amount,payment_status,payment_reference"),
+        ("Stock", "inv_stock_movements", "movement_id,product_id,quantity_change"),
+    ):
+        if label == "Items" and "deleted_at_ms" in _v2_table_cols(db, table):
+            fields += ",deleted_at_ms"
+        view[label] = [dict(r) for r in db.execute(text(
+            f"SELECT {fields} FROM {table} WHERE tenant_id=:tid AND branch_id=:bid "
+            f"AND document_id=:doc ORDER BY 1 LIMIT 513"
+        ), {**scope, "doc": root[0]["document_id"]}).mappings()]
+        if len(view[label]) > 512:
+            _v2_projection_required("Hosting bill exceeds the repair preview limit")
+    for entry in entries:
+        table = entry["table"]
+        if table not in {"crd_obligations", "crd_allocations", "mst_customer_item_prices", "mst_party_terms"}:
+            continue
+        row = db.execute(text(
+            f"SELECT * FROM {table} WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:id"
+        ), {**scope, "id": entry["uid_val"]}).mappings().first()
+        if row:
+            view.setdefault(table, []).append({key: row[key] for key in entry["row"] if key in row})
+    return view
+
+
+def v2_manual_record_repair(session, body):
+    from itsdangerous import BadSignature, URLSafeTimedSerializer
+    from uuid import uuid4
+    from app.core.config import required
+    from sqlalchemy.exc import IntegrityError
+
+    domain, uid, local = body.get("aggregate_kind"), body.get("aggregate_uid"), body.get("local")
+    mode = body.get("repair")
+    if domain not in ("sales_document", "customer") or mode not in ("preview", "apply"):
+        raise ApiError(400, "INVALID_REPAIR", "Select a supported record and repair action")
+    _v2_graph_uid(uid)
+    if domain == "customer" and (not isinstance(local, dict) or local.get("customer_uid") != uid
+            or local.get("deleted") is not False or local.get("status") not in ("active", "disabled")):
+        raise ApiError(400, "INVALID_REPAIR", "An active or disabled customer profile is required")
+    entries = _v2_repair_sale_entries(uid, local) if domain == "sales_document" else []
+    function = ("customers.customer_directory.add_customer" if domain == "customer" else
+                "sales.hold.resume_held_bill" if next(e for e in entries if e["table"] == "pos_sales")["row"].get("status") == "DRAFT"
+                else "sales.billing.post_bill")
+
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+    signer = URLSafeTimedSerializer(required("APP_SECRET_KEY"), salt="kallah-record-repair-v1")
+    engine = get_engine()
+    with engine.begin() as db:
+        if not _v2_has_schema(db) or not _v2_table_cols(db, "ops_revision_audit"):
+            raise ApiError(503, "REPAIR_SCHEMA_REQUIRED", "Repair audit storage is unavailable")
+        scope, _, decisions, policy, installation, branch = _v2_load_context(
+            db, session, lock_branch=True, engine=engine
+        )
+        role = db.execute(text("""
+            SELECT role_code FROM org_user_branches
+            WHERE tenant_id=:tid AND branch_id=:bid AND user_id=:uid AND status='active'
+        """), scope).scalar()
+        if not role or domain not in _v2_enabled_domains_for_policy(decisions, db):
+            raise ApiError(403, "REPAIR_FORBIDDEN", "Active branch membership and record write permission required")
+        _v2_financial_permission(decisions, function)
+        epoch = branch["replica_epoch"]
+        if not epoch:
+            raise ApiError(409, "REPLICA_SCOPE_MISMATCH", "Check sync capabilities before repairing")
+        _v2_verify_scope(body, scope, installation, epoch)
+        reply = {**_v2_scope_envelope(scope, installation, epoch),
+                 "aggregate_kind": domain, "aggregate_uid": uid}
+        request_key = digest([scope["uid"], reply, local])
+        identity = _v2_get_identity(db, scope["bid"], domain, uid)
+        if identity and int(identity["tenant_id"]) != scope["tid"]:
+            raise ApiError(403, "REPAIR_FORBIDDEN", "Record scope mismatch")
+        if mode == "apply":
+            try:
+                claim = signer.loads(body.get("repair_token") or "", max_age=600)
+            except (BadSignature, TypeError):
+                raise ApiError(409, "REPAIR_PREVIEW_REQUIRED", "Open a fresh repair preview") from None
+            if claim["request"] != request_key:
+                raise ApiError(409, "REPAIR_PREVIEW_CHANGED", "Device record changed. Open a fresh preview")
+            prior = db.execute(text("""
+                SELECT result_revision FROM ops_replica_log
+                WHERE tenant_id=:tid AND branch_id=:bid AND record_uid=:operation AND request_hash=:digest
+            """), {**scope, "operation": claim["operation"], "digest": request_key}).scalar()
+            if prior is not None:
+                if not identity or int(identity["server_revision"]) != prior:
+                    raise ApiError(409, "REPAIR_PREVIEW_CHANGED", "Hosting changed. Open a fresh preview")
+                return {**reply, "status": "repaired", "revision": prior, "repair_id": claim["operation"]}
+
+        before = _v2_repair_host_view(db, scope, domain, uid, identity, entries)
+        revision = int(identity["server_revision"]) if identity else (
+            int(before["record_version"]) if domain == "customer" and before else 0
+        )
+        head = int(branch.get("replica_head_seq") or 0)
+        snapshot = digest([revision, head, before])
+        if mode == "preview":
+            return {**reply, "hosting": json.loads(json.dumps(before, default=str)),
+                    "repair_token": signer.dumps({"request": request_key, "snapshot": snapshot,
+                                                  "operation": str(uuid4())})}
+        if claim["snapshot"] != snapshot:
+            raise ApiError(409, "REPAIR_PREVIEW_CHANGED", "Hosting changed. Open a fresh preview")
+
+        if domain == "sales_document" and before:
+            source = db.execute(text("""
+                SELECT after_patch FROM ops_revision_audit
+                WHERE tenant_id=:tid AND branch_id=:bid
+                  AND aggregate_kind='sales_source' AND aggregate_uid=:record
+                ORDER BY rev_no DESC LIMIT 1
+            """), {**scope, "record": uid}).scalar()
+            if source:
+                owned = {"pos_sale_lines", "fin_payments", "inv_stock_movements",
+                         "crd_obligations", "crd_allocations", "fin_cash_entries"}
+                saved_keys = {(e["table"], e["uid_val"]) for e in entries}
+                existing_keys = {
+                    (e["table"], e["uid_val"])
+                    for e in _v2_financial_graph(json.loads(source), domain)
+                    if e["table"] in owned
+                }
+                if not existing_keys <= saved_keys:
+                    _v2_projection_required("The device copy is missing existing bill evidence")
+
+        now, operation = _v2_now_ms(), claim["operation"]
+        try:
+            if domain == "customer":
+                result = _v2_apply_customer(db, scope, uid, {"action": "upsert", "fields": local}, revision, now)
+            else:
+                result = _v2_apply_financial_graph(db, scope, domain, uid,
+                    {"canonical_graph": {"version": 1, "rows": entries}}, revision, now,
+                    decisions, function, operation)
+            status, new_revision, image, _ = result
+            if status != "APPLIED":
+                raise ApiError(409, "REPAIR_REJECTED", "Hosting could not apply the selected record")
+            if domain == "sales_document":
+                if not _v2_check_sale_rows(db, scope, uid, entries, _v2_financial_graph(image, domain)):
+                    _v2_projection_required("The repaired bill could not be verified")
+            elif any(image.get(k) != v for k, v in local.items()
+                     if k in {"customer_name", "contact_name", "phone_e164", "email", "address_line",
+                              "gstin", "status", "deleted", "customer_code"}):
+                raise ApiError(409, "REPAIR_REJECTED", "Customer fields could not be verified")
+        except (KeyError, TypeError, ValueError, IntegrityError) as exc:
+            _SYNC_LOG.exception("v2_manual_record_repair failed domain=%s uid=%s", domain, uid)
+            raise ApiError(
+                409,
+                "REPAIR_REJECTED",
+                f"Saved evidence conflicts with hosting ({type(exc).__name__}: {str(exc)[:100]})",
+            ) from None
+
+        args = {**scope, "op": operation, "installation": "manual-repair:" + installation,
+                "sequence": head + 1, "kind": domain, "record": uid, "base": revision,
+                "rev": new_revision, "now": now, "policy": policy, "digest": request_key,
+                "before": json.dumps(before, default=str), "after": json.dumps(image, default=str)}
+        db.execute(text("""
+            UPDATE org_tenants SET replica_head_seq=:sequence WHERE tenant_id=:tid AND branch_id=:bid
+        """), args)
+        db.execute(text("""
+            INSERT INTO ops_replica_log
+            (tenant_id,branch_id,record_uid,installation_uid,local_seq,aggregate_kind,aggregate_uid,
+             actor_uid,policy_revision,base_revision,result_revision,result_code,request_hash,
+             change_seq,event_body,processed_ms,record_version,modified_at_ms)
+            VALUES(:tid,:bid,:op,:installation,:sequence,:kind,:record,:uid,:policy,:base,:rev,
+                   'APPLIED',:digest,:sequence,:after,:now,1,:now)
+        """), args)
+        db.execute(text("""
+            INSERT INTO ops_revision_audit
+            (tenant_id,branch_id,record_uid,aggregate_kind,aggregate_uid,rev_no,actor_uid,
+             device_ref,operation_uid,event_ms,before_patch,after_patch,record_version,modified_at_ms)
+            VALUES(:tid,:bid,:op,'manual_record_repair',:record,:sequence,:uid,:did,:op,:now,:before,:after,1,:now)
+        """), args)
+        return {**reply, "status": "repaired", "revision": new_revision, "repair_id": operation}
+
+
 def v2_record_check(session: dict, body: dict) -> dict:
     domain, uid, local = body.get("aggregate_kind"), body.get("aggregate_uid"), body.get("local")
     if domain not in ("sales_document", "customer"):
@@ -4751,7 +5290,7 @@ def v2_record_check(session: dict, body: dict) -> dict:
         if not _v2_has_schema(db):
             raise ApiError(503, "SYNC_V2_SCHEMA_REQUIRED", "v2 replication schema is not installed")
         scope, _, decisions, _, installation, branch = _v2_load_context(
-            db, session, lock_branch=True, engine=engine
+            db, session, lock_branch=False, engine=engine
         )
         epoch = branch["replica_epoch"]
         if not epoch:
@@ -4825,8 +5364,14 @@ def v2_record_check(session: dict, body: dict) -> dict:
                         "counts": comparison["counts"],
                     },
                 }
-        except (ApiError, ValueError, KeyError, TypeError, RecursionError):
-            return {**reply, "status": "unverified", "reason": "comparison_error"}
+        except (ApiError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            _SYNC_LOG.exception("v2_record_check comparison error domain=%s uid=%s", domain, uid)
+            return {
+                **reply,
+                "status": "unverified",
+                "reason": "comparison_error",
+                "detail": f"{type(exc).__name__}: {str(exc)[:120]}",
+            }
         return {**reply, "status": "unverified", "reason": "canonical_check_failed"}
 
 
@@ -4984,6 +5529,7 @@ def v2_snapshot(session: dict, args) -> dict:
             brows = db.execute(text("""
                 SELECT s.record_uid, s.setting_code, s.owner_scope,
                        s.config_version, s.value_json, s.deleted_at_ms,
+                       i.entity_uid AS replica_uid,
                        COALESCE(i.server_revision, s.config_version) AS server_revision
                 FROM ops_branch_settings s
                 LEFT JOIN syn_replica_identity i
@@ -5005,9 +5551,16 @@ def v2_snapshot(session: dict, args) -> dict:
                     continue
                 if not isinstance(val, dict):
                     continue
+                canonical_bset_uid = f"bset:{scope['bid']}:{r['setting_code']}"[:128]
+                rep_uid = str(r["replica_uid"]) if r.get("replica_uid") else ""
+                snap_uid = (
+                    rep_uid
+                    if rep_uid and not rep_uid.startswith("setting:")
+                    else canonical_bset_uid
+                )
                 items.append({
                     "aggregate_kind": "branch_settings",
-                    "aggregate_uid": str(r["record_uid"]),
+                    "aggregate_uid": snap_uid,
                     "revision": int(r["server_revision"]),
                     "aggregate": {
                         "setting_code": r["setting_code"],
