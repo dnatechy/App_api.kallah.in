@@ -1478,7 +1478,8 @@ def _v2_apply_inv_unit(db, scope, aggregate_uid, body_obj, base_revision, now_ms
         db, scope, "inv_unit", aggregate_uid, identity, uid_int,
         f"host:unit:{uid_int}", 1,
     )
-    if base_revision != known_rev:
+    force_overwrite = body_obj.get("force_overwrite") is True
+    if base_revision != known_rev and not force_overwrite:
         return "CONFLICT", None, None, None
 
     status_str = "active" if is_active == 1 else "inactive"
@@ -1578,7 +1579,8 @@ def _v2_apply_inv_category(db, scope, aggregate_uid, body_obj, base_revision, no
         db, scope, "inv_category", aggregate_uid, identity, cid,
         f"host:cat:{cid}", 1,
     )
-    if base_revision != known_rev:
+    force_overwrite = body_obj.get("force_overwrite") is True
+    if base_revision != known_rev and not force_overwrite:
         return "CONFLICT", None, None, None
 
     parent_id = None
@@ -1733,7 +1735,8 @@ def _v2_apply_inv_product(db, scope, aggregate_uid, body_obj, base_revision, now
         db, scope, "inv_product", aggregate_uid, identity, pid,
         f"host:item:{pid}", 1,
     )
-    if base_revision != known_rev:
+    force_overwrite = body_obj.get("force_overwrite") is True
+    if base_revision != known_rev and not force_overwrite:
         return "CONFLICT", None, None, None
 
     if barcode is not None:
@@ -1826,7 +1829,8 @@ def _v2_apply_inv_branch_item(db, scope, aggregate_uid, body_obj, base_revision,
         host_key if existing is not None else None, f"host:bi:{host_key}",
         int(existing["record_version"] or 1) if existing is not None else 0,
     )
-    if base_revision != known_rev:
+    force_overwrite = body_obj.get("force_overwrite") is True
+    if base_revision != known_rev and not force_overwrite:
         return "CONFLICT", None, None, None
     before_img = dict(existing) if existing is not None else None
     sell_str = _v2_paise_to_decimal_str(sell_paise)
@@ -2517,7 +2521,8 @@ def _v2_apply_supplier(db, scope, uid, body, base_revision, now_ms, *, function_
         _v2_projection_required("Receipt revision is ahead of its canonical source")
     known = max(int(identity["server_revision"]) if identity else 0,
                 int(before["record_version"]) if before else 0)
-    if base_revision != known:
+    force_overwrite = body.get("force_overwrite") is True
+    if base_revision != known and not force_overwrite:
         return "CONFLICT", None, None, None
     if function_key is not None:
         expected = "supplier.archive" if action == "archive" else (
