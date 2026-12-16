@@ -4071,7 +4071,7 @@ def _v2_financial_apply_row(
         elif table == "pos_sales" and allow_void_bill and previous["doc_status"] == "posted":
             immutable -= {"doc_status"}
         elif table == "fin_payments" and (allow_bill_discount or allow_void_bill or allow_edit_posted_bill):
-            immutable -= {"amount", "payment_status"}
+            immutable -= {"amount", "payment_status", "payment_method"}
         elif table == "crd_obligations" and (allow_bill_discount or allow_edit_posted_bill):
             immutable -= {"principal_paise", "party_uid", "state"}
         elif table == "crd_obligations" and allow_void_bill:
@@ -4141,6 +4141,7 @@ def _v2_financial_apply_row(
             table == "fin_payments"
             and not allow_bill_discount
             and not allow_void_bill
+            and not allow_edit_posted_bill
             and previous["payment_status"] != "pending"
             and values["payment_status"] != previous["payment_status"]
         ):
