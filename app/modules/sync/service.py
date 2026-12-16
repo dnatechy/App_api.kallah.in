@@ -4210,7 +4210,7 @@ def _v2_financial_apply_row(
         ) and table != "pos_sale_lines":
             _v2_projection_required("Missing tombstoned financial source")
         if table == "pos_sale_lines":
-            if values["document_id"] not in draft_documents:
+            if values["document_id"] not in draft_documents and not allow_edit_posted_bill:
                 _v2_projection_required("Cannot append lines to a posted invoice")
         if table == "fin_cash_sessions":
             if db.execute(
