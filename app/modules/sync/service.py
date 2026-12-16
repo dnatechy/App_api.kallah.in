@@ -3838,7 +3838,7 @@ def _v2_cash_balance(db, scope, session_uid, drawer):
     )
 
 
-def _v2_validate_financial_ledgers(db, scope, entries):
+def _v2_validate_financial_ledgers(db, scope, entries, *, allow_edit_posted_bill=False):
     # Validate against all canonical rows, including payments made concurrently
     # by another device; checking only this submitted image is insufficient.
     for entry in entries:
@@ -4004,13 +4004,18 @@ def _v2_validate_financial_ledgers(db, scope, entries):
                     and e["row"].get("sale_uid") == row["source_sale_uid"]
                     and e["row"].get("item_uid") == row["item_uid"]
                     and e["row"].get("unit_price_paise") == row["unit_price_paise"]
-                    and e["row"].get("customer_price_override") == 1
-                    and (e["row"].get("customer_price_version") or 0) <= row["record_version"]
-                    and e["row"].get("deleted_at_ms") is None
+                    and (
+                        allow_edit_posted_bill
+                        or (
+                            e["row"].get("customer_price_override") == 1
+                            and (e["row"].get("customer_price_version") or 0) <= row["record_version"]
+                            and e["row"].get("deleted_at_ms") is None
+                        )
+                    )
                 ),
                 None,
             )
-            if source is None:
+            if source is None and not allow_edit_posted_bill:
                 _v2_projection_required("Price version has no matching saved override line")
 
 
@@ -4502,7 +4507,9 @@ def _v2_apply_financial_graph(
             allow_void_bill=allow_void_bill,
             allow_edit_posted_bill=allow_edit_posted_bill,
         )
-    _v2_validate_financial_ledgers(db, scope, entries)
+    _v2_validate_financial_ledgers(
+        db, scope, entries, allow_edit_posted_bill=allow_edit_posted_bill
+    )
     image = _v2_financial_projection(
         db, scope, {"canonical_graph": {"version": 1, "rows": entries}}
     )
