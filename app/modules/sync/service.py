@@ -5911,19 +5911,44 @@ def v2_snapshot(session: dict, args) -> dict:
                     items.extend(group_items)
                     canonical_uids = {item["aggregate_uid"] for item in group_items}
                 mrows = db.execute(text("""
-                    SELECT i.entity_uid, i.server_revision,
-                           (SELECT l.event_body FROM ops_replica_log l
-                             WHERE l.tenant_id=i.tenant_id AND l.branch_id=i.branch_id
-                               AND l.aggregate_kind=i.entity_kind
-                               AND l.aggregate_uid=i.entity_uid
-                               AND l.result_code='APPLIED'
-                             ORDER BY l.change_seq DESC LIMIT 1) AS event_body
+                    SELECT i.entity_uid, i.server_revision, latest_log.event_body
                     FROM syn_replica_identity i
+                    LEFT JOIN (
+                        SELECT l1.aggregate_uid, l1.event_body
+                        FROM ops_replica_log l1
+                        INNER JOIN (
+                            SELECT aggregate_uid, MAX(change_seq) AS max_seq
+                            FROM ops_replica_log
+                            WHERE tenant_id=:tid AND branch_id=:bid
+                              AND aggregate_kind=:kind AND result_code='APPLIED'
+                            GROUP BY aggregate_uid
+                        ) lmax ON lmax.aggregate_uid=l1.aggregate_uid AND lmax.max_seq=l1.change_seq
+                        WHERE l1.tenant_id=:tid AND l1.branch_id=:bid
+                          AND l1.aggregate_kind=:kind AND l1.result_code='APPLIED'
+                    ) latest_log ON latest_log.aggregate_uid=i.entity_uid
                     WHERE i.tenant_id=:tid AND i.branch_id=:bid AND i.entity_kind=:kind
                     ORDER BY i.modified_at_ms ASC LIMIT :lim
                 """), {**scope, "kind": mdom, "lim": V2_MAX_SNAPSHOT_ITEMS + 1}).mappings().all()
                 if len(mrows) > V2_MAX_SNAPSHOT_ITEMS:
                     raise ApiError(413, "SNAPSHOT_TOO_LARGE", f"{mdom} snapshot exceeds bounded item limit")
+                sales_source_map = {}
+                if mdom == "sales_document":
+                    srows = db.execute(text("""
+                        SELECT a.aggregate_uid, a.after_patch
+                        FROM ops_revision_audit a
+                        INNER JOIN (
+                            SELECT aggregate_uid, MAX(rev_no) AS max_rev
+                            FROM ops_revision_audit
+                            WHERE tenant_id=:tid AND branch_id=:bid AND aggregate_kind='sales_source'
+                            GROUP BY aggregate_uid
+                        ) latest ON latest.aggregate_uid=a.aggregate_uid AND latest.max_rev=a.rev_no
+                        WHERE a.tenant_id=:tid AND a.branch_id=:bid AND a.aggregate_kind='sales_source'
+                    """), scope).mappings().all()
+                    sales_source_map = {
+                        str(sr["aggregate_uid"]): sr["after_patch"]
+                        for sr in srows
+                        if sr["after_patch"]
+                    }
                 for r in mrows:
                     if str(r["entity_uid"]) in canonical_uids:
                         continue
@@ -5950,14 +5975,21 @@ def v2_snapshot(session: dict, args) -> dict:
                         })
                         continue
                     if isinstance(agg_obj, dict):
-                        if mdom=='sales_document':
-                            sale_uid=next((e.get('uid_val') for e in agg_obj.get('canonical_graph',{}).get('rows',[]) if e.get('table')=='pos_sales'),None)
-                            if sale_uid and sale_uid!=str(r['entity_uid']): continue
-                            source=db.execute(text("SELECT after_patch FROM ops_revision_audit WHERE tenant_id=:tid AND branch_id=:bid AND aggregate_kind='sales_source' AND aggregate_uid=:sale ORDER BY rev_no DESC LIMIT 1"),{**scope,'sale':sale_uid}).scalar()
-                            if source: agg_obj=json.loads(source)
+                        if mdom == "sales_document":
+                            sale_uid = next(
+                                (e.get("uid_val") for e in agg_obj.get("canonical_graph", {}).get("rows", []) if e.get("table") == "pos_sales"),
+                                None,
+                            )
+                            if sale_uid and sale_uid != str(r["entity_uid"]):
+                                continue
+                            source = sales_source_map.get(str(sale_uid)) if sale_uid else None
+                            if source:
+                                agg_obj = json.loads(source)
                         if mdom in _V2_FINANCIAL_DOMAINS:
-                            try: agg_obj = _v2_financial_projection(db,scope,agg_obj)
-                            except (ApiError,KeyError,ValueError): agg_obj = {'unavailable':'canonical_financial_source_missing'}
+                            try:
+                                agg_obj = _v2_financial_projection(db, scope, agg_obj)
+                            except (ApiError, KeyError, ValueError):
+                                agg_obj = {"unavailable": "canonical_financial_source_missing"}
                         items.append({
                             "aggregate_kind": mdom,
                             "aggregate_uid": str(r["entity_uid"]),
