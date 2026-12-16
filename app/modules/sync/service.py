@@ -4015,7 +4015,7 @@ def _v2_validate_financial_ledgers(db, scope, entries):
 
 
 def _v2_financial_apply_row(
-    db, scope, entry, now_ms, draft_documents, *, entries=None, allow_bill_discount=False, allow_void_bill=False
+    db, scope, entry, now_ms, draft_documents, *, entries=None, allow_bill_discount=False, allow_void_bill=False, allow_edit_posted_bill=False
 ):
     table = entry["table"]
     row = entry["row"]
@@ -4053,12 +4053,22 @@ def _v2_financial_apply_row(
             immutable = {"doc_number", "request_key", "client_created_ms"}
         elif table == "pos_sales" and allow_bill_discount and previous["doc_status"] == "posted":
             immutable -= {"bill_discount_amount", "grand_total_amount"}
+        elif table == "pos_sales" and allow_edit_posted_bill and previous["doc_status"] == "posted":
+            immutable -= {
+                "customer_id",
+                "subtotal_amount",
+                "item_discount_amount",
+                "bill_discount_amount",
+                "tax_amount",
+                "grand_total_amount",
+                "posted_at",
+            }
         elif table == "pos_sales" and allow_void_bill and previous["doc_status"] == "posted":
             immutable -= {"doc_status"}
-        elif table == "fin_payments" and (allow_bill_discount or allow_void_bill):
+        elif table == "fin_payments" and (allow_bill_discount or allow_void_bill or allow_edit_posted_bill):
             immutable -= {"amount", "payment_status"}
-        elif table == "crd_obligations" and allow_bill_discount:
-            immutable -= {"principal_paise"}
+        elif table == "crd_obligations" and (allow_bill_discount or allow_edit_posted_bill):
+            immutable -= {"principal_paise", "party_uid", "state"}
         elif table == "crd_obligations" and allow_void_bill:
             immutable -= {"state"}
         if table == "pos_sale_lines":
@@ -4066,6 +4076,7 @@ def _v2_financial_apply_row(
                 row.get("deleted_at_ms") is not None
                 and previous["document_id"] not in draft_documents
                 and previous.get("deleted_at_ms") is None
+                and not allow_edit_posted_bill
             ):
                 _v2_projection_required("Posted line cannot be deleted")
             parent = db.execute(
@@ -4305,7 +4316,55 @@ def _v2_financial_stamp_ms(actual, source):
     )
 
 
-def _v2_financial_projection(db, scope, aggregate):
+_V2_PROJECTION_HOST_TABLE = {
+    "pos_sales": ("ops_documents", "document_id"),
+    "pos_sale_lines": ("ops_document_items", "line_id"),
+    "fin_payments": ("fin_payments", "payment_id"),
+    "inv_stock_movements": ("inv_stock_movements", "movement_id"),
+    "fin_cash_sessions": ("fin_cash_sessions", "session_id"),
+    "fin_cash_entries": ("fin_cash_entries", "cash_entry_id"),
+    **{t: (t, "record_uid") for t in _V2_GRAPH_NATIVE},
+}
+
+
+def _v2_snapshot_proj_cache_lookup(db, scope, proj_cache, kind, uid, host_table, idcol):
+    ident_map = proj_cache.get("ident")
+    if ident_map is None:
+        rows = db.execute(
+            text(
+                "SELECT entity_kind, entity_uid, host_key, tenant_id "
+                "FROM syn_replica_identity WHERE branch_id=:bid AND entity_kind LIKE 'row:%'"
+            ),
+            {"bid": scope["bid"]},
+        ).mappings().all()
+        ident_map = {
+            (str(r["entity_kind"]), str(r["entity_uid"])): r for r in rows
+        }
+        proj_cache["ident"] = ident_map
+    identity = ident_map.get((kind, uid))
+    if identity and int(identity["tenant_id"]) != int(scope["tid"]):
+        _v2_projection_required("Identity tenant mismatch")
+    host = str(identity["host_key"] or "") if identity else ""
+    if idcol == "record_uid" and not host:
+        host = uid
+    if not host or (idcol != "record_uid" and not host.isdigit()):
+        _v2_projection_required("Canonical parent missing: " + kind)
+    tables = proj_cache.setdefault("tables", {})
+    by_id = tables.get(host_table)
+    if by_id is None:
+        trows = db.execute(
+            text(f"SELECT * FROM {host_table} WHERE tenant_id=:tid AND branch_id=:bid"),
+            scope,
+        ).mappings().all()
+        by_id = {str(r[idcol]): dict(r) for r in trows if r.get(idcol) is not None}
+        tables[host_table] = by_id
+    found = by_id.get(str(host))
+    if found is None:
+        _v2_projection_required("Canonical parent missing: " + kind)
+    return found
+
+
+def _v2_financial_projection(db, scope, aggregate, *, proj_cache=None):
     import copy
 
     result = copy.deepcopy(aggregate)
@@ -4314,10 +4373,19 @@ def _v2_financial_projection(db, scope, aggregate):
         table = entry["table"]
         row = entry["row"]
         kind = "row:" + table
-        host_table, idcol, expected = _v2_graph_mapped_values(
-            db, scope, table, row, entries=result["canonical_graph"]["rows"]
-        )
-        actual = _v2_graph_host(db, scope, kind, entry["uid_val"], host_table, idcol)
+        mapped_meta = _V2_PROJECTION_HOST_TABLE.get(table)
+        if mapped_meta is not None:
+            host_table, idcol = mapped_meta
+        else:
+            host_table, idcol, _ = _v2_graph_mapped_values(
+                db, scope, table, row, entries=result["canonical_graph"]["rows"]
+            )
+        if proj_cache is not None:
+            actual = _v2_snapshot_proj_cache_lookup(
+                db, scope, proj_cache, kind, entry["uid_val"], host_table, idcol
+            )
+        else:
+            actual = _v2_graph_host(db, scope, kind, entry["uid_val"], host_table, idcol)
         if (
             table == "mst_customer_item_prices"
             and actual["source_sale_uid"] != row["source_sale_uid"]
@@ -4419,6 +4487,9 @@ def _v2_apply_financial_graph(
     )
     allow_bill_discount = function_key == "sales.billing.apply_bill_discount"
     allow_void_bill = body.get("action") == "void_bill"
+    allow_edit_posted_bill = (
+        domain == "sales_document" and body.get("action") == "EDIT_POSTED_BILL"
+    )
     for entry in entries:
         _v2_financial_apply_row(
             db,
@@ -4429,6 +4500,7 @@ def _v2_apply_financial_graph(
             entries=entries,
             allow_bill_discount=allow_bill_discount,
             allow_void_bill=allow_void_bill,
+            allow_edit_posted_bill=allow_edit_posted_bill,
         )
     _v2_validate_financial_ledgers(db, scope, entries)
     image = _v2_financial_projection(
@@ -5900,6 +5972,7 @@ def v2_snapshot(session: dict, args) -> dict:
                 })
         mod_domains = sorted((d for d in domains if d in V2_MODULE_DOMAINS),key=lambda d: {'cash_register':0,'sales_document':1,'credit_obligation':2}.get(d,3))
         if mod_domains:
+            proj_cache = {}
             for mdom in mod_domains:
                 canonical_uids = set()
                 if mdom == "supplier":
@@ -5987,7 +6060,9 @@ def v2_snapshot(session: dict, args) -> dict:
                                 agg_obj = json.loads(source)
                         if mdom in _V2_FINANCIAL_DOMAINS:
                             try:
-                                agg_obj = _v2_financial_projection(db, scope, agg_obj)
+                                agg_obj = _v2_financial_projection(
+                                    db, scope, agg_obj, proj_cache=proj_cache
+                                )
                             except (ApiError, KeyError, ValueError):
                                 agg_obj = {"unavailable": "canonical_financial_source_missing"}
                         items.append({
