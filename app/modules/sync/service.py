@@ -5562,9 +5562,51 @@ def v2_snapshot(session: dict, args) -> dict:
                               {**scope, **type_params, "lim": V2_MAX_SNAPSHOT_ITEMS + 1}).mappings().all()
             if len(rows) > V2_MAX_SNAPSHOT_ITEMS:
                 raise ApiError(413, "SNAPSHOT_TOO_LARGE", "Regional names exceed snapshot item limit")
-            items.extend({"aggregate_kind": "regional_name_" + row["entity_type"].lower(),
-                          "aggregate_uid": row["record_uid"], "revision": int(row["record_version"]),
-                          "aggregate": _v2_regional_aggregate(row)} for row in rows)
+            # Build canonical parent UID maps so orphaned or alias-UID regional
+            # names never break client snapshots with missing_regional_name_parent.
+            prod_canonical_by_id = {}
+            prod_alias_to_canonical = {}
+            if "PRODUCT" in regional_types:
+                bp_ids = {
+                    int(r[0])
+                    for r in db.execute(
+                        text("SELECT product_id FROM mst_branch_products WHERE tenant_id=:tid AND branch_id=:bid"),
+                        scope,
+                    ).all()
+                }
+                p_idents = db.execute(
+                    text("SELECT entity_uid, host_key FROM syn_replica_identity WHERE branch_id=:bid AND entity_kind='inv_product'"),
+                    {"bid": scope["bid"]},
+                ).mappings().all()
+                for pi in p_idents:
+                    hk = str(pi["host_key"] or "")
+                    if hk.isdigit() and int(hk) in bp_ids:
+                        pid = int(hk)
+                        if pid not in prod_canonical_by_id:
+                            prod_canonical_by_id[pid] = str(pi["entity_uid"])
+                for pid in bp_ids:
+                    canon = prod_canonical_by_id.setdefault(pid, f"host:item:{pid}")
+                    prod_alias_to_canonical[f"host:item:{pid}"] = canon
+                    prod_alias_to_canonical[canon] = canon
+                for pi in p_idents:
+                    hk = str(pi["host_key"] or "")
+                    if hk.isdigit() and int(hk) in prod_canonical_by_id:
+                        prod_alias_to_canonical[str(pi["entity_uid"])] = prod_canonical_by_id[int(hk)]
+            for row in rows:
+                agg = _v2_regional_aggregate(row)
+                if row["entity_type"] == "PRODUCT" and row.get("deleted_at_ms") is None:
+                    raw_uid = str(row["entity_uid"])
+                    canonical_uid = prod_alias_to_canonical.get(raw_uid)
+                    if canonical_uid is None:
+                        # Orphaned regional name whose product is no longer in this branch.
+                        continue
+                    agg["entity_uid"] = canonical_uid
+                items.append({
+                    "aggregate_kind": "regional_name_" + row["entity_type"].lower(),
+                    "aggregate_uid": row["record_uid"],
+                    "revision": int(row["record_version"]),
+                    "aggregate": agg,
+                })
         if "customer" in domains:
             rows = db.execute(text("""
                 SELECT c.customer_id, c.client_record_id, c.customer_code, c.customer_name,
