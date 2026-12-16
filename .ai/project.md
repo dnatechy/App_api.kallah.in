@@ -536,3 +536,9 @@ Fixed the live Cash-sale open-drawer sync crash and hardened the entire v2 sync 
   - `.ai/tests/test_v1_final_features.py`: Added `test_admin_db_snapshot_queue_upload_urls_and_download_urls`.
 - **Verification**: `test_v1_final_features.py` -> 13/13 PASS.
 - **Hosting / Deployment**: Pending `deploy.sh --dev`. No new SQL migration required (reuses `ops_device_commands`).
+
+
+## 2026-12-16 — Bulk Snapshot Query Optimization (Eliminate N+1 Timeout on Large Branches)
+- **Problem**: New devices on live branches hit `network_timeout` on `/api/v1/sync/v2/snapshot` (`general` and `page:sales`) due to correlated `ops_replica_log` subqueries and per-bill `ops_revision_audit` (`sales_source`) N+1 queries.
+- **Changes**: Replaced correlated `ops_replica_log` subquery with a single grouped join and pre-fetched latest `sales_source` rows in one bulk query in `v2_snapshot()` (`app/modules/sync/service.py`).
+- **Verification**: `test_v1_final_features.py` -> 13/13 PASS.
