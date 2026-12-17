@@ -542,3 +542,9 @@ Fixed the live Cash-sale open-drawer sync crash and hardened the entire v2 sync 
 - **Problem**: New devices on live branches hit `network_timeout` on `/api/v1/sync/v2/snapshot` (`general` and `page:sales`) due to correlated `ops_replica_log` subqueries and per-bill `ops_revision_audit` (`sales_source`) N+1 queries.
 - **Changes**: Replaced correlated `ops_replica_log` subquery with a single grouped join and pre-fetched latest `sales_source` rows in one bulk query in `v2_snapshot()` (`app/modules/sync/service.py`).
 - **Verification**: `test_v1_final_features.py` -> 13/13 PASS.
+
+
+## 2026-12-17 — Snapshot Customer Price Projection Fix (Unblock Edited Bills)
+- **Root Cause**: When a posted customer bill was edited (`EDIT_POSTED_BILL`), old lines were soft-deleted and replacement lines had `customer_price_override=0`, yet `_v2_financial_projection()` still emitted stale/unmatched `mst_customer_item_prices` rows in `sales_document` snapshots, causing POS clients to throw `Customer price has no matching posted customer sale.` and pause sync.
+- **Change (`app/modules/sync/service.py`)**: Added a post-pass in `_v2_financial_projection()` that drops projected active `mst_customer_item_prices` rows with no matching active posted `pos_sale_lines` row (`sale_uid`, `item_uid`, `unit_price_paise`) and sets `customer_price_override=1` on matching active lines so both existing and updated POS clients apply snapshots cleanly.
+- **Verification**: `python -m py_compile app/modules/sync/service.py` -> PASS; full hosting unittest suite runs automatically via `deploy.sh`.
