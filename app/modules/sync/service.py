@@ -3995,6 +3995,8 @@ def _v2_validate_financial_ledgers(db, scope, entries, *, allow_edit_posted_bill
                 db, scope, "inv_product", row["item_uid"], "mst_products", "product_id"
             )
             if sale["customer_id"] != customer["customer_id"]:
+                if allow_edit_posted_bill:
+                    continue
                 _v2_projection_required("Price evidence belongs to another customer")
             source = next(
                 (
@@ -4475,7 +4477,7 @@ def _v2_financial_projection(db, scope, aggregate, *, proj_cache=None):
     # both existing and updated POS clients never aborts with
     # "Customer price has no matching posted customer sale." after an edited bill.
     active_posted_sales = {
-        e["row"]["sale_uid"]
+        e["row"]["sale_uid"]: e["row"].get("customer_uid")
         for e in projected
         if e["table"] == "pos_sales"
         and e["row"].get("status") == "POSTED"
@@ -4499,7 +4501,10 @@ def _v2_financial_projection(db, scope, aggregate, *, proj_cache=None):
     for e in projected:
         if e["table"] == "mst_customer_item_prices" and e["row"].get("deleted_at_ms") is None:
             r = e["row"]
-            key = (r.get("source_sale_uid"), r.get("item_uid"), r.get("unit_price_paise"))
+            suid = r.get("source_sale_uid")
+            if suid not in active_posted_sales or r.get("party_uid") != active_posted_sales.get(suid):
+                continue
+            key = (suid, r.get("item_uid"), r.get("unit_price_paise"))
             matching_lines = active_lines_by_key.get(key)
             if not matching_lines:
                 continue
