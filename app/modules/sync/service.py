@@ -4469,7 +4469,46 @@ def _v2_financial_projection(db, scope, aggregate, *, proj_cache=None):
             entry["row"]["deleted_at_ms"] = actual["deleted_at_ms"]
         entry["deleted"] = entry["row"].get("deleted_at_ms") is not None
         projected.append(entry)
-    result["canonical_graph"]["rows"] = projected
+
+    # Ensure every projected active mst_customer_item_prices row has a matching
+    # active posted sale line in this sales_document so snapshot/pull apply on
+    # both existing and updated POS clients never aborts with
+    # "Customer price has no matching posted customer sale." after an edited bill.
+    active_posted_sales = {
+        e["row"]["sale_uid"]
+        for e in projected
+        if e["table"] == "pos_sales"
+        and e["row"].get("status") == "POSTED"
+        and e["row"].get("deleted_at_ms") is None
+        and e["row"].get("sale_uid")
+    }
+    active_lines_by_key = {}
+    for e in projected:
+        if e["table"] != "pos_sale_lines":
+            continue
+        r = e["row"]
+        if r.get("deleted_at_ms") is not None:
+            continue
+        suid = r.get("sale_uid")
+        if suid not in active_posted_sales:
+            continue
+        key = (suid, r.get("item_uid"), r.get("unit_price_paise"))
+        active_lines_by_key.setdefault(key, []).append(r)
+
+    filtered_projected = []
+    for e in projected:
+        if e["table"] == "mst_customer_item_prices" and e["row"].get("deleted_at_ms") is None:
+            r = e["row"]
+            key = (r.get("source_sale_uid"), r.get("item_uid"), r.get("unit_price_paise"))
+            matching_lines = active_lines_by_key.get(key)
+            if not matching_lines:
+                continue
+            for line_row in matching_lines:
+                if line_row.get("customer_price_override") != 1:
+                    line_row["customer_price_override"] = 1
+        filtered_projected.append(e)
+
+    result["canonical_graph"]["rows"] = filtered_projected
     return result
 
 
