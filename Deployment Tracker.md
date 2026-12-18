@@ -115,3 +115,6 @@ Android release is pending. A concurrent external production publisher was detec
 ### PROM-20261218-SYNC-PRD
 
 Test_v01@c4f56ad to prd_v01 base ca9e38b target SELF:PROM-20261218-SYNC-PRD. Owner confirmed TST deployment and three-device tests. Sync-only promotion. Preserve price history on legacy voids and bill edits. Match peer cancellations against stored and current facts before issuing a second receipt. 46 isolated operational sync tests passed. PRD hosting and live acceptance pending. No schema or release change.
+
+### ADMIN-SSO-PRD-20261218
+Test_v01@ec5d32b653145a94bf4d5ea163d4aba0b15e9dff -> prd_v01 base 2d3a292a23865cc97c568afbc1f5b9b34c2f13d9 SELF:ADMIN-SSO-PRD-20261218. TST deployment and acceptance confirmed by owner. PRD issuer grants scoped Admin access subject to active phone checks. Sync console and private SQLCipher check. Website Publish source 3dccc40. No SQL. Live PRD verification pending.
