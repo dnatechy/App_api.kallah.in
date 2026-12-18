@@ -2428,6 +2428,7 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
         seq=1,
         kind="sales_document",
         key="sales.billing.post_bill",
+        action="post",
         **kwargs
     ):
         return self._push(
@@ -2437,7 +2438,7 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             kind,
             uid,
             key,
-            dict(action="post", canonical_graph=dict(version=1, rows=rows)),
+            dict(action=action, canonical_graph=dict(version=1, rows=rows)),
             **kwargs
         )
 
@@ -2782,6 +2783,112 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
         ]["canonical_graph"]["rows"]
         self.assertEqual(graph[0]["row"]["closed_by_user_uid"], "31")
         self.assertEqual(graph[0]["row"]["closed_at_ms"], now + 1000)
+
+    def _priced_bill(self):
+        import hashlib
+
+        customer = "host:customer:105"
+        rows = self.bill(customer=customer)
+        rows[1]["row"].update(customer_price_override=1, customer_price_version=0)
+        price_id = "cprice:" + hashlib.sha256(
+            json.dumps(["7", "11", customer, "host:item:103"], separators=(",", ":")).encode()
+        ).hexdigest()
+        rows.append(self.entry("mst_customer_item_prices", price_id, dict(
+            party_uid=customer, item_uid="host:item:103", unit_price_paise=2500,
+            source_sale_uid="sale-a", actor_uid="31", record_version=1,
+            modified_at_ms=1700000000000, deleted_at_ms=None,
+        )))
+        self.applied(self.send(rows))
+        return rows
+
+    def test_legacy_void_replay_keeps_customer_price_and_delivers_cancelled_bill(self):
+        rows = self._priced_bill()
+        rows[0]["row"].update(status="VOID", row_version=2)
+        rows[2]["row"].update(payment_status="CANCELLED")
+        op = str(uuid4())
+        for _ in range(2):
+            self.applied(self.send(rows, action="void_bill", base_rev=1, seq=2, op_uid=op))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT doc_status FROM ops_documents")).scalar_one(), "cancelled")
+            self.assertEqual(db.execute(text("SELECT payment_status FROM fin_payments")).scalar_one(), "void")
+            self.assertEqual(tuple(db.execute(text("SELECT unit_price_paise,record_version FROM mst_customer_item_prices")).one()), (2500, 1))
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_replica_log")).scalar_one(), 2)
+        peer = self.client.get("/api/v1/sync/v2/changes", headers=self.headers_b, query_string={
+            **self.scope, "device_uid": "22", "installation_uid": self.inst_b,
+            "stream": "page:sales", "filter_version": 1, "after": 1,
+        })
+        self.assertEqual(peer.status_code, 200, peer.json)
+        graph = peer.json["data"]["changes"][0]["aggregate"]["canonical_graph"]["rows"]
+        self.assertEqual(next(x["row"]["status"] for x in graph if x["table"] == "pos_sales"), "VOID")
+        self.assertNotIn("mst_customer_item_prices", [x["table"] for x in graph])
+
+    def test_two_devices_void_same_bill_once_and_different_facts_conflict(self):
+        rows = self._priced_bill()
+        rows[0]["row"].update(status="VOID", row_version=3)
+        rows[2]["row"].update(payment_status="CANCELLED")
+        self.applied(self.send(rows, action="void_bill", base_rev=1, seq=2))
+        rows.pop()  # New client omits remembered prices.
+        for entry in rows:
+            entry["row"].update(row_version=5, last_updated=1700000000123)
+        scope_b = {**self.scope, "device_uid": "22", "installation_uid": self.inst_b}
+
+        def second(seq, op):
+            return self._push(scope_b, self.headers_b, seq, "sales_document", "sale-a",
+                              "sales.billing.post_bill", dict(action="void_bill",
+                              canonical_graph=dict(version=1, rows=rows)),
+                              base_rev=1, actor="32", op_uid=op)
+
+        op = str(uuid4())
+        for _ in range(2):
+            response = second(1, op)
+            self.applied(response)
+            self.assertEqual(response.json["data"]["receipts"][0]["server_revision"], 2)
+        rows[2]["row"]["reference_code"] = "different"
+        self.assertEqual(second(2, str(uuid4())).json["data"]["receipts"][0]["status"], "CONFLICT")
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(change_seq) FROM ops_replica_log")).scalar_one(), 2)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_revision_audit WHERE aggregate_kind='sales_document'")).scalar_one(), 2)
+            self.assertEqual(db.execute(text("SELECT doc_status FROM ops_documents")).scalar_one(), "cancelled")
+            self.assertEqual(db.execute(text("SELECT payment_status FROM fin_payments")).scalar_one(), "void")
+
+    def test_edited_then_voided_sale_with_retired_lines_on_two_terminals(self):
+        import copy
+
+        with self.engine.begin() as db:
+            db.execute(text("ALTER TABLE ops_document_items ADD COLUMN deleted_at_ms BIGINT"))
+        rows = self.bill(product="104", customer="host:customer:105")
+        self.applied(self.send(rows))
+        line = copy.deepcopy(rows[1])
+        rows[1]["deleted"] = True
+        rows[1]["row"]["deleted_at_ms"] = 1700000000150
+        line["uid_val"] = line["row"]["sale_line_uid"] = "replacement"
+        line["row"]["line_no"] = 2
+        rows.append(line)
+        self.applied(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1))
+        rows[0]["row"]["status"] = "VOID"
+        rows[2]["row"]["payment_status"] = "CANCELLED"
+        self.applied(self.send(rows, action="void_bill", base_rev=2, seq=3))
+        rows[1]["row"]["deleted_at_ms"] += 500
+        response = self._push(
+            {**self.scope, "device_uid": "22", "installation_uid": self.inst_b},
+            self.headers_b, 1, "sales_document", "sale-a", "sales.billing.post_bill",
+            dict(action="void_bill", canonical_graph=dict(version=1, rows=rows)),
+            base_rev=2, actor="32",
+        )
+        self.applied(response)
+        self.assertEqual(response.json["data"]["receipts"][0]["server_revision"], 3)
+
+    def test_reassigned_bill_cannot_rewrite_prior_customer_price(self):
+        rows = self._priced_bill()
+        rows[0]["row"].update(customer_uid=None, row_version=2)
+        rows[-1]["row"].update(unit_price_paise=9999, record_version=2)
+        self.applied(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1))
+        with self.engine.connect() as db:
+            self.assertIsNone(db.execute(text("SELECT customer_id FROM ops_documents")).scalar_one())
+            self.assertEqual(tuple(db.execute(text("SELECT unit_price_paise,record_version FROM mst_customer_item_prices")).one()), (2500, 1))
+        rows[-1]["row"].update(source_sale_uid="different-sale")
+        failed = self.send(rows, action="EDIT_POSTED_BILL", seq=3, base_rev=2)
+        self.assertEqual(failed.status_code, 409, failed.json)
 
     def test_customer_price_identity_version_and_posted_evidence(self):
         import hashlib, copy

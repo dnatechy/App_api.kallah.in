@@ -111,3 +111,7 @@ All 38 isolated API sync regressions passed on PRD source. Feature files match T
 Owner transcript 99abfc11-7f3c-43b3-b59f-e0a30311b505 confirms API d3513e68fa8a936fadb4189267f4a7de3fc3bfe3 deployed. 34 staging tests, API import/health/protected diagnostics, environment, DB and R2 checks passed. Independent public PRD health returned 200 and report-issue returned AUTH_REQUIRED 401. Final common unsupported-method verifier still has the existing non-JSON parse failure.
 
 Android release is pending. A concurrent external production publisher was detected after a second publisher started. The agent stopped its own publisher before upload. The shared local pubspec now reads 1.4.5+21. Verify the remaining publisher's actual APK version, staged manifest and signing identity before declaring publication complete. The last observed public PRD Android release remained 1.4.2+18.
+
+### PROM-20261218-SYNC-PRD
+
+Test_v01@c4f56ad to prd_v01 base ca9e38b target SELF:PROM-20261218-SYNC-PRD. Owner confirmed TST deployment and three-device tests. Sync-only promotion. Preserve price history on legacy voids and bill edits. Match peer cancellations against stored and current facts before issuing a second receipt. 46 isolated operational sync tests passed. PRD hosting and live acceptance pending. No schema or release change.
