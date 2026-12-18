@@ -8,7 +8,7 @@ parser.add_argument("env", choices=("dev","tst","prd"))
 parser.add_argument("build", type=Path)
 parser.add_argument("output", type=Path)
 args = parser.parse_args()
-site = Path(__file__).parent / "site"
+site = Path(__file__).parent / "sync" / "ui"
 if f'<base href="/{args.env}/">' not in (args.build/"index.html").read_text(encoding="utf8"):
     parser.error("Build base must match environment")
 if not (args.build/"main.dart.js").is_file() or (args.build/"sync").exists():

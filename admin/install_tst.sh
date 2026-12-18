@@ -46,7 +46,7 @@ with ZipFile(sys.argv[1]) as z, TemporaryDirectory(dir=root.parent) as tmp:
     folder=Path(tmp)/'tst'
     assert '<base href="/tst/">' in (folder/'index.html').read_text()
     for name in ['index.html','style.css','sync.js','.htaccess']:
-        assert (folder/'sync'/name).read_bytes()==(Path('admin/site')/name).read_bytes()
+        assert (folder/'sync'/name).read_bytes()==(Path('admin/sync/ui')/name).read_bytes()
     assert not (root/'tst').exists() and not (root/'tst').is_symlink()
     folder.rename(root/'tst')
 print('TST_ADMIN_WEB_INSTALLED')

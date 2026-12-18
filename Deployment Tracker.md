@@ -128,3 +128,6 @@ Dev_v01@2992ecf to Test_v01 base db339d1 target SELF:PROM-20261218-SYNC-TST. Own
 ### ADMIN-SYNC-TST-20261218
 Dev_v01@e1c594443db82ee7e9d87dc22530cdc05b619ee9 -> Test_v01 base c4f56ad87768896be8c94ebd41cabde0534ee0bc, SELF:ADMIN-SYNC-TST-20261218. Previous sync source 2992ecf. Owner confirmed DEV browser login, status and analysis and approved TST. Admin web aec3d65477e8ae8d157250ff975004b2ff6e06d6, /tst/ only. Added scoped console, signed jobs and backup analysis. No SQL, POS, gateway or root website change. TST hosting and live acceptance pending. Roll back with reviewed revert and restore only the scoped web build.
 Local console 9/9, operational 46/46, TST web build and ZIP verified. SHA256 8e4134ac37ca703449bad3aaaa373f7798e2685f182427c1dd6e4d2891ead95d.
+
+### ADMIN-SSO-TST-20261218
+Dev_v01@3fbb3253aef4519029e28fcc4c334e249c64b69a -> Test_v01@25237ae21c00bbaed9db03f302c8306e8b41fd98 SELF:ADMIN-SSO-TST-20261218. Owner confirmed DEV OTP/status/analysis. Scoped Admin issuer validation, sync UI/API layout and checkpoint fixes. Publish DEV source 97ee415. Hosting and cross-environment tests pending. No DDL.
