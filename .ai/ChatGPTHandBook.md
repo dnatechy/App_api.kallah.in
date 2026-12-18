@@ -1,3 +1,7 @@
+## 2026-12-18 - Admin sync console (DEV)
+
+New admin/ sync console plus platform_admin/routes.py registration. Branch-scoped signed probes, portable R2/SQLCipher backup comparison, exact pending retries and selected master conflict choices. No financial overwrite. The standalone web assets ship under each approved Admin environment alongside its Flutter build. 9 console and 46 operational tests passed. The Admin suite passed 12 of 14 with the same two key-rotation failures on the clean baseline. JavaScript smoke and installer syntax passed. No live SQLCipher, OTP, deployment or recovery acceptance. See admin/README.md.
+
 ## 2026-12-18 - Edited and voided sale recovery (DEV)
 
 Older clients attach remembered prices to voids and reassigned bills. The DEV writer ignores void price hints and limits active edit rates to the current customer and active item/price evidence. It rejects foreign sale references. A second device cancelling the same preceding revision receives its own replayable receipt only when the already-cancelled sales, line, payment and linked stock facts match the stored event and current projection. No second feed entry or ledger mutation. Other mismatches remain conflicts.

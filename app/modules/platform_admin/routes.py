@@ -556,3 +556,7 @@ def list_device_commands(db, actor, device_id):
 def get_device_command_status(db, actor, request_uid):
     from app.modules.devices import service as device_service
     return device_service.admin_get_device_command(db, request_uid)
+
+
+from admin import register as register_sync_console
+register_sync_console(blueprint, authenticated, body)
