@@ -1,6 +1,6 @@
 """HTTPS-only, narrow CORS Platform Admin routes; all writes stage or prove approval."""
 from functools import wraps
-from flask import Blueprint, request, current_app, make_response
+from flask import g, Blueprint, request, current_app, make_response
 from sqlalchemy import select, update, func
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from app.core.errors import ApiError
@@ -35,6 +35,11 @@ def boundary():
             c.fail('ORIGIN_REQUIRED', 403, 'Browser origin required')
 
 
+@blueprint.before_request
+def workspace():
+    s.workspace_identity()
+
+
 @blueprint.after_request
 def cors(response):
     origin = request.headers.get('Origin')
@@ -45,6 +50,20 @@ def cors(response):
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, OPTIONS'
         response.headers['Vary'] = 'Origin'
     if request.path.endswith('/logout') and response.status_code == 200:
+        issuer = getattr(g, 'workspace_issuer', None)
+        if issuer:
+            import requests
+            try:
+                revoked = requests.post('https://api.kallah.in/' + issuer + '/api/v1/admin/logout',
+                    headers={'X-Kallah-Env': issuer, 'X-Kallah-Admin-UI': 'scoped',
+                             'Origin': request.headers['Origin'],
+                             'X-CSRF-Token': g.workspace_identity['csrf_token']},
+                    cookies={'__Host-kallah_workspace':request.cookies['__Host-kallah_workspace']},
+                    allow_redirects=False, timeout=(3,5))
+                if revoked.status_code not in (200,401):
+                    response.status_code=503
+            except requests.RequestException:
+                response.status_code=503
         cookie(response, '__Host-kallah_admin', '', 0)
     response.headers['Cache-Control'] = 'no-store'
     return response
@@ -167,6 +186,9 @@ def verify():
         raise result
     token = result.pop('token')
     response = make_response(*success(result))
+    if request.headers.get('X-Kallah-Admin-UI') == 'scoped':
+        from app.core.database import current_db_env
+        token = current_db_env() + '.' + token
     cookie(response, '__Host-kallah_admin', token, 28800)
     cookie(response, '__Host-kallah_login', '', 0)
     return response

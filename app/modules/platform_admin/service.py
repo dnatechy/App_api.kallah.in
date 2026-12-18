@@ -1,5 +1,6 @@
 """Transactional platform identity, browser codes and immutable approvals."""
 import base64
+import re
 import json
 import hmac
 from uuid import UUID
@@ -22,6 +23,8 @@ def browser_cookie(name):
             or env not in ("dev", "tst", "prd")
             or request.headers.get("X-Kallah-Env") != env):
         c.fail("ENVIRONMENT_MISMATCH", 403, "Select the matching Admin environment")
+    if name == "__Host-kallah_admin":
+        return "__Host-kallah_workspace"
     return name + "_" + env
 
 
@@ -107,15 +110,79 @@ def new_session(db, kind, phone_id, metadata):
             'csrf_token': csrf(sid), 'token': bearer}
 
 
+def workspace_identity():
+    """Validate at the OTP issuer before locking the target database."""
+    if (request.headers.get("X-Kallah-Admin-UI") != "scoped"
+            or request.headers.get("Authorization")
+            or request.path.endswith(("/browser-login/start", "/browser-login/verify", "/browser-login/status"))):
+        return
+    from app.core.database import current_db_env
+    target = current_db_env()
+    value = request.cookies.get(browser_cookie("__Host-kallah_admin"), "")
+    if not value:
+        return
+    issuer, _, token = value.partition(".")
+    if (issuer not in ("dev", "tst", "prd") or not re.fullmatch(r"[a-zA-Z0-9_-]{43}",token)
+            or (target == "prd" and issuer != "prd")):
+        c.fail("ADMIN_SESSION_REQUIRED", 401, "Approve access with the PRD Admin phone")
+    if issuer == target:
+        g.workspace_token = token
+        return
+    import os
+    if os.getenv("KALLAH_DEPLOY_ENV") != target:
+        c.fail("ADMIN_SESSION_REQUIRED", 401, "Hosted Admin session required")
+    import requests
+    # A fixed HTTPS destination, no redirects, no forwarded browser headers.
+    try:
+        reply = requests.get("https://api.kallah.in/" + issuer + "/api/v1/admin/me",
+            headers={"X-Kallah-Env":issuer, "X-Kallah-Admin-UI":"scoped"},
+            cookies={"__Host-kallah_workspace":value}, timeout=(3,5), allow_redirects=False)
+        if reply.status_code in (401,403):
+            c.fail("ADMIN_SESSION_REQUIRED",401,"Sign in with your Admin phone")
+        if reply.status_code != 200:
+            raise ValueError()
+        identity = reply.json()["data"]
+        if (identity["kind"] != "browser" or identity["role"] != "platform_admin"
+                or identity["admin_id"] != "1" or int(identity["expires_at"]) <= c.now()
+                or not identity["fingerprint"] or not identity["csrf_token"]):
+            raise ValueError()
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        c.fail("ADMIN_UNAVAILABLE",503,"Cannot verify the original Admin session")
+    g.workspace_identity = identity
+    g.workspace_token = c.digest("workspace:" + target + ":" + value)
+    g.workspace_issuer = issuer
+
+
 def authenticate(db, mobile=False):
     header = request.headers.get('Authorization', '')
     bearer = header[7:] if header.startswith('Bearer ') else ''
     kind = 'mobile' if bearer else 'browser'
-    bearer = bearer or request.cookies.get(browser_cookie('__Host-kallah_admin'), '')
+    if not bearer:
+        bearer = (getattr(g,"workspace_token","") if request.headers.get("X-Kallah-Admin-UI")
+                  else request.cookies.get(browser_cookie("__Host-kallah_admin"), ""))
+    identity = getattr(g,"workspace_identity",None)
+    if identity:
+        local = db.execute(select(t.devices).where(t.devices.c.fingerprint == identity["fingerprint"])).mappings().first()
+        if (not local or not hmac.compare_digest(local["fingerprint"],identity["fingerprint"])):
+            c.fail("PHONE_REQUIRED",403,"Enrol the same Admin phone in this environment")
+        device(db,local["installation_id"])
     row = db.execute(select(t.sessions).where(t.sessions.c.token_hash == c.digest(bearer)).with_for_update()).mappings().first()
     stamp = c.now()
+    if identity and not row and request.method == "GET" and request.path.endswith("/me"):
+        sid = c.uid()
+        values = dict(session_id=sid, admin_id=1, installation_id=local["installation_id"],
+            kind="browser", token_hash=c.digest(bearer), csrf_hash=c.digest(csrf(sid)),
+            metadata="Workspace via " + g.workspace_issuer, created_at=stamp, last_seen=stamp,
+            expires_at=int(identity["expires_at"]))
+        db.execute(insert(t.sessions).values(**values))
+        audit(db,"workspace.open",sid,actor=values)
+        row = dict(values,revoked_at=None)
+    if row and row["metadata"] in ("Workspace via dev","Workspace via tst","Workspace via prd") and not identity:
+        c.fail("ADMIN_SESSION_REQUIRED",401,"Verify the original session")
+    if identity and row and row["installation_id"] != local["installation_id"]:
+        c.fail("PHONE_REQUIRED",403,"Admin phone changed")
     if (not bearer or not row or row['kind'] != kind or row['admin_id'] != 1 or row['revoked_at']
-            or row['expires_at'] <= stamp or row['last_seen'] <= stamp - 1200):
+            or row['expires_at'] <= stamp or (not identity and row['last_seen'] <= stamp - 1200)):
         c.fail('ADMIN_SESSION_REQUIRED', 401, 'Sign in with your registered Admin phone')
     row = dict(row)
     device(db, row['installation_id'])  # Also invalidates browsers approved by a revoked phone.

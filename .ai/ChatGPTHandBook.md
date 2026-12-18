@@ -1,3 +1,7 @@
+## 2026-12-18 - Validate scoped browser sessions at the original Admin API
+
+Scoped browser OTP issuer controls environment access. PRD may enter DEV or TST. Lower environments cannot enter PRD. Require an active matching enrolled key and local session with CSRF, recheck issuer over fixed HTTPS and revoke on logout. Legacy and mobile authentication stay separate. 13 isolated console tests passed with mocked cross-host responses. Hosting connectivity, same key enrolment, staged acceptance and production promotion pending. Website Publish 97ee415.
+
 ## 2026-12-18 - Separate Admin sync API and UI and isolate scoped logins
 
 Split admin/sync/api and admin/sync/ui. Platform Admin routes and service separate scoped cookies from the root site and each environment. Ignore foreign and reset checkpoints, show all queued edits, prevent stale green comparisons. DEV installer checks previous ZIP and preserves a private rollback folder. Requires matching Admin web v2 build. 11 console, 46 operational and 12/14 platform tests passed. Two pre-existing key rotation failures remain. JS mismatch and upgrade backup tests passed. DEV hosting, devices and acceptance pending.

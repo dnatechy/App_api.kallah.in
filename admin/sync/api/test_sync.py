@@ -57,6 +57,48 @@ class Boundary(unittest.TestCase):
         self.assertEqual(original("/me",method="GET",headers=scoped).status_code,401)
         self.case.data(original("/me",method="GET"))
 
+    def test_workspace_logout_and_csrf(self):
+        from app.modules.platform_admin import tables as tables
+        with self.case.engine.begin() as db:
+            fp=db.execute(tables.devices.select()).mappings().first()["fingerprint"]
+        self.case.web.set_cookie("__Host-kallah_workspace","prd."+"x"*43,domain="api.kallah.in")
+        scoped={"X-Kallah-Admin-UI":"scoped","X-Kallah-Env":"dev"}
+        with patch("requests.get") as probe, patch("requests.post") as revoke:
+            probe.return_value.status_code=200
+            probe.return_value.json.return_value={"data":dict(admin_id="1",role="platform_admin",
+                kind="browser",fingerprint=fp,csrf_token="issuer",expires_at=1800000900)}
+            me=self.case.data(self.case.call("/me",method="GET",headers=scoped))
+            self.assertEqual(self.case.call("/logout",{},headers=scoped).status_code,403)
+            revoke.assert_not_called()
+            revoke.return_value.status_code=200
+            self.case.data(self.case.call("/logout",{},headers={**scoped,"X-CSRF-Token":me["csrf_token"]}))
+            self.assertEqual(revoke.call_args.args[0],"https://api.kallah.in/prd/api/v1/admin/logout")
+            self.assertEqual(self.case.call("/me",method="GET",headers=scoped).status_code,401)
+
+    def test_workspace_tiers(self):
+        from app.modules.platform_admin import tables as tables
+        with self.case.engine.begin() as db:
+            fp=db.execute(tables.devices.select()).mappings().first()["fingerprint"]
+        for issuer,target in (("prd","dev"),("prd","tst"),("dev","tst"),("tst","dev"),("dev","prd"),("tst","prd")):
+            with self.subTest(issuer=issuer,target=target), patch.dict(os.environ,{"KALLAH_DEPLOY_ENV":target}), patch("requests.get") as probe:
+                self.case.web.set_cookie("__Host-kallah_workspace",issuer+"."+"a"*43,domain="api.kallah.in")
+                def me():
+                    return self.case.call("/me",method="GET",headers={"X-Kallah-Env":target,"X-Kallah-Admin-UI":"scoped"})
+                if target=="prd":
+                    self.assertEqual(me().status_code,401)
+                    probe.assert_not_called()
+                    continue
+                probe.return_value.status_code=200
+                data=dict(admin_id="1",role="platform_admin",kind="browser",fingerprint=fp,
+                          csrf_token="test",expires_at=1800000900)
+                probe.return_value.json.return_value={"data":data}
+                self.assertEqual(me().status_code,200)
+                self.assertEqual(probe.call_args.args[0],"https://api.kallah.in/"+issuer+"/api/v1/admin/me")
+                data["fingerprint"]="0"*64
+                self.assertEqual(me().status_code,403)
+                probe.return_value.status_code=401
+                self.assertEqual(me().status_code,401)
+
     def test_otp_scope_and_csrf(self):
         self.assertEqual(self.case.data(self.call("branches"))["branches"][0]["branch_id"],"1")
         self.assertEqual(self.call("branches",**{"X-Kallah-Env":"prd"}).status_code,409)
