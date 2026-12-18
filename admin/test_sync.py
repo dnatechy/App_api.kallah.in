@@ -1,0 +1,167 @@
+"""Disposable console contract tests. Run python -B -m unittest admin.test_sync."""
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import unittest
+from unittest.mock import patch
+
+from sqlalchemy import text
+from app.core.errors import ApiError
+from .analysis import unpack, project
+from .resolution import statements
+from . import hosting
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/".ai/tests"))
+import test_platform_admin as fixture
+
+
+class Boundary(unittest.TestCase):
+    def setUp(self):
+        self.case = fixture.AdminSecurityTests()
+        self.case.setUp()
+        self.addCleanup(self.case.tearDown)
+        self.case.mobile()
+        self.case.browser()
+        self.scope = patch.dict(os.environ, {"KALLAH_DEPLOY_ENV":"dev"})
+        self.scope.start()
+        self.addCleanup(self.scope.stop)
+        self.bucket = patch("admin.bucket_name", return_value="kallah-dev")
+        self.bucket.start()
+        self.addCleanup(self.bucket.stop)
+        with self.case.engine.begin() as db:
+            db.execute(text("ALTER TABLE org_tenants ADD COLUMN replica_head_seq INTEGER DEFAULT 7"))
+            db.execute(text("""INSERT INTO org_devices(device_id,tenant_id,branch_id,device_label,status,
+                installation_instance_id,activation_claimed_at) VALUES(5,1,1,'Counter','active','inst','2026-12-01')"""))
+            db.execute(text("""CREATE TABLE ops_device_commands (tenant_id,branch_id,device_id,
+                installation_uid,request_uid,command_uid,requester_user_id,query_id,query_version,
+                purpose,permission,policy_revision,parameters_json,signed_envelope,status,
+                created_ms,expires_ms,claimed_ms,completed_ms,modified_at_ms,result_json,reason)"""))
+
+    def call(self, path, data=None, **headers):
+        return self.case.call("/sync-console/"+path, data, method="POST" if data else "GET",
+            headers={"X-Kallah-Env":"dev", **headers})
+
+    def test_otp_scope_and_csrf(self):
+        self.assertEqual(self.case.data(self.call("branches"))["branches"][0]["branch_id"],"1")
+        self.assertEqual(self.call("branches",**{"X-Kallah-Env":"prd"}).status_code,409)
+        self.assertEqual(self.call("1/2").status_code,409)
+        self.assertEqual(self.call("1/1/jobs",{"mode":"analyse"},**{"X-CSRF-Token":"bad"}).status_code,403)
+        self.assertEqual(self.call("1/1/jobs",{"mode":"refresh","head":6,"confirm":True}).status_code,409)
+        self.assertEqual(self.call("1/1/jobs",{"mode":"device","head":7,"proof":"bad","confirm":True}).status_code,409)
+        self.assertEqual(self.call("1/1/jobs",{"mode":"sql"}).status_code,409)
+        with patch("admin.bucket_name",return_value="kallah"):
+            self.assertEqual(self.call("1/1").status_code,403)
+
+    def test_signed_retry_and_session_binding(self):
+        with patch("app.core.device_crypto.sign_device_command",return_value="test"):
+            job=self.case.data(self.call("1/1/jobs",{"mode":"analyse"}))["jobs"][0]
+            with self.case.engine.begin() as db:
+                db.execute(text("CREATE TABLE syn_replica_identity(tenant_id,branch_id,entity_kind,entity_uid,server_revision)"))
+                db.execute(text("UPDATE ops_device_commands SET status='COMPLETED',completed_ms=:ts"),
+                           {"ts":int(__import__('time').time()*1000)})
+            report={"commands":[dict(kind="sales_document",state="PENDING",uid="bill",base_revision=0,op="o",request_hash="h")]}
+            with patch("admin.load_backup",return_value=report):
+                data=self.case.data(self.call("1/1/jobs/"+job["request"]))
+            cmd=data["report"]["commands"][0]
+            self.assertNotIn("request_hash",cmd)
+            payload=dict(mode="retry",head=7,confirm=True,proof=cmd["proof"])
+            self.assertEqual(self.call("1/1/jobs",payload).status_code,200)
+            self.case.browser()
+            self.assertEqual(self.call("1/1/jobs",payload).status_code,409)
+
+    def test_canonical_projection(self):
+        with self.case.engine.begin() as db:
+            for sql in [
+                "CREATE TABLE ops_documents(tenant_id,branch_id,document_id,doc_number,doc_status,grand_total_amount)",
+                "INSERT INTO ops_documents VALUES(1,1,9,'B1','cancelled',10.25),(1,2,9,'foreign','posted',999)",
+                "CREATE TABLE syn_replica_identity(tenant_id,branch_id,entity_kind,entity_uid,host_key,server_revision)",
+                "INSERT INTO syn_replica_identity VALUES(1,1,'row:pos_sales','local','9',2),(1,1,'sales_document','local','local',2)",
+                "CREATE TABLE ops_replica_log(tenant_id,branch_id,aggregate_kind,aggregate_uid,result_revision,event_body,result_code)",
+                "CREATE TABLE ops_document_items(tenant_id,branch_id,document_id,line_number,product_name_snapshot,quantity,unit_price,line_total,deleted_at_ms)",
+                "INSERT INTO ops_document_items VALUES(1,1,9,1,'Bread',1,10.25,10.25,NULL),(1,1,9,2,'Old',1,50,50,1)",
+                "CREATE TABLE fin_payments(tenant_id,branch_id,document_id,payment_method,payment_status,amount)",
+                "INSERT INTO fin_payments VALUES(1,1,9,'cash','void',10.25)"]:
+                db.execute(text(sql))
+            result=hosting(db,dict(t=1,b=1))
+            self.assertEqual(len(result["bills"]),1)
+            bill=result["bills"][0]
+            self.assertEqual((bill["status"],bill["amount"],len(bill["lines"])),("VOID",1025,1))
+            self.assertEqual(bill["payments"][0]["status"],"CANCELLED")
+
+    def test_queue_and_snapshot_reuse(self):
+        self.assertEqual(len(self.case.data(self.call("1/1"))["devices"]),1)
+        with patch("app.core.device_crypto.sign_device_command",return_value="test"):
+            for mode in ("probe","analyse"):
+                a=self.case.data(self.call("1/1/jobs",{"mode":mode}))
+                b=self.case.data(self.call("1/1/jobs",{"mode":mode}))
+                self.assertEqual(a,b)
+                uid=a["jobs"][0]["request"]
+                self.assertEqual(self.case.data(self.call("1/1/jobs/"+uid))["status"],"PENDING")
+                self.assertEqual(self.call("2/1/jobs/"+uid).status_code,409)
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.db.executescript("""
+          CREATE TABLE org_branches(tenant_uid,branch_uid,branch_id);
+          INSERT INTO org_branches VALUES ('1','7',8);
+          CREATE TABLE syn_replica_commands(branch_id,installation_uid,record_uid,request_hash,aggregate_kind,
+            aggregate_uid,base_revision,state,deleted_at_ms,modified_at_ms,local_seq,actor_uid,policy_revision,
+            function_key,command_body,record_version,next_attempt_ms);
+          INSERT INTO syn_replica_commands VALUES(8,'i','o','h','customer','c',1,'CONFLICT',NULL,1,1,'x',1,'f','{}',1,NULL);
+          CREATE TABLE syn_replica_checkpoints(branch_id,installation_uid,stream_key,snapshot_uid,applied_seq,confirmed_ms);
+          INSERT INTO syn_replica_checkpoints VALUES(8,'i','general','snap',1,1);
+          CREATE TABLE syn_queue(branch_uid,direction,status);
+          CREATE TABLE syn_replica_identity(branch_id,entity_kind,entity_uid,server_revision);
+          CREATE TABLE pos_sales(branch_id,sale_id,sale_uid,sale_no,total_paise,status,sync_status,deleted_at_ms);
+          INSERT INTO pos_sales VALUES(8,10,'uid','B1',2000,'POSTED','SYNCED',NULL),(9,20,'foreign','B2',50,'VOID','SYNCED',NULL);
+          CREATE TABLE pos_sale_lines(sale_id,line_no,item_name_snapshot,qty_milli,unit_price_paise,line_total_paise,deleted_at_ms);
+          INSERT INTO pos_sale_lines VALUES(10,1,'Bread',1000,2000,2000,NULL);
+          CREATE TABLE fin_payments(sale_id,branch_id,method,payment_status,amount_paise,deleted_at_ms);
+          INSERT INTO fin_payments VALUES(10,8,'CASH','CONFIRMED',2000,NULL);
+        """)
+        self.proof=dict(state="CONFLICT",kind="customer",t=1,b=7,inst="i",op="o",hash="h",uid="c",base=1)
+
+    def apply(self,mode):
+        with self.db:
+            for op in statements(self.proof,mode,2,3):
+                self.db.execute(op["sql"],op["args"])
+
+    def test_archive_and_retry_exactly_once(self):
+        self.apply("device")
+        self.apply("device")
+        self.assertEqual(self.db.execute("SELECT state,deleted_at_ms,base_revision FROM syn_replica_commands ORDER BY local_seq").fetchall(),
+                         [("CONFLICT",3,1),("PENDING",None,2)])
+
+    def test_use_hosting(self):
+        self.apply("hosting")
+        self.assertEqual(self.db.execute("SELECT snapshot_uid,applied_seq FROM syn_replica_checkpoints").fetchone(),(None,1))
+
+    def test_stale_or_financial_conflict(self):
+        self.proof["hash"]="changed"
+        self.apply("device")
+        self.assertEqual(self.db.execute("SELECT deleted_at_ms FROM syn_replica_commands").fetchall(),[(None,)])
+        self.proof["kind"]="sales_document"
+        self.assertRaises(ApiError,self.apply,"device")
+
+    def test_local_scope(self):
+        report=project(self.db,1,7)
+        self.assertEqual(len(report["bills"]),1)
+        self.assertEqual(report["bills"][0]["payments"][0]["amount"],2000)
+        self.assertEqual(report["bills"][0]["lines"][0]["name"],"Bread")
+        self.assertRaises(ApiError,project,self.db,1,2)
+
+    def test_backup_manifest(self):
+        db=b"fixture"
+        meta=json.dumps(dict(tenant_uid="1",branch_uid="7",device_id=5,byte_size=len(db),
+            sha256=hashlib.sha256(db).hexdigest())).encode()
+        header=json.dumps(dict(entries=[dict(path="db/local",size=len(db)),dict(path="manifest.json",size=len(meta))])).encode()
+        raw=b"KMBA"+len(header).to_bytes(4,"big")+header+db+meta
+        self.assertEqual(unpack(gzip.compress(raw),1,7,5),db)
+        self.assertRaises(ApiError,unpack,gzip.compress(raw),1,7,6)
+        self.assertRaises(ApiError,unpack,gzip.compress(raw.replace(b"fixture",b"altered")),1,7,5)
