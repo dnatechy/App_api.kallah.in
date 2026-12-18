@@ -3995,8 +3995,6 @@ def _v2_validate_financial_ledgers(db, scope, entries, *, allow_edit_posted_bill
                 db, scope, "inv_product", row["item_uid"], "mst_products", "product_id"
             )
             if sale["customer_id"] != customer["customer_id"]:
-                if allow_edit_posted_bill:
-                    continue
                 _v2_projection_required("Price evidence belongs to another customer")
             source = next(
                 (
@@ -4017,7 +4015,7 @@ def _v2_validate_financial_ledgers(db, scope, entries, *, allow_edit_posted_bill
                 ),
                 None,
             )
-            if source is None and not allow_edit_posted_bill:
+            if source is None:
                 _v2_projection_required("Price version has no matching saved override line")
 
 
@@ -4517,6 +4515,79 @@ def _v2_financial_projection(db, scope, aggregate, *, proj_cache=None):
     return result
 
 
+def _v2_current_sale_prices(entries, uid, action):
+    """Older clients attach every remembered price ever sourced from this bill."""
+    sale = next((e["row"] for e in entries if e["table"] == "pos_sales" and e["uid_val"] == uid), None)
+    if not sale or sale["status"] != ("VOID" if action == "void_bill" else "POSTED"):
+        _v2_projection_required("Sale action requires its matching saved bill")
+    active_lines = {
+        (e["row"].get("item_uid"), e["row"].get("unit_price_paise"))
+        for e in entries
+        if e["table"] == "pos_sale_lines" and not e["deleted"] and e["row"].get("sale_uid") == uid
+    }
+    current = []
+    for entry in entries:
+        if entry["table"] == "mst_customer_item_prices":
+            price = entry["row"]
+            if price.get("source_sale_uid") != uid:
+                _v2_projection_required("Customer price must belong to the submitted sale")
+            # A void is never a price change. An edit cannot update the old
+            # customer's price or a rate from a removed/replaced line.
+            if action == "void_bill" or (not entry["deleted"] and (
+                price.get("party_uid") != sale.get("customer_uid")
+                or (price.get("item_uid"), price.get("unit_price_paise")) not in active_lines
+            )):
+                continue
+        current.append(entry)
+    return current
+
+
+def _v2_same_cancelled_sale(db, scope, uid, revision, entries):
+    """A second terminal voided the same version. Compare facts, not local clocks."""
+    lines = {e["uid_val"] for e in entries if e["table"] == "pos_sale_lines"}
+    for entry in entries:
+        table, row = entry["table"], entry["row"]
+        if table == "pos_sales":
+            if entry["uid_val"] != uid:
+                return False
+        elif table == "inv_stock_movements":
+            if row.get("sale_line_uid") not in lines:
+                return False
+        elif table in {"pos_sale_lines", "fin_payments"}:
+            if row.get("sale_uid") != uid:
+                return False
+            if table == "fin_payments" and row.get("payment_status") != "CANCELLED":
+                return False
+        else:
+            return False
+    saved = db.execute(text("""
+        SELECT event_body FROM ops_replica_log
+        WHERE tenant_id=:tid AND branch_id=:bid AND aggregate_kind='sales_document'
+          AND aggregate_uid=:sale AND result_revision=:rev AND result_code='APPLIED'
+          AND change_seq IS NOT NULL AND deleted_at_ms IS NULL
+        ORDER BY change_seq DESC LIMIT 1
+    """), {**scope, "sale": uid, "rev": revision}).scalar_one_or_none()
+    if not saved:
+        return False
+    prior = json.loads(saved)
+    if not any(e["table"] == "pos_sales" and e["uid_val"] == uid and e["row"]["status"] == "VOID"
+               for e in prior["canonical_graph"]["rows"]):
+        return False
+
+    def facts(rows):
+        ignored = {"sync_status", "last_updated", "row_version", "deleted_at_ms"}
+        return {
+            (e["table"], e["uid_val"], e["deleted"]): json.dumps(
+                {k: v for k, v in e["row"].items() if k not in ignored}, sort_keys=True
+            )
+            for e in rows
+        }
+
+    expected = facts(entries)
+    return (expected == facts(prior["canonical_graph"]["rows"])
+            and expected == facts(_v2_financial_projection(db, scope, prior)["canonical_graph"]["rows"]))
+
+
 def _v2_apply_financial_graph(
     db, scope, domain, uid, body, base_revision, now_ms, decisions, function_key, operation_uid
 ):
@@ -4524,6 +4595,12 @@ def _v2_apply_financial_graph(
     identity = _v2_get_identity(db, scope["bid"], domain, uid)
     known = int(identity["server_revision"]) if identity else 0
     if base_revision != known:
+        if (domain == "sales_document" and function_key == "sales.billing.post_bill"
+                and body.get("action") == "void_bill" and 0 < base_revision == known - 1):
+            _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key)
+            entries = _v2_current_sale_prices(entries, uid, "void_bill")
+            if _v2_same_cancelled_sale(db, scope, uid, known, entries):
+                return "ALREADY_VOID", known, None, None
         return "CONFLICT", None, None, None
     _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key)
     _v2_validate_sale_graph(db, scope, entries, decisions)
@@ -4536,10 +4613,12 @@ def _v2_apply_financial_graph(
         ).scalars()
     )
     allow_bill_discount = function_key == "sales.billing.apply_bill_discount"
-    allow_void_bill = body.get("action") == "void_bill"
+    allow_void_bill = domain == "sales_document" and body.get("action") == "void_bill"
     allow_edit_posted_bill = (
         domain == "sales_document" and body.get("action") == "EDIT_POSTED_BILL"
     )
+    if allow_void_bill or allow_edit_posted_bill:
+        entries = _v2_current_sale_prices(entries, uid, body["action"])
     for entry in entries:
         _v2_financial_apply_row(
             db,
@@ -4879,6 +4958,10 @@ def v2_commands(session: dict, body: dict) -> dict:
                             "after": event_body,
                         })
 
+                # Record a replayable receipt for the second device without
+                # advancing the feed or duplicating payments or audit events.
+                if status == "ALREADY_VOID":
+                    status = "APPLIED"
                 log_base_rev = (
                     max(0, int(new_rev) - 1)
                     if status == "APPLIED" and new_rev is not None

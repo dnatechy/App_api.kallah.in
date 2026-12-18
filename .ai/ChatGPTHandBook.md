@@ -1,3 +1,9 @@
+## 2026-12-18 - Edited and voided sale recovery (DEV)
+
+Older clients attach remembered prices to voids and reassigned bills. The DEV writer ignores void price hints and limits active edit rates to the current customer and active item/price evidence. It rejects foreign sale references. A second device cancelling the same preceding revision receives its own replayable receipt only when the already-cancelled sales, line, payment and linked stock facts match the stored event and current projection. No second feed entry or ledger mutation. Other mismatches remain conflicts.
+
+Operational sync tests 46/46 passed with disposable databases, including retired lines and two-device retries. No schema change. Hosting rollout and real device replay remain unverified. Check accepted receipts separately from change events because a matching duplicate has a null change sequence.
+
 ## 2026-12-13 - Owner single-record repair (DEV)
 
 POS can preview and confirm a Sales bill or Customer repair via the existing record-check route. The timed confirmation binds the owner, scope, local payload and hosting preview. One transaction uses existing writers, publishes the peer event and writes a manual_record_repair audit with before/after evidence. Retry returns the same receipt. Stale previews, unrelated records and attempts to rewrite immutable posted evidence are rejected. No schema migration. Operational sync suite passed 42 tests, and the final evidence-omission guard passed all four focused repair tests. DEV deployment and live acceptance remain pending.
