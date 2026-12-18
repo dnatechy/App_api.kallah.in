@@ -1,4 +1,4 @@
-"""Disposable console contract tests. Run python -B -m unittest admin.test_sync."""
+"""Disposable console contract tests. Run python -B -m unittest admin.sync.api.test_sync."""
 import gzip
 import hashlib
 import json
@@ -14,7 +14,7 @@ from app.core.errors import ApiError
 from .analysis import unpack, project
 from .resolution import statements
 from . import hosting
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]/".ai/tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]/".ai/tests"))
 import test_platform_admin as fixture
 
 
@@ -28,7 +28,7 @@ class Boundary(unittest.TestCase):
         self.scope = patch.dict(os.environ, {"KALLAH_DEPLOY_ENV":"dev"})
         self.scope.start()
         self.addCleanup(self.scope.stop)
-        self.bucket = patch("admin.bucket_name", return_value="kallah-dev")
+        self.bucket = patch("admin.sync.api.bucket_name", return_value="kallah-dev")
         self.bucket.start()
         self.addCleanup(self.bucket.stop)
         with self.case.engine.begin() as db:
@@ -44,6 +44,19 @@ class Boundary(unittest.TestCase):
         return self.case.call("/sync-console/"+path, data, method="POST" if data else "GET",
             headers={"X-Kallah-Env":"dev", **headers})
 
+    def test_main_and_scoped_login_do_not_replace_each_other(self):
+        scoped = {"X-Kallah-Admin-UI":"scoped", "X-Kallah-Env":"dev"}
+        original = self.case.call
+        self.assertEqual(original("/me",method="GET",headers=scoped).status_code,401)
+        def scoped_call(path,data=None,phone=False,method="POST",headers=None):
+            return original(path,data,phone,method,headers if phone else {**scoped,**(headers or {})})
+        with patch.object(self.case, "call", scoped_call):
+            self.case.browser()
+            self.case.data(self.case.call("/me",method="GET"))
+            self.case.data(self.case.call("/logout",{}))
+        self.assertEqual(original("/me",method="GET",headers=scoped).status_code,401)
+        self.case.data(original("/me",method="GET"))
+
     def test_otp_scope_and_csrf(self):
         self.assertEqual(self.case.data(self.call("branches"))["branches"][0]["branch_id"],"1")
         self.assertEqual(self.call("branches",**{"X-Kallah-Env":"prd"}).status_code,409)
@@ -52,7 +65,7 @@ class Boundary(unittest.TestCase):
         self.assertEqual(self.call("1/1/jobs",{"mode":"refresh","head":6,"confirm":True}).status_code,409)
         self.assertEqual(self.call("1/1/jobs",{"mode":"device","head":7,"proof":"bad","confirm":True}).status_code,409)
         self.assertEqual(self.call("1/1/jobs",{"mode":"sql"}).status_code,409)
-        with patch("admin.bucket_name",return_value="kallah"):
+        with patch("admin.sync.api.bucket_name",return_value="kallah"):
             self.assertEqual(self.call("1/1").status_code,403)
 
     def test_signed_retry_and_session_binding(self):
@@ -63,7 +76,7 @@ class Boundary(unittest.TestCase):
                 db.execute(text("UPDATE ops_device_commands SET status='COMPLETED',completed_ms=:ts"),
                            {"ts":int(__import__('time').time()*1000)})
             report={"commands":[dict(kind="sales_document",state="PENDING",uid="bill",base_revision=0,op="o",request_hash="h")]}
-            with patch("admin.load_backup",return_value=report):
+            with patch("admin.sync.api.load_backup",return_value=report):
                 data=self.case.data(self.call("1/1/jobs/"+job["request"]))
             cmd=data["report"]["commands"][0]
             self.assertNotIn("request_hash",cmd)
@@ -150,11 +163,17 @@ class Recovery(unittest.TestCase):
         self.assertRaises(ApiError,self.apply,"device")
 
     def test_local_scope(self):
-        report=project(self.db,1,7)
+        report=project(self.db,1,7,"i")
         self.assertEqual(len(report["bills"]),1)
         self.assertEqual(report["bills"][0]["payments"][0]["amount"],2000)
         self.assertEqual(report["bills"][0]["lines"][0]["name"],"Bread")
-        self.assertRaises(ApiError,project,self.db,1,2)
+        self.assertRaises(ApiError,project,self.db,1,2,"i")
+
+    def test_no_stale_green_after_restore_or_snapshot_reset(self):
+        self.db.execute("INSERT INTO syn_replica_checkpoints VALUES(8,'other','general','old',999,1)")
+        self.assertEqual([r["applied_seq"] for r in project(self.db,1,7,"i")["cursors"]],[1])
+        self.apply("hosting")
+        self.assertEqual(project(self.db,1,7,"i")["cursors"], [])
 
     def test_backup_manifest(self):
         db=b"fixture"

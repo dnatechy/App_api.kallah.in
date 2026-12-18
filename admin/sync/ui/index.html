@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src https://api.kallah.in; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>Sync | KALLAH Admin</title><link rel="stylesheet" href="style.css"><script defer src="sync.js"></script></head>
-<body><header><strong><b>K</b> KALLAH <small>ADMIN</small></strong><nav aria-label="Environment"></nav><button id="logout" hidden>Sign out</button></header>
+<body><header><strong><b>K</b> KALLAH <small>ADMIN</small></strong><nav aria-label="Environment"><a id="home">Admin home</a></nav><button id="logout" hidden>Sign out</button></header>
 <main><p id="notice" role="status"></p>
 <section id="login" hidden><span class="tag">SECURE ACCESS</span><h1>Approve on your phone</h1>
 <p>Open KALLAH Admin in <strong id="environment"></strong> and approve this browser. Enter the four-digit code here.</p>
@@ -12,7 +12,7 @@
 <div id="metrics"></div>
 <section><div class="row"><h2>Devices</h2><div class="actions"><button id="stop" hidden>Stop monitoring</button><button id="probe">Check status</button><button id="refresh">Request sync</button><button class="primary" id="analyse">Analyse branch</button></div></div>
 <p id="hint">Check status requests a live reply. Analysis asks each activated device for a fresh encrypted backup.</p>
-<div class="scroll"><table><thead><tr><th>Device</th><th>Connection</th><th>Sync state</th><th>Pending</th><th>Last reply</th></tr></thead><tbody id="devices"></tbody></table></div></section>
+<div class="scroll"><table><thead><tr><th>Device</th><th>Connection</th><th>Sync state</th><th>Pending</th><th>Review</th><th>Last reply</th></tr></thead><tbody id="devices"></tbody></table></div></section>
 <section id="comparison" hidden><div class="row"><h2>Differences <small id="total"></small></h2><input id="search" type="search" placeholder="Find a bill or record" aria-label="Find a bill or record"></div>
 <p id="summary"></p><div id="results"></div><button id="more" hidden>Show more</button></section>
 </article></main><dialog id="confirm"><h2 id="title"></h2><p id="details"></p><form method="dialog"><button value="no">Cancel</button> <button class="primary" value="yes">Confirm request</button></form></dialog></body></html>

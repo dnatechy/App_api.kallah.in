@@ -5,11 +5,12 @@ root="$HOME/api.kallah.in"
 web="$HOME/admin.kallah.in"
 py="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
 zip="$HOME/KALLAH-Admin-DEV.zip"
+if [[ "${2:-}" == --upgrade ]]; then zip="$HOME/KALLAH-Admin-DEV-v2.zip"; fi
 private="$HOME/.kallah-private/admin-sync"
 cd "$root/dev"
 [[ "$(git branch --show-current)" == Dev_v01 && "$(git -C .. branch --show-current)" == Hosting_v01 ]]
 [[ -f "$web/index.html" && -f "$zip" && ! -L "$web" && ! -L "$zip" ]] || { echo STOP_CHECK_WEB_ROOT_AND_ZIP; exit 1; }
-[[ ! -e "$web/dev" && ! -L "$web/dev" ]] || { echo STOP_EXISTING_ADMIN_DEV; exit 1; }
+[[ ! -L "$web/dev" && ( ! -e "$web/dev" || "${2:-}" == --upgrade ) ]] || { echo STOP_EXISTING_ADMIN_DEV; exit 1; }
 [[ "$(sha256sum "$zip" | cut -d' ' -f1)" == "$1" ]] || { echo STOP_ARCHIVE_CHANGED; exit 1; }
 export PYTHONDONTWRITEBYTECODE=1
 "$py" -B .ai/scripts/hosting/verify_api.py --environment DEV
@@ -33,7 +34,7 @@ if ! "$py" -B -m admin.check; then
 fi
 "$py" -B -m admin.check
 umask 022
-"$py" -B - "$zip" "$web" <<'PY'
+"$py" -B - "$zip" "$web" "${2:-}" <<'PY'
 from pathlib import Path
 from zipfile import ZipFile
 from tempfile import TemporaryDirectory
@@ -46,9 +47,34 @@ with ZipFile(sys.argv[1]) as z, TemporaryDirectory(dir=root.parent) as tmp:
     folder=Path(tmp)/'dev'
     assert '<base href="/dev/">' in (folder/'index.html').read_text()
     for name in ['index.html','style.css','sync.js','.htaccess']:
-        assert (folder/'sync'/name).read_bytes()==(Path('admin/site')/name).read_bytes()
-    assert not (root/'dev').exists() and not (root/'dev').is_symlink()
-    folder.rename(root/'dev')
+        assert (folder/'sync'/name).read_bytes()==(Path('admin/sync/ui')/name).read_bytes()
+    target=root/'dev'
+    assert not target.is_symlink()
+    previous=None
+    if target.exists():
+        assert sys.argv[3]=='--upgrade'
+        # Refuse unknown files, local changes and symlinks. Preserve the
+        # approved earlier web build outside the document root for rollback.
+        import hashlib
+        original=root.parent/'KALLAH-Admin-DEV.zip'
+        assert not original.is_symlink()
+        assert hashlib.sha256(original.read_bytes()).hexdigest()=='b6fe8b53121414d51f48590bf5d08c7f5008d4e500dacdf107afee05792f133b'
+        with ZipFile(original) as old:
+            files=list(target.rglob('*'))
+            assert not any(p.is_symlink() for p in files)
+            assert {p.relative_to(root).as_posix() for p in files if p.is_file()}==set(old.namelist())
+            for name in old.namelist():
+                assert (root/name).read_bytes()==old.read(name), 'STOP_CHANGED_FILE '+name
+        import tempfile
+        previous=Path(tempfile.mkdtemp(dir=root.parent/'.kallah-private/admin-sync',prefix='rollback-'))/'dev'
+        target.rename(previous)
+        print('DEV_ROLLBACK_PATH',previous)
+    try:
+        folder.rename(target)
+    except BaseException:
+        if previous and not target.exists():
+            previous.rename(target)
+        raise
 print('DEV_ADMIN_WEB_INSTALLED')
 PY
 curl --fail --silent --show-error https://admin.kallah.in/dev/sync/ | grep -F 'Branch sync' >/dev/null

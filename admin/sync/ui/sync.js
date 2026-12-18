@@ -8,6 +8,9 @@ const money = v => (v/100).toLocaleString('en-IN',{style:'currency',currency:'IN
 const time = v => v ? new Date(v).toLocaleTimeString() : 'No reply';
 let csrf='', login, branches=[], devices=[], host, diff=[], generation=0, count=30, busy=false;
 const url = () => '/sync-console/'+$('tenant').value+'/'+$('branch').value;
+$('home').href='/'+env+'/';
+$('home').textContent=env.toUpperCase()+' Admin';
+document.title=env.toUpperCase()+' · Branch sync | KALLAH';
 for(const sector of ['dev','tst','prd']){
   const a=node('a',sector.toUpperCase(),sector===env?'current':'');
   a.href='/'+sector+'/sync/'; document.querySelector('nav').append(a);
@@ -23,7 +26,7 @@ function signedOut(){
 }
 async function api(path,data){
   const res=await fetch(base+path,{method:data?'POST':'GET',credentials:'include',cache:'no-store',
-    headers:{'X-Kallah-Env':env,...(data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{})},
+    headers:{'X-Kallah-Env':env,'X-Kallah-Admin-UI':'scoped',...(data?{'Content-Type':'application/json','X-CSRF-Token':csrf}:{})},
     body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(60000)});
   if(res.status===401 && !path.startsWith('/browser-login')) signedOut();
   const obj=await res.json().catch(()=>null);
@@ -81,10 +84,10 @@ function paint(){
     if(d.offline) offline++;
     const pending=s?s.pending+s.legacy:null;
     const state=d.error||d.phase||(!d.active?'Unavailable':!live?'Check status':!s?'Not checked':
-      s.held?'Needs review':pending?'Pending':s.cursor_seq==null?'Unconfirmed':
+      s.held?'Needs review':pending?'Pending':d.differences?'Reanalyse ('+d.differences+')':s.cursor_seq==null?'Unconfirmed':
       s.cursor_seq<d.head?'Behind':s.cursor_seq===d.head?'Caught up':'Check again');
     if(d.active&&state!=='Caught up')attention++;
-    [d.label,connection,state,pending??'—',time(d.last)].forEach((v,i)=>tr.append(node('td',v,
+    [d.label,connection,state,s?pending-s.held:'—',s?.held??'—',time(d.last)].forEach((v,i)=>tr.append(node('td',v,
       (i===1||i===2)?(['Online','Caught up'].includes(v)?'good':'warn'):'')));
     return tr;
   }));
@@ -95,12 +98,17 @@ const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function run(mode,extra={}){
   const root=url(),g=generation;
   $('stop').hidden=false;$('stop').disabled=false;
+  if(mode==='analyse'){
+    for(const d of devices)d.report=null;
+    diff=[];$('results').replaceChildren();
+  }
   const data=await api(root+'/jobs',{mode,...extra});
+  if(g!==generation)return;
   const deadline=Date.now()+(mode==='analyse'?300000:90000);
   const pending=new Map(data.jobs.map(j=>[j.id,j.request]));
   for(const d of devices)if(pending.has(d.id)){
     d.error='';d.phase='Requested';d.offline=false;d.stats=null;
-    if(mode==='analyse')d.report=null;
+    if(mode==='analyse')d.differences=0;
   }
   paint();
   while(pending.size&&Date.now()<deadline&&generation===g){
@@ -129,7 +137,9 @@ async function run(mode,extra={}){
   for(const d of devices)if(pending.has(d.id)){d.offline=d.phase==='Waiting';d.phase=d.offline?'No reply yet':'Still working'}
   paint();
   if(mode==='analyse'){
-    host=await api(root+'/hosting');if(g!==generation)return;compare();
+    host=await api(root+'/hosting');if(g!==generation)return;
+    for(const d of devices)if(d.report)d.head=host.head;
+    compare();paint();
   }
   if(['refresh','retry','hosting','device'].includes(mode)){
     $('comparison').hidden=true;
@@ -159,17 +169,23 @@ function compare(){
     }
     for(const b of d.report.bills)get('sales_document',b.uid).bill=b;
     for(const r of d.report.revisions)Object.assign(get(r.kind,r.uid),r);
-    for(const c of d.report.commands||[])get(c.kind,c.uid).command??=c;
+    for(const c of d.report.commands||[]){
+      const cell=get(c.kind,c.uid);
+      (cell.commands??=[]).push(c);
+      cell.command??=c;
+    }
   }
   diff=[];
   for(const row of rows.values()){
     const h=row.cells.get('host');
-    if(!cols.slice(1).some(d=>{
+    const mismatches=cols.slice(1).filter(d=>{
       if(!d.report)return false;
       const c=row.cells.get(d.id);
       return c?.command||c?.bill?.sync==='NOT_SYNCED'||normal(c?.bill)!==normal(h?.bill)||
         c?.bill?.revision!==h?.bill?.revision||c?.revision!==h?.revision;
-    }))continue;
+    });
+    if(!mismatches.length)continue;
+    for(const d of mismatches)d.differences=(d.differences||0)+1;
     const bill=Array.from(row.cells.values()).find(c=>c.bill)?.bill;
     row.name=bill?bill.label:row.kind.replaceAll('_',' ')+' · '+row.uid.slice(-8);
     row.cols=cols;diff.push(row);
@@ -195,7 +211,14 @@ function render(){
       box.append(node('p',text));
       const fields=c?.command?.fields||c?.fields||{};
       for(const [key,val] of Object.entries(fields))box.append(node('div',key.replaceAll('_',' ')+' · '+val));
-      if(c?.command)box.append(node('p',c.command.state,'warn'));
+      for(const cmd of c?.commands||[]){
+        const retry=cmd.next_attempt_ms?' · retry '+new Date(cmd.next_attempt_ms).toLocaleString():'';
+        box.append(node('p',cmd.state+' · based on v'+cmd.base_revision+retry,'warn'));
+      }
+      if(c?.commands?.length>1){
+        box.append(node('p','Linked edits. Review the queue on this device before resolving.'));
+        grid.append(box);continue;
+      }
       if(d.id==='host'&&c){
         const btn=node('button','Request hosting sync');btn.onclick=()=>confirmAction('refresh');box.append(btn);
       }else if(c?.command?.proof&&c.command.state==='CONFLICT'&&row.cells.get('host')?.revision>c.command.base_revision){

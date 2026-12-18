@@ -39,7 +39,7 @@ def unpack(blob, tenant, branch, device):
         return encrypted
 
 
-def project(db, tenant, branch):
+def project(db, tenant, branch, installation):
     def rows(sql, args=()):
         cursor = db.execute(sql, args)
         fields = [d[0] for d in cursor.description]
@@ -54,7 +54,7 @@ def project(db, tenant, branch):
     from .resolution import EDITABLE, fields
     commands = rows("""SELECT aggregate_kind kind,aggregate_uid uid,state,record_uid op,
         request_hash,base_revision, next_attempt_ms,command_body FROM syn_replica_commands
-        WHERE branch_id=? AND deleted_at_ms IS NULL AND state!='APPLIED' ORDER BY local_seq""", bid)
+        WHERE branch_id=? AND deleted_at_ms IS NULL AND state!='APPLIED' ORDER BY base_revision,local_seq""", bid)
     for cmd in commands:
         raw = cmd.pop("command_body")
         if cmd["kind"] in EDITABLE:
@@ -66,7 +66,8 @@ def project(db, tenant, branch):
     legacy = rows("""SELECT COUNT(*) n FROM syn_queue WHERE branch_uid=?
         AND direction='PUSH' AND status!='SYNCED'""", (str(branch),))[0]["n"]
     cursors = rows("""SELECT stream_key,applied_seq,confirmed_ms FROM syn_replica_checkpoints
-        WHERE branch_id=? AND stream_key IN ('general','page:sales')""", bid)
+        WHERE branch_id=? AND installation_uid=? AND snapshot_uid IS NOT NULL
+        AND stream_key IN ('general','page:sales') ORDER BY applied_seq DESC""", (*bid,installation))
     bills = rows("""SELECT s.sale_uid uid,s.sale_no label,s.total_paise amount,s.status,
         s.sync_status sync,COALESCE(i.server_revision,0) revision
         FROM pos_sales s LEFT JOIN syn_replica_identity i ON i.branch_id=s.branch_id
@@ -136,6 +137,6 @@ def load_backup(job, ctx):
             db.execute("PRAGMA temp_store=MEMORY")
             require(db.execute("PRAGMA cipher_version").fetchone())
             require(db.execute("PRAGMA quick_check").fetchone() == ("ok",))
-            return project(db, tenant, branch)
+            return project(db, tenant, branch, job["installation_uid"])
         finally:
             db.close()

@@ -1,6 +1,12 @@
 # Branch sync console
 
-The Admin web toolbar links to /dev/sync/, /tst/sync/ or /prd/sync/ according to the active Admin environment. A scoped Flutter web build uses its URL prefix even after a reload. The Admin phone must be foregrounded in that environment. Switching sectors can require another browser login because the existing browser cookie name is shared. No credentials or SQLCipher keys are returned by the console.
+The Admin web toolbar links to /dev/sync/, /tst/sync/ or /prd/sync/ according to the active Admin environment. A scoped Flutter web build uses its URL prefix even after a reload. The Admin phone must be foregrounded in that environment. Scoped builds use independent environment login and session cookies. The legacy root stays separate. A fresh mobile approval is required on first entry to each scope. No credentials or SQLCipher keys are returned by the console.
+
+## Source map
+
+- `admin/sync/api/` contains routes, read-only backup projections, guarded resolution and contract tests.
+- `admin/sync/ui/` contains the scoped HTML, CSS and browser client. It is deployed as /<environment>/sync/.
+- `admin/` holds shared packaging, hosting checks and the installer. Build the environment home from Flutter Admin. Leave the root site in place.
 
 ## Operator guide
 
@@ -12,8 +18,8 @@ The Admin web toolbar links to /dev/sync/, /tst/sync/ or /prd/sync/ according to
 
 ## Build and deployment
 
-Run tests from the API child using python -B -m unittest admin.test_sync. The folder must ship with app/modules/platform_admin/routes.py. No DDL or shared environment changes. The existing signed command tables, device signing key, Platform Admin and R2 are prerequisites. Run python -B -m admin.check on hosting to verify the native cipher with a disposable file.
+Run tests from the API child using python -B -m unittest admin.sync.api.test_sync. The folder must ship with app/modules/platform_admin/routes.py. No DDL or shared environment changes. The existing signed command tables, device signing key, Platform Admin and R2 are prerequisites. Run python -B -m admin.check on hosting to verify the native cipher with a disposable file.
 
 Build the matching Admin Flutter project with flutter build web --release --base-href /dev/ --dart-define=KALLAH_ENV=dev --pwa-strategy=none. Package from the API child with python -B admin/package_web.py dev PATH_TO_BUILD_WEB OUTPUT.zip. For future approved environments change both build environment and base path together. Package each environment separately. Do not overwrite the root Flutter site.
 
-After DEV API deployment and smoke verification only, place KALLAH-Admin-DEV.zip in the cPanel home, outside the web root. Run bash admin/install_dev.sh ARCHIVE_SHA256 from the DEV API child with the independently verified lowercase ZIP digest. It installs the optional SQLCipher binary wheel in a private DEV-only directory if missing and refuses to replace an existing admin/dev directory. Hosting must support the wheel, Apache directory indexes and same-filesystem staging. Verify mobile approval, fresh device results, selected-record acceptance and peer convergence before promotion.
+After DEV API deployment and smoke verification only, place KALLAH-Admin-DEV.zip in the cPanel home, outside the web root. Run bash admin/install_dev.sh ARCHIVE_SHA256 from the DEV API child with the independently verified lowercase ZIP digest. It installs the optional SQLCipher binary wheel in a private DEV-only directory if missing and refuses to replace an existing admin/dev directory. Hosting must support the wheel, Apache directory indexes and same-filesystem staging. For the v2 DEV upgrade, keep the original approved ZIP, upload KALLAH-Admin-DEV-v2.zip and append --upgrade to the installer command. An exact prior file match is required and the old directory is preserved privately. Verify mobile approval, fresh device results, selected-record acceptance and peer convergence before promotion.

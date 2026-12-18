@@ -12,6 +12,19 @@ from app.core.errors import ApiError
 from . import tables as t, crypto as c
 
 
+def browser_cookie(name):
+    # Only the scoped UI opts in. The legacy site retains its original cookies.
+    if request.headers.get("X-Kallah-Admin-UI") is None:
+        return name
+    from app.core.database import current_db_env
+    env = current_db_env()
+    if (request.headers.get("X-Kallah-Admin-UI") != "scoped"
+            or env not in ("dev", "tst", "prd")
+            or request.headers.get("X-Kallah-Env") != env):
+        c.fail("ENVIRONMENT_MISMATCH", 403, "Select the matching Admin environment")
+    return name + "_" + env
+
+
 def engine():
     # Injection exists only for an explicitly TESTING Flask app.
     if current_app.testing and current_app.config.get('ADMIN_TEST_ENGINE') is not None:
@@ -98,7 +111,7 @@ def authenticate(db, mobile=False):
     header = request.headers.get('Authorization', '')
     bearer = header[7:] if header.startswith('Bearer ') else ''
     kind = 'mobile' if bearer else 'browser'
-    bearer = bearer or request.cookies.get('__Host-kallah_admin', '')
+    bearer = bearer or request.cookies.get(browser_cookie('__Host-kallah_admin'), '')
     row = db.execute(select(t.sessions).where(t.sessions.c.token_hash == c.digest(bearer)).with_for_update()).mappings().first()
     stamp = c.now()
     if (not bearer or not row or row['kind'] != kind or row['admin_id'] != 1 or row['revoked_at']
@@ -249,7 +262,7 @@ def start_login(db, metadata):
 
 def bound_login(db, lid, csrf_required=False):
     row = one(db, t.logins, t.logins.c.login_id == c.uuid(lid))
-    if not hmac.compare_digest(row['binding_hash'], c.digest(request.cookies.get('__Host-kallah_login', ''))):
+    if not hmac.compare_digest(row['binding_hash'], c.digest(request.cookies.get(browser_cookie('__Host-kallah_login'), ''))):
         c.fail()
     if csrf_required and not hmac.compare_digest(row['csrf_hash'], c.digest(request.headers.get('X-CSRF-Token', ''))):
         c.fail('CSRF_REQUIRED', 403, 'Refresh the browser sign-in request')

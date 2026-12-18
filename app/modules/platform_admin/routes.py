@@ -41,7 +41,7 @@ def cors(response):
     if origin in origins():
         response.headers['Access-Control-Allow-Origin'] = origin
         response.headers['Access-Control-Allow-Credentials'] = 'true'
-        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-CSRF-Token, Authorization, X-Kallah-Env'
+        response.headers['Access-Control-Allow-Headers'] = 'Content-Type, X-CSRF-Token, Authorization, X-Kallah-Env, X-Kallah-Admin-UI'
         response.headers['Access-Control-Allow-Methods'] = 'GET, POST, PATCH, OPTIONS'
         response.headers['Vary'] = 'Origin'
     if request.path.endswith('/logout') and response.status_code == 200:
@@ -77,7 +77,7 @@ def reply(value, status=200):
 
 
 def cookie(response, name, value, seconds):
-    response.set_cookie(name, value, max_age=seconds, secure=True, httponly=True, samesite='Strict', path='/')
+    response.set_cookie(s.browser_cookie(name), value, max_age=seconds, secure=True, httponly=True, samesite='Strict', path='/')
 
 
 def budget(category):
@@ -558,5 +558,5 @@ def get_device_command_status(db, actor, request_uid):
     return device_service.admin_get_device_command(db, request_uid)
 
 
-from admin import register as register_sync_console
+from admin.sync.api import register as register_sync_console
 register_sync_console(blueprint, authenticated, body)
