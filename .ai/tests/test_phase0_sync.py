@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+import sqlite3
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import StaticPool
 
@@ -61,7 +62,7 @@ CREATE TABLE ops_sync_operations (
 CREATE TABLE ops_sync_changes (
  tenant_id INTEGER, branch_id INTEGER, change_seq INTEGER,
  entity_type TEXT, entity_key TEXT, record_version INTEGER,
- change_kind TEXT, origin_operation_id TEXT, changed_at TEXT,
+ change_kind TEXT, origin_operation_id TEXT, changed_at TIMESTAMP,
  PRIMARY KEY(branch_id, change_seq)
 );
 """
@@ -75,7 +76,7 @@ ACTOR = {
 class Phase0SyncTests(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine(
-            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False, "detect_types": sqlite3.PARSE_DECLTYPES})
         with self.engine.begin() as db:
             for statement in SCHEMA.strip().split(";"):
                 if statement.strip():

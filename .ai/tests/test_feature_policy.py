@@ -17,14 +17,15 @@ class FeaturePolicyTests(unittest.TestCase):
         return dict(tenant_id=7, branch_id=branch, user_id=user, role_code='employee',
                     feature_id=1, is_allowed=allowed, **changes)
 
-    def test_every_plan_needs_explicit_grant_and_cannot_exceed_ceiling(self):
+    def test_plan_ceiling_and_explicit_branch_override(self):
         for level, code in enumerate(('mini', 'silver', 'gold', 'diamond'), 1):
             for floor in range(1, 5):
                 feature = dict(feature_id=1, status='active', min_plan_level=floor, is_system_owner_only=0)
                 plan = dict(plan_code=code, status='active')
                 self.assertEqual(self.decision(feature=feature, plan=plan).allowed, floor <= level)
                 self.assertFalse(self.decision(feature=feature, plan=plan, entitlement=None).allowed)
-                self.assertFalse(self.decision(feature=feature, plan=plan, entitlement=0, branch_override=1).allowed)
+                self.assertFalse(self.decision(feature=feature, plan=plan, entitlement=0).allowed)
+                self.assertTrue(self.decision(feature=feature, plan=plan, entitlement=0, branch_override=1).allowed)
 
     def test_branch_off_blocks_owner_and_staff_with_grants(self):
         for role in ('owner', 'manager', 'senior_employee', 'employee'):
@@ -76,7 +77,7 @@ class FeaturePolicyTests(unittest.TestCase):
         self.assertFalse(self.decision(roles=set()).allowed)
 
     def test_entire_module_off_and_restore_without_changing_grants(self):
-        self.assertEqual(len(MODULES), 15)
+        self.assertEqual(len(MODULES), 16)
         self.assertEqual(module_for_feature({'module_code': 'credit',
             'feature_group': 'Credit'}), 'credit')
         self.assertEqual(self.decision(feature=dict(feature_id=1, status='active',
