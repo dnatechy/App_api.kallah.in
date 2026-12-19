@@ -1,3 +1,18 @@
+## 2026-12-19 - DEV sync isolation and alerts
+
+Dev_v01 holds an invalid command body or a database constraint failure after scope verification in partial batches. Independent operations continue. Financial writers moved to financial_sync.py. Only read-only console status probes now wait 30 minutes for Android jobs. The web page still stops waiting earlier. Check again for a later reply.
+
+After DEV deploy, run from the hosted dev directory with the shared Python 3.10 virtualenv. Replace the example address. First confirm delivery with test=True, then schedule the second command every five minutes in cPanel.
+
+```sh
+python -B -c "import passenger_wsgi; from app.modules.sync.sync_alerts import deliver; deliver('owner@example.org', test=True)"
+python -B -c "import passenger_wsgi; from app.modules.sync.sync_alerts import deliver; deliver('owner@example.org')"
+```
+
+Cron reads the last 24 hours of sync reports, conflicts/rejections and expired unanswered console probes. Local sendmail submits a grouped digest. Per-branch and reason cooldown is one hour. Private watermarks live under ~/.kallah-private/sync-alerts. No shared env or hosting schema changes. A disconnected device cannot report until it reconnects.
+
+98 local API checks passed. Live deploy, email receipt and three-device acceptance pending.
+
 ## 2026-12-18 - Validate scoped browser sessions at the original Admin API
 
 Scoped browser OTP issuer controls environment access. PRD may enter DEV or TST. Lower environments cannot enter PRD. Require an active matching enrolled key and local session with CSRF, recheck issuer over fixed HTTPS and revoke on logout. Legacy and mobile authentication stay separate. 13 isolated console tests passed with mocked cross-host responses. Hosting connectivity, same key enrolment, staged acceptance and production promotion pending. Website Publish 97ee415.
