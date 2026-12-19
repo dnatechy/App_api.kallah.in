@@ -1935,6 +1935,65 @@ def owner_rotate_license(session: dict, body: dict) -> dict:
     }
 
 
+def owner_module_visibility(session, raw_id, body):
+    """Menu visibility only. Never grant permissions or change replica filters."""
+    from app.modules.devices.system_sync import device_visibility
+    if not isinstance(raw_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", raw_id) or int(raw_id) >= 2**63:
+        raise ApiError(400, "INVALID_DEVICE", "Choose an active branch device")
+    target = int(raw_id)
+    with get_engine().begin() as db:
+        scope, _, decisions, owners = _require_designated_owner_device(
+            db, session, ("admin.access_security.function_permission_policy",))
+        gate = decisions.get("admin.access_security.function_permission_policy")
+        if (str(session.get("role_code", "")).lower() != "owner"
+                or scope["did"] not in owners["authorized_owner_device_ids"]
+                or not gate or not gate.allowed):
+            raise ApiError(403, "OWNER_DEVICE_REQUIRED", "Owner permission required")
+        params = {**scope, "target": target, "code": f"ui.hidden.{target}"}
+        lock = " FOR UPDATE" if db.dialect.name == "mysql" else ""
+        if not db.execute(text("""
+            SELECT device_id FROM org_devices WHERE tenant_id=:tid AND branch_id=:bid
+              AND device_id=:target AND status='active' AND revoked_at IS NULL
+        """ + lock), params).first():
+            raise ApiError(404, "DEVICE_NOT_FOUND", "Choose an active branch device")
+        protected = {"dashboard"}
+        if target in owners["authorized_owner_device_ids"]:
+            protected.update(("administration", "admin"))
+        choices = {r.module_key: r.module_title for r in db.execute(text("""
+            SELECT module_key,module_title FROM org_modules
+            WHERE status='active' ORDER BY display_order,module_key
+        """)) if r.module_key not in protected}
+        version, hidden = device_visibility(db, scope, target)
+        if body is None:
+            return {"version": version, "modules": choices, "hidden": sorted(hidden & choices.keys())}
+        keys = body.get("hidden")
+        if (type(body.get("version")) is not int or not isinstance(keys, list)
+                or len(keys) > len(choices) or any(not isinstance(k, str) or k not in choices for k in keys)):
+            raise ApiError(400, "INVALID_MODULES", "Review the available modules")
+        if body["version"] != version:
+            raise ApiError(409, "VISIBILITY_CHANGED", "Reload device settings before saving")
+        params.update(version=version, now=_now_ms(),
+                      value=json.dumps({"hidden": sorted(set(keys))}))
+        if version:
+            changed = db.execute(text("""
+                UPDATE ops_branch_settings SET value_json=:value,modified_at_ms=:now,
+                  record_version=record_version+1,config_version=config_version+1
+                WHERE tenant_id=:tid AND branch_id=:bid AND setting_code=:code
+                  AND owner_scope='BRANCH' AND deleted_at_ms IS NULL AND record_version=:version
+            """), params)
+            if changed.rowcount != 1:
+                raise ApiError(409, "VISIBILITY_CHANGED", "Reload device settings before saving")
+        else:
+            db.execute(text("""
+                INSERT INTO ops_branch_settings
+                (tenant_id,branch_id,record_uid,setting_code,owner_scope,config_version,
+                 value_json,record_version,modified_at_ms,deleted_at_ms)
+                VALUES (:tid,:bid,:uid_record,:code,'BRANCH',1,:value,1,:now,NULL)
+            """), {**params, "uid_record": uuid4().hex})
+        _write_org_audit(db, scope, "DEVICE_MODULE_VISIBILITY", "success", f"DEVICE_{target}")
+        return {"version": version + 1}
+
+
 def owner_list_permissions(session: dict, args) -> dict:
     """Return branch role/user permission grants and plan eligibility for Owner management UI."""
     target_role = str(args.get("role_code") or "senior_employee").strip().lower()

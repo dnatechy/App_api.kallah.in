@@ -403,6 +403,35 @@ def read_device_assignments(db, scope) -> dict[int, int]:
     return mapping
 
 
+def device_visibility(db, scope, device_id):
+    # Never broadcast per-device preferences as a branch-wide setting.
+    if not _has_table_safe(db, "ops_branch_settings"):
+        return 0, set()
+    row = db.execute(text("""
+        SELECT record_version,value_json FROM ops_branch_settings
+        WHERE tenant_id=:tid AND branch_id=:bid AND owner_scope='BRANCH'
+          AND setting_code=:code AND deleted_at_ms IS NULL
+    """), {**scope, "code": f"ui.hidden.{device_id}"}).mappings().one_or_none()
+    if not row:
+        return 0, set()
+    try:
+        hidden = json.loads(row["value_json"])["hidden"]
+        if not isinstance(hidden, list) or not all(isinstance(k, str) for k in hidden):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ApiError(409, "INVALID_VISIBILITY", "Review device module settings") from None
+    return int(row["record_version"]), set(hidden)
+
+
+def apply_visibility(modules, hidden, owner_device):
+    for module in modules:
+        key = module["module_key"]
+        if key == "dashboard" or (owner_device and key in ("admin", "administration")):
+            continue
+        if key in hidden:
+            module["enabled"] = False
+
+
 def read_branch_settings(db, scope) -> dict[str, dict]:
     """Read approved replicable branch settings from ops_branch_settings."""
     if not _has_table_safe(db, "ops_branch_settings"):
@@ -618,6 +647,8 @@ def snapshot(session, *, catalog_revision=None, notices_revision=None, app_versi
             session_role == "owner"
             and scope["did"] in owner_policy["authorized_owner_device_ids"]
         )
+        _, hidden = device_visibility(db, scope, scope["did"])
+        apply_visibility(modules, hidden, is_owner_device)
         branch_settings = read_branch_settings(db, scope)
         signed_write_lease = _maybe_signed_write_lease(
             scope, plan, decisions, row, expiry, now
