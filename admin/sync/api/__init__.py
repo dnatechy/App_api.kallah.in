@@ -214,11 +214,11 @@ def register(bp, authenticated, body):
                 AND expires_ms>:now AND parameters_json LIKE :reason LIMIT 1""",
                 {**p,"d":did,"inst":d["inst"],"now":now(),"reason":"%Console "+kind+" %"})
             if old:
-                require(kind in ("probe","analyse"), "Request already queued. Check devices first.")
+                require(kind in ("probe","analyse","refresh"), "Request already queued. Check devices first.")
                 job = old[0]
             elif kind == "analyse":
                 job = devices.admin_create_device_db_snapshot(db,actor,did,dict(
-                    include_backup=True,include_raw_db=False,ttl_seconds=600,reason="Console analyse branch"))
+                    include_backup=True,include_raw_db=False,ttl_seconds=1800,reason="Console analyse branch"))
             else:
                 statements = []
                 if kind == "missing":
@@ -278,7 +278,7 @@ def register(bp, authenticated, body):
                     statements=statements,trigger_sync=kind!="probe",reset_checkpoints=False,
                     # A sleeping Android client may poll only on its 15-minute job.
                     # Never extend the authorization window for repairs.
-                    ttl_seconds=1800 if kind == "probe" else 120,reason="Console "+kind+" branch"))
+                    ttl_seconds=1800 if kind in ("probe","refresh") else 120,reason="Console "+kind+" branch"))
             if not old:
                 require((job["tenant_id"],job["branch_id"],job["installation_uid"]) == (tid,bid,d["inst"]))
             auth.audit(db,"sync."+kind,str(job["request_uid"]),"queued",actor)
