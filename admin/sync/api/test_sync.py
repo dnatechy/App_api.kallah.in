@@ -253,6 +253,12 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT command_body,base_revision,state FROM syn_replica_commands WHERE deleted_at_ms IS NULL").fetchall(),[("latest",2,"PENDING")])
         self.assertRaises(ApiError,self.apply,"hosting")
 
+    def test_archived_item_is_never_importable(self):
+        raw=json.dumps(dict(action="archive",fields=dict(item_code="A")))
+        self.db.execute("UPDATE syn_replica_commands SET command_body=?,request_hash=?,aggregate_kind='inv_branch_item',base_revision=0,state='PENDING'",
+            (raw,hashlib.sha256(raw.encode()).hexdigest()))
+        self.assertNotIn("create",project(self.db,1,7,"i")["commands"][0])
+
     def test_local_scope(self):
         report=project(self.db,1,7,"i")
         self.assertEqual(len(report["bills"]),1)

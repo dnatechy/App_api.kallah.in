@@ -63,8 +63,10 @@ def project(db, tenant, branch, installation):
         if cmd["kind"] in EDITABLE:
             payload = json.loads(raw)
             cmd["fields"] = fields(payload)
+            values = payload.get("fields",payload)
             cmd["selectable"] = bool(cmd["fields"] and not payload.get("force_overwrite")
-                and payload.get("action") not in ("delete","remove") and not payload.get("canonical_graph")
+                and payload.get("action") not in ("delete","remove","archive")
+                and isinstance(values,dict) and not values.get("deleted") and not payload.get("canonical_graph")
                 and hashlib.sha256(raw.encode()).hexdigest() == cmd["request_hash"])
     legacy = rows("""SELECT COUNT(*) n FROM syn_queue WHERE branch_uid=?
         AND direction='PUSH' AND status!='SYNCED'""", (str(branch),))[0]["n"]
