@@ -110,6 +110,18 @@ class Boundary(unittest.TestCase):
         with patch("admin.sync.api.bucket_name",return_value="kallah"):
             self.assertEqual(self.call("1/1").status_code,403)
 
+    def test_background_requests_cover_periodic_wake_without_duplicates(self):
+        with patch("app.core.device_crypto.sign_device_command",return_value="test"):
+            for mode in ("probe","refresh","analyse"):
+                payload = dict(mode=mode,head=7,confirm=True)
+                job = self.case.data(self.call("1/1/jobs",payload))["jobs"][0]
+                again = self.case.data(self.call("1/1/jobs",payload))["jobs"][0]
+                self.assertEqual(job["request"],again["request"])
+                with self.case.engine.begin() as db:
+                    ttl = db.execute(text("SELECT expires_ms-created_ms FROM ops_device_commands WHERE request_uid=:id"),
+                                     {"id":job["request"]}).scalar_one()
+                    self.assertEqual(ttl,1800000)
+
     def test_signed_retry_and_session_binding(self):
         with patch("app.core.device_crypto.sign_device_command",return_value="test"):
             job=self.case.data(self.call("1/1/jobs",{"mode":"analyse"}))["jobs"][0]
