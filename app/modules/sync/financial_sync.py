@@ -349,8 +349,8 @@ def _v2_current_sale_prices(entries, uid, action):
     return current
 
 
-def _v2_same_cancelled_sale(db, scope, uid, revision, entries):
-    """A second terminal voided the same version. Compare facts, not local clocks."""
+def _v2_same_sale_revision(db, scope, uid, revision, entries, *, void):
+    """Acknowledge only identical financial facts, including all stable identities."""
     lines = {e["uid_val"] for e in entries if e["table"] == "pos_sale_lines"}
     for entry in entries:
         table, row = entry["table"], entry["row"]
@@ -363,7 +363,7 @@ def _v2_same_cancelled_sale(db, scope, uid, revision, entries):
         elif table in {"pos_sale_lines", "fin_payments"}:
             if row.get("sale_uid") != uid:
                 return False
-            if table == "fin_payments" and row.get("payment_status") != "CANCELLED":
+            if void and table == "fin_payments" and row.get("payment_status") != "CANCELLED":
                 return False
         else:
             return False
@@ -377,7 +377,7 @@ def _v2_same_cancelled_sale(db, scope, uid, revision, entries):
     if not saved:
         return False
     prior = json.loads(saved)
-    if not any(e["table"] == "pos_sales" and e["uid_val"] == uid and e["row"]["status"] == "VOID"
+    if not any(e["table"] == "pos_sales" and e["uid_val"] == uid and e["row"]["status"] == ("VOID" if void else "POSTED")
                for e in prior["canonical_graph"]["rows"]):
         return False
 
@@ -403,11 +403,14 @@ def _v2_apply_financial_graph(
     known = int(identity["server_revision"]) if identity else 0
     if base_revision != known:
         if (domain == "sales_document" and function_key == "sales.billing.post_bill"
-                and body.get("action") == "void_bill" and 0 < base_revision == known - 1):
+                and body.get("action") in ("void_bill", "EDIT_POSTED_BILL")
+                and 0 < base_revision == known - 1):
             _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key)
-            entries = _v2_current_sale_prices(entries, uid, "void_bill")
-            if _v2_same_cancelled_sale(db, scope, uid, known, entries):
-                return "ALREADY_VOID", known, None, None
+            void = body["action"] == "void_bill"
+            if void:
+                entries = _v2_current_sale_prices(entries, uid, "void_bill")
+            if _v2_same_sale_revision(db, scope, uid, known, entries, void=void):
+                return "ALREADY_APPLIED", known, None, None
         return "CONFLICT", None, None, None
     _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key)
     allow_edit_posted_bill = domain == "sales_document" and body.get("action") == "EDIT_POSTED_BILL"

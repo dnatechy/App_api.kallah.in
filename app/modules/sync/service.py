@@ -814,7 +814,7 @@ def v2_commands(session: dict, body: dict) -> dict:
 
                 # Record a replayable receipt for the second device without
                 # advancing the feed or duplicating payments or audit events.
-                if status == "ALREADY_VOID":
+                if status == "ALREADY_APPLIED":
                     status = "APPLIED"
                 log_base_rev = (
                     max(0, int(new_rev) - 1)
@@ -887,6 +887,12 @@ def v2_commands(session: dict, body: dict) -> dict:
                                 pass
                     if cur_rev is not None:
                         receipt_item["server_revision"] = cur_rev
+                    if agg_kind == "sales_document":
+                        conflict_msg = (
+                            f"Bill edited on another device (hosting v{cur_rev}, "
+                            f"local base v{cmd['base_revision']}). Local changes kept for review. "
+                            "Compare both bills before choosing Use Hosting."
+                        )
                     if conflict_msg is not None:
                         receipt_item["error_message"] = conflict_msg
                     elif cur_rev is not None:

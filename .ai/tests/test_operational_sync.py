@@ -2881,6 +2881,32 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar_one(), 1)
             self.assertEqual(float(db.execute(text("SELECT grand_total_amount FROM ops_documents")).scalar_one()), 30)
 
+    def test_two_offline_edits_same_facts_ack_once_different_facts_hold(self):
+        import copy
+        rows = self._tracked_edit(1500)
+        self.applied(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1))
+        def peer(graph, seq):
+            return self._push(
+                {**self.scope, "device_uid": "22", "installation_uid": self.inst_b},
+                self.headers_b, seq, "sales_document", "sale-a", "sales.billing.post_bill",
+                dict(action="EDIT_POSTED_BILL", canonical_graph=dict(version=1, rows=graph)),
+                base_rev=1, actor="32")
+        identical = peer(rows, 1)
+        self.applied(identical)
+        self.assertEqual(identical.json["data"]["receipts"][0]["server_revision"], 2)
+        other = copy.deepcopy(rows)
+        other[0]["row"].update(total_paise=6000, sub_total_paise=6000)
+        other[2]["row"]["amount_paise"] = 6000
+        other[4]["row"].update(unit_price_paise=4000, line_total_paise=6000)
+        conflict = peer(other, 2).json["data"]["receipts"][0]
+        self.assertEqual(conflict["status"], "CONFLICT")
+        self.assertNotIn("Force Sync", conflict["error_message"])
+        self.applied(self.send(self.bill("other"), uid="other", seq=3))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(change_seq) FROM ops_replica_log")).scalar_one(), 3)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 2)
+            self.assertEqual(db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "7.500")
+
     def test_tracked_edit_increment_deducted_once(self):
         rows = self._tracked_edit(1500)
         op = str(uuid4())
