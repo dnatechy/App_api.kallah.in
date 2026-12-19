@@ -2907,6 +2907,62 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 2)
             self.assertEqual(db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "7.500")
 
+    def test_reviewed_peer_edit_rechecks_host_revision_and_replays_once(self):
+        import copy
+        original = self._tracked_edit(1500)
+        self.applied(self.send(original, action="EDIT_POSTED_BILL", seq=2, base_rev=1))
+        changed = copy.deepcopy(original)
+        changed[0]["row"].update(total_paise=6000, sub_total_paise=6000)
+        changed[2]["row"]["amount_paise"] = 6000
+        changed[4]["row"].update(unit_price_paise=4000, line_total_paise=6000)
+
+        def peer(seq, base, op):
+            return self._push(
+                {**self.scope, "device_uid": "22", "installation_uid": self.inst_b},
+                self.headers_b, seq, "sales_document", "sale-a", "sales.billing.post_bill",
+                dict(action="EDIT_POSTED_BILL", canonical_graph=dict(version=1, rows=changed)),
+                base_rev=base, actor="32", op_uid=op)
+
+        conflict = peer(1, 1, str(uuid4())).json["data"]["receipts"][0]
+        self.assertEqual(conflict["status"], "CONFLICT")
+        with self.engine.connect() as db:
+            self.assertEqual(float(db.execute(text("SELECT grand_total_amount FROM ops_documents")).scalar_one()), 45)
+        # An existing posted line ID must never be reused for another price.
+        self.assertEqual(peer(2, 2, str(uuid4())).status_code, 409)
+        from admin.sync.api.resolution import prepare_edit
+        import hashlib
+        # Real POS edits retire lines and allocate fresh line identities.
+        remote = copy.deepcopy(original)
+        remote[4]["deleted"] = True
+        remote[4]["row"]["deleted_at_ms"] = 1700000000250
+        replacement = copy.deepcopy(original[4])
+        replacement["uid_val"] = replacement["row"]["sale_line_uid"] = "peer-line"
+        replacement["row"]["line_no"] = 3
+        remote.append(replacement)
+        self.applied(self.send(remote, action="EDIT_POSTED_BILL", seq=3, base_rev=2))
+        changed[4]["deleted"] = True
+        changed[4]["row"] = copy.deepcopy(remote[4]["row"])
+        local = copy.deepcopy(replacement)
+        local["uid_val"] = local["row"]["sale_line_uid"] = "tablet-line"
+        local["row"].update(unit_price_paise=4000, line_total_paise=6000)
+        changed.append(local)
+        raw = json.dumps(dict(action="EDIT_POSTED_BILL", canonical_graph=dict(version=1, rows=changed)))
+        proof = dict(uid="sale-a",raw=raw,chain=[["o",hashlib.sha256(raw.encode()).hexdigest()]])
+        with self.engine.connect() as db:
+            saved = db.execute(text("SELECT event_body FROM ops_replica_log WHERE result_revision=3 AND result_code='APPLIED'")).scalar_one()
+        prepare_edit(proof, json.loads(saved), 1700000000300)
+        changed = json.loads(proof["replacement"])["canonical_graph"]["rows"]
+        self.assertEqual(proof["moves"], [("tablet-line",3,4)])
+        approved = str(uuid4())
+        self.assertEqual(peer(4, 2, str(uuid4())).json["data"]["receipts"][0]["status"], "CONFLICT")
+        for _ in range(2):
+            self.applied(peer(5, 3, approved))
+        with self.engine.connect() as db:
+            self.assertEqual(float(db.execute(text("SELECT grand_total_amount FROM ops_documents")).scalar_one()), 60)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 1)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar_one(), 2)
+            self.assertEqual(db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "8.500")
+
     def test_tracked_edit_increment_deducted_once(self):
         rows = self._tracked_edit(1500)
         op = str(uuid4())

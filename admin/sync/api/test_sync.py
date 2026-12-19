@@ -127,9 +127,57 @@ class Boundary(unittest.TestCase):
             self.case.browser()
             self.assertEqual(self.call("1/1/jobs",payload).status_code,409)
 
+    def test_reviewed_bill_job_rejects_stale_head_and_binds_snapshot(self):
+        raw=json.dumps(dict(action="EDIT_POSTED_BILL",canonical_graph=dict(version=1,rows=[
+            dict(table="pos_sales",uid_val="bill",row=dict(sale_uid="bill",status="POSTED")),
+            dict(table="pos_sale_lines",uid_val="x",row=dict(sale_uid="bill",line_no=1))])))
+        digest=hashlib.sha256(raw.encode()).hexdigest()
+        def backup(job, ctx, *, reviewed=None):
+            if reviewed is not None:
+                self.assertEqual(reviewed["snapshot"],job["request_uid"])
+                reviewed["raw"]=raw
+            return {"commands":[dict(kind="sales_document",state="CONFLICT",uid="bill",base_revision=1,
+                op="o",request_hash=digest,selectable=True,amount=2000,chain=[["o",digest,1,"CONFLICT"]])]}
+        with patch("app.core.device_crypto.sign_device_command",return_value="test"), patch(
+                "admin.sync.api.load_backup",side_effect=backup):
+            job=self.case.data(self.call("1/1/jobs",{"mode":"analyse"}))["jobs"][0]
+            with self.case.engine.begin() as db:
+                db.execute(text("UPDATE ops_device_commands SET status='COMPLETED',completed_ms=:ts"),
+                           {"ts":int(__import__('time').time()*1000)})
+                db.execute(text("CREATE TABLE syn_replica_identity(tenant_id,branch_id,entity_kind,entity_uid,server_revision)"))
+                db.execute(text("INSERT INTO syn_replica_identity VALUES(1,1,'sales_document','bill',2)"))
+                db.execute(text("CREATE TABLE ops_replica_log(tenant_id,branch_id,aggregate_kind,aggregate_uid,result_revision,result_code,change_seq,deleted_at_ms,event_body)"))
+                db.execute(text("INSERT INTO ops_replica_log VALUES(1,1,'sales_document','bill',2,'APPLIED',7,NULL,:raw)"),{"raw":raw})
+            cmd=self.case.data(self.call("1/1/jobs/"+job["request"]))["report"]["commands"][0]
+            payload=dict(mode="device",head=7,confirm=True,proof=cmd["proof"])
+            self.assertEqual(self.call("1/1/jobs",dict(payload,head=6)).status_code,409)
+            self.assertEqual(self.call("1/1/jobs",payload).status_code,200)
+            self.assertEqual(self.call("1/1/jobs",payload).status_code,409)
+
+    def test_missing_import_requires_unique_signed_creates(self):
+        with patch("app.core.device_crypto.sign_device_command",return_value="test"):
+            job=self.case.data(self.call("1/1/jobs",{"mode":"analyse"}))["jobs"][0]
+            with self.case.engine.begin() as db:
+                db.execute(text("UPDATE ops_device_commands SET status='COMPLETED',completed_ms=:ts"),
+                           {"ts":int(__import__('time').time()*1000)})
+            report={"commands":[dict(kind="customer",state="PENDING",uid="new",base_revision=0,op="o",request_hash="h",create=True)]}
+            with patch("admin.sync.api.load_backup",return_value=report):
+                data=self.case.data(self.call("1/1/jobs/"+job["request"]))
+            token=data["report"]["commands"][0]["proof"]
+            payload=dict(mode="missing",head=7,confirm=True,proof=[token])
+            with patch("admin.sync.api.hosting",return_value=dict(bills=[],revisions=[dict(kind="customer",uid="new")])):
+                self.assertEqual(self.call("1/1/jobs",payload).status_code,409)
+            with patch("admin.sync.api.hosting",return_value=dict(bills=[],revisions=[])):
+                self.assertEqual(self.call("1/1/jobs",dict(payload,proof=[token,token])).status_code,409)
+                self.assertEqual(self.call("1/1/jobs",payload).status_code,200)
+
     def test_canonical_projection(self):
         with self.case.engine.begin() as db:
             for sql in [
+                "CREATE TABLE mst_customers(tenant_id,branch_id,customer_id,client_record_id,customer_name,record_version)",
+                "INSERT INTO mst_customers VALUES(1,1,3,NULL,'Legacy',4)",
+                "CREATE TABLE mst_branch_products(tenant_id,branch_id,product_id,record_version)",
+                "INSERT INTO mst_branch_products VALUES(1,1,45,2),(1,2,46,2)",
                 "CREATE TABLE ops_documents(tenant_id,branch_id,document_id,doc_number,doc_status,grand_total_amount)",
                 "INSERT INTO ops_documents VALUES(1,1,9,'B1','cancelled',10.25),(1,2,9,'foreign','posted',999)",
                 "CREATE TABLE syn_replica_identity(tenant_id,branch_id,entity_kind,entity_uid,host_key,server_revision)",
@@ -142,6 +190,8 @@ class Boundary(unittest.TestCase):
                 db.execute(text(sql))
             result=hosting(db,dict(t=1,b=1))
             self.assertEqual(len(result["bills"]),1)
+            self.assertEqual(len(result["revisions"]),2)
+            self.assertIn("host:bi:1:45",[r["uid"] for r in result["revisions"]])
             bill=result["bills"][0]
             self.assertEqual((bill["status"],bill["amount"],len(bill["lines"])),("VOID",1025,1))
             self.assertEqual(bill["payments"][0]["status"],"CANCELLED")
@@ -203,6 +253,112 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT deleted_at_ms FROM syn_replica_commands").fetchall(),[(None,)])
         self.proof["kind"]="sales_document"
         self.assertRaises(ApiError,self.apply,"device")
+
+    def test_bill_proof_requires_matching_evidence(self):
+        sale = dict(sale_uid="uid",sale_no="B1",status="POSTED",total_paise=2000)
+        line = dict(line_no=1,item_name_snapshot="Bread",qty_milli=1000,unit_price_paise=2000,line_total_paise=2000)
+        payment = dict(method="CASH",payment_status="CONFIRMED",amount_paise=2000)
+        rows = [dict(table=k,row=v) for k,v in (("pos_sales",sale),("pos_sale_lines",line),("fin_payments",payment))]
+        body=json.dumps(dict(action="EDIT_POSTED_BILL",canonical_graph=dict(version=1,rows=rows)))
+        self.db.execute("UPDATE syn_replica_commands SET aggregate_kind='sales_document',aggregate_uid='uid',command_body=?,request_hash=?",
+            (body,hashlib.sha256(body.encode()).hexdigest()))
+        self.assertTrue(project(self.db,1,7,"i")["commands"][0]["selectable"])
+        self.db.execute("UPDATE fin_payments SET amount_paise=1800")
+        self.assertNotIn("selectable",project(self.db,1,7,"i")["commands"][0])
+
+    def test_linked_sale_requeues_only_latest(self):
+        self.db.execute("UPDATE syn_replica_commands SET aggregate_kind='sales_document',aggregate_uid='uid'")
+        self.db.execute("""INSERT INTO syn_replica_commands VALUES
+            (8,'i','o2','h2','sales_document','uid',2,'PENDING',NULL,1,2,'x',1,'f','latest',1,NULL)""")
+        self.proof.update(kind="sales_document",uid="uid",amount=2000,selectable=True,
+            chain=[["o","h",1,"CONFLICT"],["o2","wrong",2,"PENDING"]])
+        self.apply("device")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM syn_replica_commands WHERE deleted_at_ms IS NULL").fetchone()[0],2)
+        self.proof["chain"][1][1]="h2"
+        self.apply("device")
+        self.apply("device")
+        self.assertEqual(self.db.execute("SELECT command_body,base_revision,state FROM syn_replica_commands WHERE deleted_at_ms IS NULL").fetchall(),[("latest",2,"PENDING")])
+        self.assertRaises(ApiError,self.apply,"hosting")
+
+    def test_four_linked_edits_reject_changed_review_then_requeue_latest_once(self):
+        from app.modules.devices.service import _validate_sqlite_repair_params
+        # Another till has already published revision 2 while this till was offline.
+        for rev, amount in enumerate((143000, 100000, 95000, 2000), start=1):
+            graph = [
+                dict(table="pos_sales", row=dict(sale_uid="uid", sale_no="B1",
+                     status="POSTED", total_paise=amount)),
+                dict(table="pos_sale_lines", row=dict(line_no=1, item_name_snapshot="Bread",
+                     qty_milli=1000, unit_price_paise=amount, line_total_paise=amount)),
+                dict(table="fin_payments", row=dict(method="CASH", payment_status="CONFIRMED",
+                     amount_paise=amount)),
+            ]
+            raw = json.dumps(dict(action="EDIT_POSTED_BILL", canonical_graph=dict(version=1, rows=graph)))
+            digest = hashlib.sha256(raw.encode()).hexdigest()
+            if rev == 1:
+                self.db.execute("""UPDATE syn_replica_commands SET aggregate_kind='sales_document',
+                    aggregate_uid='uid',command_body=?,request_hash=?""", (raw, digest))
+            else:
+                self.db.execute("""INSERT INTO syn_replica_commands VALUES
+                    (8,'i',?,?,'sales_document','uid',?,'PENDING',NULL,1,?,'x',1,'f',?,1,NULL)""",
+                    (f"o{rev}", digest, rev, rev, raw))
+        cmd = project(self.db, 1, 7, "i")["commands"][0]
+        self.assertEqual(len(cmd["chain"]), 4)
+        proof = dict(self.proof, **cmd)
+        self.assertRaises(ApiError, statements, proof, "device", 1, 3)
+        ops = _validate_sqlite_repair_params(dict(statements=statements(proof, "device", 2, 3)))["statements"]
+
+        def run():
+            with self.db:
+                for op in ops:
+                    self.db.execute(op["sql"], op["args"])
+            return self.db.execute("""SELECT command_body,base_revision,state FROM syn_replica_commands
+                WHERE deleted_at_ms IS NULL""").fetchall()
+
+        self.db.execute("UPDATE pos_sales SET total_paise=5000 WHERE sale_id=10")
+        self.assertEqual(len(run()), 4)
+        self.db.execute("UPDATE pos_sales SET total_paise=2000 WHERE sale_id=10")
+        self.assertEqual(run(), [(raw, 2, "PENDING")])
+        self.assertEqual(run(), [(raw, 2, "PENDING")])
+
+    def test_reviewed_edit_preserves_peer_line_and_requeues_verified_body(self):
+        from .resolution import prepare_edit, align_lines
+        from app.modules.devices.service import _validate_sqlite_repair_params
+        self.db.execute("ALTER TABLE pos_sale_lines ADD COLUMN sale_line_uid")
+        self.db.execute("UPDATE pos_sale_lines SET sale_line_uid='local'")
+        sale = dict(sale_uid="uid",sale_no="B1",status="POSTED",total_paise=2000)
+        line = dict(sale_uid="uid",sale_line_uid="local",line_no=1,item_name_snapshot="Bread",
+                    qty_milli=1000,unit_price_paise=2000,line_total_paise=2000)
+        pay = dict(method="CASH",payment_status="CONFIRMED",amount_paise=2000)
+        rows = [dict(table=k,row=v,uid_val=u) for k,v,u in (
+            ("pos_sales",sale,"uid"),("pos_sale_lines",line,"local"),("fin_payments",pay,"pay"))]
+        raw = json.dumps(dict(action="EDIT_POSTED_BILL",canonical_graph=dict(version=1,rows=rows)))
+        self.db.execute("""UPDATE syn_replica_commands SET aggregate_kind='sales_document',
+            aggregate_uid='uid',command_body=?,request_hash=?""",(raw,hashlib.sha256(raw.encode()).hexdigest()))
+        proof = dict(self.proof, **project(self.db,1,7,"i")["commands"][0])
+        project(self.db,1,7,"i",reviewed=proof)
+        rows[1].update(uid_val="peer",row=dict(line,sale_line_uid="peer",unit_price_paise=1000,line_total_paise=1000))
+        unsafe = rows + [dict(table="inv_stock_movements",uid_val="peer-only")]
+        self.assertRaises(ApiError, prepare_edit, proof, dict(canonical_graph=dict(rows=unsafe)),3)
+        prepare_edit(proof,dict(canonical_graph=dict(rows=rows)),3)
+        ops = statements(proof,"device",2,3)
+        ops.append(dict(sql="SELECT changes() AS inserted",args=[]))
+        ops.extend(align_lines(proof,ops[1]["args"][0]))
+        for expected in (1,0):
+            with self.db:
+                for op in _validate_sqlite_repair_params(dict(statements=ops))["statements"]:
+                    cursor=self.db.execute(op["sql"],op["args"])
+                    if cursor.description:
+                        self.assertEqual(cursor.fetchone()[0],expected)
+        self.assertEqual(self.db.execute("SELECT line_no FROM pos_sale_lines").fetchone()[0],2)
+        body,digest=self.db.execute("SELECT command_body,request_hash FROM syn_replica_commands WHERE deleted_at_ms IS NULL").fetchone()
+        self.assertEqual(hashlib.sha256(body.encode()).hexdigest(),digest)
+        self.assertTrue(json.loads(body)["canonical_graph"]["rows"][-1]["deleted"])
+
+    def test_archived_item_is_never_importable(self):
+        raw=json.dumps(dict(action="archive",fields=dict(item_code="A")))
+        self.db.execute("UPDATE syn_replica_commands SET command_body=?,request_hash=?,aggregate_kind='inv_branch_item',base_revision=0,state='PENDING'",
+            (raw,hashlib.sha256(raw.encode()).hexdigest()))
+        self.assertNotIn("create",project(self.db,1,7,"i")["commands"][0])
 
     def test_local_scope(self):
         report=project(self.db,1,7,"i")
