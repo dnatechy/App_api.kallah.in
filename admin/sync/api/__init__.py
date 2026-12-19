@@ -233,6 +233,9 @@ def register(bp, authenticated, body):
                             args=[str(tid),str(bid),d["inst"],*[x[k] for x in chunk for k in ("op","hash","kind","uid")]]))
                 if kind in ("hosting","device"):
                     statements = resolution.statements(proof,kind,current,now())
+                    if kind == "device":
+                        # Android rawInsert returns last_insert_id even for some no-op inserts.
+                        statements.append(dict(sql="SELECT changes() AS inserted",args=[]))
                 elif proof:
                     statements.append(dict(sql="""UPDATE syn_replica_commands SET next_attempt_ms=NULL
                         WHERE branch_id IN (SELECT branch_id FROM org_branches WHERE tenant_uid=? AND branch_uid=?)
@@ -280,7 +283,11 @@ def register(bp, authenticated, body):
             stats=rows[-1]["rows"][0]
             result["stats"]={k:stats[k] for k in ("pending","held","legacy","cursor_seq")}
             if len(rows)>1:
-                result["matched"]=rows[0].get("affected_rows",0)>0 and rows[-2].get("affected_rows")==1
+                result["matched"]=rows[0].get("affected_rows",0)>0
+                if reason=="Console device branch":
+                    result["matched"]=result["matched"] and rows[-2].get("rows")==[{"inserted":1}]
+                elif reason=="Console hosting branch":
+                    result["matched"]=result["matched"] and rows[-2].get("affected_rows")==1
             if reason=="Console missing branch":
                 result["matched"]=all(r.get("affected_rows",0)>0 for r in rows[:-1])
             return result
