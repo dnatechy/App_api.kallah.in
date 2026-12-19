@@ -39,7 +39,7 @@ def unpack(blob, tenant, branch, device):
         return encrypted
 
 
-def project(db, tenant, branch, installation):
+def project(db, tenant, branch, installation, *, reviewed=None):
     def rows(sql, args=()):
         cursor = db.execute(sql, args)
         fields = [d[0] for d in cursor.description]
@@ -55,13 +55,18 @@ def project(db, tenant, branch, installation):
     commands = rows("""SELECT aggregate_kind kind,aggregate_uid uid,state,record_uid op,
         request_hash,base_revision, next_attempt_ms,command_body FROM syn_replica_commands
         WHERE branch_id=? AND deleted_at_ms IS NULL AND state!='APPLIED' ORDER BY base_revision,local_seq""", bid)
+    sales = {}
     for cmd in commands:
         raw = cmd.pop("command_body")
+        if cmd["kind"] == "sales_document":
+            sales.setdefault(cmd["uid"], []).append((cmd, raw))
         if cmd["kind"] in EDITABLE:
             payload = json.loads(raw)
             cmd["fields"] = fields(payload)
+            values = payload.get("fields",payload)
             cmd["selectable"] = bool(cmd["fields"] and not payload.get("force_overwrite")
-                and payload.get("action") not in ("delete","remove") and not payload.get("canonical_graph")
+                and payload.get("action") not in ("delete","remove","archive")
+                and isinstance(values,dict) and not values.get("deleted") and not payload.get("canonical_graph")
                 and hashlib.sha256(raw.encode()).hexdigest() == cmd["request_hash"])
     legacy = rows("""SELECT COUNT(*) n FROM syn_queue WHERE branch_uid=?
         AND direction='PUSH' AND status!='SYNCED'""", (str(branch),))[0]["n"]
@@ -87,13 +92,31 @@ def project(db, tenant, branch, installation):
         WHERE s.branch_id=? AND s.deleted_at_ms IS NULL AND p.deleted_at_ms IS NULL
         ORDER BY p.method,p.payment_status,p.amount_paise""", bid):
         index[pay.pop("uid")]["payments"].append(pay)
+    for cmd in commands:
+        if (cmd["kind"] in EDITABLE and cmd.get("selectable") and cmd["state"]=="PENDING"
+                and cmd["base_revision"]==0 and not cmd["uid"].startswith("host:")):
+            cmd["create"]=True
+    for uid, chain in sales.items():
+        if uid in index:
+            if len(chain)==1 and chain[0][0]["state"]=="PENDING" and chain[0][0]["base_revision"]==0:
+                cmd, raw = chain[0]
+                payload = json.loads(raw)
+                if (payload.get("canonical_graph") and not payload.get("force_overwrite")
+                        and payload.get("action") not in ("EDIT_POSTED_BILL","void_bill")
+                        and hashlib.sha256(raw.encode()).hexdigest()==cmd["request_hash"]):
+                    cmd["create"]=True
+            from .resolution import approve_sale
+            approve_sale(chain, index[uid])
+            if reviewed is not None and uid == reviewed["uid"]:
+                require(chain[0][0].get("chain") == reviewed["chain"], "Bill changed. Analyse again.")
+                reviewed["raw"] = chain[-1][1]
     revisions = rows("""SELECT entity_kind kind,entity_uid uid,server_revision revision
         FROM syn_replica_identity WHERE branch_id=? AND entity_kind NOT LIKE 'row:%'
         AND entity_kind!='sales_document'""", bid)
     return dict(bills=bills, commands=commands, cursors=cursors, legacy=legacy, revisions=revisions)
 
 
-def load_backup(job, ctx):
+def load_backup(job, ctx, *, reviewed=None):
     from app.core.database import current_db_env
     # The hosting Python environment is shared. Keep optional native wheels
     # outside the document root in the selected environment's private path.
@@ -137,6 +160,6 @@ def load_backup(job, ctx):
             db.execute("PRAGMA temp_store=MEMORY")
             require(db.execute("PRAGMA cipher_version").fetchone())
             require(db.execute("PRAGMA quick_check").fetchone() == ("ok",))
-            return project(db, tenant, branch, job["installation_uid"])
+            return project(db, tenant, branch, job["installation_uid"], reviewed=reviewed)
         finally:
             db.close()
