@@ -1064,3 +1064,6 @@ DEV POS uses the existing customer/supplier display-name and contact-name column
 - **Follow-up fix (2026-12-13):** Restored `owner`/`manager` fast-path before DB policy lookup in `app/modules/media_sync/service.py` and `app/modules/voice_models/service.py` (while still keeping hardcoded `receipt_font` / voice `model` role-denials removed so any non-owner with granted Admin feature permissions succeeds). Verified `test_app_updates.py` **31/31 passed** (`deploy.sh --dev` pre-deploy gate).
 
 DEV sync recovery | financial_sync.py verifies equivalent concurrent bill edits against the latest event and canonical facts. service.py acknowledges matching retries once and holds divergent edits. Regression in test_operational_sync.py.
+
+## 2026-12-19 Branch sync recovery
+Admin Publish depends on admin/sync/api/__init__.py, analysis.py and resolution.py. Compare legacy customer and branch product keys using snapshot rules. Only signed pending creates are eligible for bulk retry. Reviewed posted bill edits must match snapshot payment, lines, amount and command chain before requeue. Normal sync still validates ledger and policy. No schema changes. Run python -B -m unittest admin.sync.api.test_sync (16 passed on each v01 target). Verify with fresh device snapshots after deployment. A queued job does not confirm server acceptance.
