@@ -1,6 +1,6 @@
 """Sale change transport: bounded delta, scope, idempotency and same-ID edits.
 
-Run with the existing disposable MariaDB business-counter fixture. No test
+Run with the existing disposable SQLite business-counter fixture. No test
 mutates the production database.
 """
 import hashlib
@@ -311,6 +311,10 @@ class SaleChangesTests(unittest.TestCase):
                 WHERE feature_id=(SELECT feature_id FROM org_features
                                   WHERE feature_code='sales.receipt_view')
             """))
+        stale = self.feed(self.watermark())
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json['error']['code'], 'SYNC_POLICY_CHANGED')
+        self.revision = self.fixture.get('/business/capabilities').json['data']['policy_revision']
         scoped = self.feed(self.watermark())
         self.assertEqual(scoped.status_code, 200, scoped.json)
         self.assertFalse(scoped.json['data']['receipt_access'])

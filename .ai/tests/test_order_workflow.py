@@ -12,9 +12,11 @@ class OrderWorkflowTests(unittest.TestCase):
         self.base.setUp()
         self.client, self.engine = self.base.client, self.base.engine
         with self.engine.begin() as db:
-            db.execute(text('ALTER TABLE ops_documents ADD COLUMN source_document_id BIGINT'))
+            # source_document_id already exists in CounterTests.
             db.execute(text('ALTER TABLE ops_documents ADD COLUMN order_stage VARCHAR(24)'))
             for fid, code in enumerate(('orders.view', 'orders.order_queue'), 7800):
+                if db.execute(text('SELECT 1 FROM org_features WHERE feature_code=:code'), {'code': code}).first():
+                    continue
                 db.execute(text("INSERT INTO org_features(feature_id,feature_code,status,is_system_owner_only,min_plan_level) VALUES(:id,:code,'active',0,1)"), {'id': fid, 'code': code})
                 db.execute(text('INSERT INTO org_plan_entitlements VALUES(2,:id,1)'), {'id': fid})
             db.execute(text("UPDATE org_features SET min_plan_level=3 WHERE feature_code IN ('orders.preparation_queue','orders.order_to_invoice')"))
@@ -131,7 +133,7 @@ class OrderWorkflowTests(unittest.TestCase):
         checkout = self.checkout(oid)
         self.assertEqual(self.post(checkout).status_code, 403)
         with self.engine.begin() as db:
-            db.execute(text("INSERT INTO org_branch_feature_overrides VALUES(7,11,7800,0)"))
+            db.execute(text("INSERT INTO org_branch_feature_overrides SELECT 7,11,feature_id,0 FROM org_features WHERE feature_code='orders.view'"))
         self.assertEqual(self.get('/orders').status_code, 403)
         self.assertEqual(self.get('/business/receipts/' + original['operation_id']).status_code, 403)
         with self.engine.begin() as db:

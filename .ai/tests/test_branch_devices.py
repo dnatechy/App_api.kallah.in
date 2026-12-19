@@ -9,7 +9,7 @@ class BranchDeviceTests(unittest.TestCase):
         self.engine,self.client=self.base.engine,self.base.client
         self.headers={'Authorization':'Bearer fixture'}
         with self.engine.begin() as db:
-            for column in ('platform TEXT','device_label TEXT','last_verified_at DATETIME'):
+            for column in ('device_label TEXT','last_verified_at DATETIME'):
                 db.execute(text('ALTER TABLE org_devices ADD COLUMN '+column))
             db.execute(text("UPDATE org_devices SET platform='android',device_label='Synthetic POS'"))
             for fid,code in ((9700,'branches.view'),(9701,'branches.branch_device_list')):

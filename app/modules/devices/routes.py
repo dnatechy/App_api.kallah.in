@@ -209,6 +209,15 @@ def owner_rotate_license():
     return success(service.owner_rotate_license(g.auth_session, body))
 
 
+@blueprint.route("/devices/owner/module-visibility", methods=["GET", "POST"])
+@require_authentication
+def owner_module_visibility():
+    body = request.get_json(silent=True) if request.method == "POST" else None
+    if request.method == "POST" and not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_module_visibility(g.auth_session, request.args.get("device_id"), body))
+
+
 @blueprint.get("/devices/owner/permissions")
 @require_authentication
 def owner_list_permissions():
