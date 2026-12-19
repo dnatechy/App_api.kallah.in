@@ -1,3 +1,18 @@
+## 2026-12-19 - DEV sync module map
+
+Keep existing routes and public service calls. No SQL, new credentials or client contract changes.
+
+| Change | app/modules/sync/ |
+| --- | --- |
+| Request handling, partial receipts, changes, checkpoints | service.py |
+| Protocol and stream limits, branch scope, identity, permissions | replica_contract.py, replica_store.py, replica_policy.py |
+| Branch settings and regional names, inventory, suppliers and CRM | business/branch.py, inventory.py, partners.py |
+| Validate and map financial graphs, ledgers, canonical reads | business/finance/graph.py, validation.py, mapping.py, ledger.py, projection.py |
+| Apply sales, payment, cash and credit writes | financial_sync.py |
+| Signed recovery, record checks, alerts | snapshots.py, record_recovery.py, sync_alerts.py |
+
+112 local tests passed. Owner confirmed receipt of the DEV test email on 6e8e0aa. Recurring cron delivery is unverified. The updated structure still needs a DEV deploy and live check.
+
 ## 2026-12-19 - DEV sync isolation and alerts
 
 Dev_v01 holds an invalid command body or a database constraint failure after scope verification in partial batches. Independent operations continue. Financial writers moved to financial_sync.py. Only read-only console status probes now wait 30 minutes for Android jobs. The web page still stops waiting earlier. Check again for a later reply.
