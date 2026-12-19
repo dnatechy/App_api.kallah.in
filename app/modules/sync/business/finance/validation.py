@@ -17,7 +17,67 @@ from app.modules.sync.replica_contract import _v2_projection_required
 from app.modules.sync.replica_store import _v2_decimal_to_paise, _v2_get_identity
 
 
-def _v2_validate_sale_graph(db, scope, entries, decisions):
+def _posted_stock_matches(db, scope, uid, sale_lines, entries, tracked, editing):
+    """Validate the complete stock history when POS retires posted lines.
+
+    Price edits keep old movements. Increases append only the difference.
+    Never infer or generate stock from totals, or consume the same stock twice.
+    """
+    retired = {key for key, row in sale_lines.items() if row.get("deleted_at_ms") is not None}
+    movements = [e for e in entries if e["table"] == "inv_stock_movements"
+                 and e["row"].get("sale_line_uid") in sale_lines]
+    if not editing and not any(e["row"]["sale_line_uid"] in retired for e in movements):
+        return False
+    doc = _v2_graph_host(db, scope, "row:pos_sales", uid, "ops_documents", "document_id")
+    if doc["doc_status"] != "posted":
+        _v2_projection_required("Sale edit requires a previously posted bill")
+    params = {**scope, "doc": doc["document_id"]}
+    prior = set(db.execute(text("""
+        SELECT i.entity_uid FROM inv_stock_movements m
+        LEFT JOIN syn_replica_identity i ON i.tenant_id=m.tenant_id AND i.branch_id=m.branch_id
+          AND i.entity_kind='row:inv_stock_movements' AND i.host_key=CAST(m.movement_id AS CHAR)
+        WHERE m.tenant_id=:tid AND m.branch_id=:bid AND m.document_id=:doc
+          AND m.movement_type='sale_out'
+    """), params).scalars())
+    prior_lines = set(db.execute(text("""
+        SELECT i.entity_uid FROM ops_document_items l
+        LEFT JOIN syn_replica_identity i ON i.tenant_id=l.tenant_id AND i.branch_id=l.branch_id
+          AND i.entity_kind='row:pos_sale_lines' AND i.host_key=CAST(l.line_id AS CHAR)
+        WHERE l.tenant_id=:tid AND l.branch_id=:bid AND l.document_id=:doc
+    """), params).scalars())
+    # Missing identities also fail closed. No relinking by item or bill number.
+    if not prior_lines or not prior_lines.issubset(sale_lines):
+        _v2_projection_required("Sale edit missing saved lines")
+
+    expected = {}
+    for key, line in sale_lines.items():
+        item = line["item_uid"]
+        if key not in retired and item in tracked:
+            expected[item] = expected.get(item, 0) + line["qty_milli"]
+
+    actual = {}
+    seen = set()
+    for entry in movements:
+        row = entry["row"]
+        key = row["sale_line_uid"]
+        item = row.get("item_uid")
+        delta = row.get("qty_delta_milli")
+        if (key in seen or item != sale_lines[key]["item_uid"] or row.get("reason") != "SALE"
+                or type(delta) is not int or delta >= 0):
+            _v2_projection_required("Invalid sale edit stock leg")
+        seen.add(key)
+        if entry["uid_val"] in prior:
+            # The row writer also checks immutable amounts and line references.
+            prior.remove(entry["uid_val"])
+        elif key in retired or not editing:
+            _v2_projection_required("New stock requires an active edited line")
+        actual[item] = actual.get(item, 0) - delta
+    if prior or actual != expected:
+        _v2_projection_required("Sale stock legs must exactly match saved lines")
+    return True
+
+
+def _v2_validate_sale_graph(db, scope, entries, decisions, *, edited_uid=None):
     sales = {e["uid_val"]: e["row"] for e in entries if e["table"] == "pos_sales"}
     for uid, sale in sales.items():
         if (
@@ -30,10 +90,11 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
             for e in entries
             if e["table"] == "pos_sale_lines"
             and e["row"].get("sale_uid") == uid
-            and not e["row"].get("deleted_at_ms")
+            and e["row"].get("deleted_at_ms") is None
         ]
         if not lines:
             _v2_projection_required("Complete saved sale lines required")
+        tracked = set()
         totals = [0, 0, 0, 0]
         line_nos = set()
         for line in lines:
@@ -52,21 +113,24 @@ def _v2_validate_sale_graph(db, scope, entries, decisions):
             product = _v2_graph_host(
                 db, scope, "inv_product", line.get("item_uid"), "mst_products", "product_id"
             )
-            movements = [
-                e["row"]
-                for e in entries
-                if e["table"] == "inv_stock_movements"
-                and e["row"].get("sale_line_uid") == line["sale_line_uid"]
-            ]
-            if sale["status"] == "POSTED" and product.get("track_stock"):
-                if (
-                    len(movements) != 1
-                    or movements[0].get("qty_delta_milli") != -qty
-                    or movements[0].get("item_uid") != line["item_uid"]
-                ):
-                    _v2_projection_required("Sale stock legs must exactly match saved lines")
-            elif sale["status"] == "DRAFT" and movements:
-                _v2_projection_required("Unexpected sale stock leg")
+            if product.get("track_stock"):
+                tracked.add(line["item_uid"])
+        sale_lines = {e["uid_val"]: e["row"] for e in entries
+                      if e["table"] == "pos_sale_lines" and e["row"].get("sale_uid") == uid}
+        reconciled = sale["status"] == "POSTED" and _posted_stock_matches(
+            db, scope, uid, sale_lines, entries, tracked, uid == edited_uid
+        )
+        if not reconciled and sale["status"] != "VOID":
+            for line in lines:
+                movements = [e["row"] for e in entries if e["table"] == "inv_stock_movements"
+                             and e["row"].get("sale_line_uid") == line["sale_line_uid"]]
+                if sale["status"] == "POSTED" and line["item_uid"] in tracked:
+                    if (len(movements) != 1
+                            or movements[0].get("qty_delta_milli") != -line["qty_milli"]
+                            or movements[0].get("item_uid") != line["item_uid"]):
+                        _v2_projection_required("Sale stock legs must exactly match saved lines")
+                elif sale["status"] == "DRAFT" and movements:
+                    _v2_projection_required("Unexpected sale stock leg")
         header_sub = _v2_graph_int(sale, "sub_total_paise")
         header_disc = _v2_graph_int(sale, "discount_paise")
         header_tax = _v2_graph_int(sale, "tax_paise")

@@ -1,3 +1,9 @@
+## 2026-12-19 - DEV posted bill stock reconciliation
+
+POS retires the original lines and preserves their inventory movements. Check the scoped document's original line and movement identities before accepting a price edit or a quantity increase. Only the incremental stock is new. Keep missing history, excess stock and unsupported decreases held for review. Original posting still requires exact line evidence. No migration or manual re-entry.
+
+123 local tests passed including repeat delivery and peer pull. Tablet POS-C0013-e97737 showed one stock mismatch and four later updates waiting. Live retry remains unverified.
+
 ## 2026-12-19 - DEV sync module map
 
 Keep existing routes and public service calls. No SQL, new credentials or client contract changes.

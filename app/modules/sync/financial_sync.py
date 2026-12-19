@@ -410,7 +410,10 @@ def _v2_apply_financial_graph(
                 return "ALREADY_VOID", known, None, None
         return "CONFLICT", None, None, None
     _v2_validate_financial_authority(db, scope, domain, uid, entries, decisions, function_key)
-    _v2_validate_sale_graph(db, scope, entries, decisions)
+    allow_edit_posted_bill = domain == "sales_document" and body.get("action") == "EDIT_POSTED_BILL"
+    _v2_validate_sale_graph(
+        db, scope, entries, decisions, edited_uid=uid if allow_edit_posted_bill else None
+    )
     draft_documents = set(
         db.execute(
             text(
@@ -421,9 +424,6 @@ def _v2_apply_financial_graph(
     )
     allow_bill_discount = function_key == "sales.billing.apply_bill_discount"
     allow_void_bill = domain == "sales_document" and body.get("action") == "void_bill"
-    allow_edit_posted_bill = (
-        domain == "sales_document" and body.get("action") == "EDIT_POSTED_BILL"
-    )
     if allow_void_bill or allow_edit_posted_bill:
         entries = _v2_current_sale_prices(entries, uid, body["action"])
     for entry in entries:
