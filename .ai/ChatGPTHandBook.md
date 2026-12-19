@@ -610,3 +610,6 @@ Promoted DEV commits `0799143`, `17c8983`, and `ad3ac9d` onto `Test_v01` (preser
 - **Permission-first access** (removed hardcoded `owner`/`manager`/`supervisor` role denials; restored `owner`/`manager` fast-path before DB lookup in `media_sync`/`voice_models` for DB-less R2 unit tests).
 - **Verification (synthetic SQLite / mocked R2):** `test_app_updates.py` **34/34**, `test_operational_sync.py` **42/42**, `test_v1_final_features.py` **3/3** passed.
 - **Pending:** Owner TST hosting deploy (`cd /home/dnatechy/api.kallah.in && bash Scripts/hosting/deploy.sh --tst`) and live TST device acceptance before PRD promotion.
+
+## 2026-12-19 Branch sync recovery
+Admin Publish depends on admin/sync/api/__init__.py, analysis.py and resolution.py. Compare legacy customer and branch product keys using snapshot rules. Only signed pending creates are eligible for bulk retry. Reviewed posted bill edits must match snapshot payment, lines, amount and command chain before requeue. Normal sync still validates ledger and policy. No schema changes. Run python -B -m unittest admin.sync.api.test_sync (16 passed on each v01 target). Verify with fresh device snapshots after deployment. A queued job does not confirm server acceptance.

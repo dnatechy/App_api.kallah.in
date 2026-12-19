@@ -289,3 +289,6 @@ Promoted the 2026-12-14 sync reliability hardening from `Dev_v01` (4 files: `app
 - **Changes**: Promoted Platform-Admin-only silent device DB & `.kallahbackup` snapshot command (`POST /api/v1/admin/devices/<device_id>/db-snapshot`), device presigned upload endpoint (`POST /api/v1/devices/commands/<command_uid>/snapshot-upload-urls`), and completed snapshot presigned GET URLs from `Dev_v01`.
 - **Verification**: `test_v1_final_features.py` (13/13 PASS).
 - **Hosting / Deployment**: Pending `deploy.sh --tst`. Reuses existing `ops_device_commands` table.
+
+## 2026-12-19 Branch sync recovery
+Admin Publish depends on admin/sync/api/__init__.py, analysis.py and resolution.py. Compare legacy customer and branch product keys using snapshot rules. Only signed pending creates are eligible for bulk retry. Reviewed posted bill edits must match snapshot payment, lines, amount and command chain before requeue. Normal sync still validates ledger and policy. No schema changes. Run python -B -m unittest admin.sync.api.test_sync (16 passed on each v01 target). Verify with fresh device snapshots after deployment. A queued job does not confirm server acceptance.
