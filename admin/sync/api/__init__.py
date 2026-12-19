@@ -98,7 +98,26 @@ def hosting(db, p):
     revisions = fetch(db, """SELECT entity_kind kind,entity_uid uid,server_revision revision
         FROM syn_replica_identity WHERE tenant_id=:t AND branch_id=:b AND entity_kind NOT LIKE 'row:%'
         AND entity_kind!='sales_document'""", p)
+    # Mirror snapshot identifiers even before the first replica write.
+    from app.modules.business_counter.customer import legacy_client
     by_key = {(r["kind"],r["uid"]):r for r in revisions}
+    for row in fetch(db, """SELECT c.customer_id,c.client_record_id,c.customer_name,c.record_version
+        FROM mst_customers c LEFT JOIN syn_replica_identity i ON i.tenant_id=c.tenant_id
+        AND i.branch_id=c.branch_id AND i.entity_kind='customer' AND i.host_key=CAST(c.customer_id AS CHAR)
+        WHERE c.tenant_id=:t AND c.branch_id=:b AND i.entity_uid IS NULL""", p):
+        uid = row["client_record_id"] or legacy_client(dict(tid=p["t"],bid=p["b"]),row["customer_id"])
+        by_key.setdefault(("customer",uid),dict(kind="customer",uid=uid,
+            revision=int(row["record_version"]),fields=fields(row)))
+    mapped = {str(r["host_key"]) for r in fetch(db, """SELECT host_key FROM syn_replica_identity
+        WHERE tenant_id=:t AND branch_id=:b AND entity_kind='inv_branch_item'""",p)}
+    for row in fetch(db, """SELECT product_id,record_version FROM mst_branch_products
+        WHERE tenant_id=:t AND branch_id=:b""",p):
+        key = f"{p['b']}:{row['product_id']}"
+        if key not in mapped:
+            uid = "host:bi:"+key
+            by_key.setdefault(("inv_branch_item",uid),dict(kind="inv_branch_item",uid=uid,
+                revision=int(row["record_version"] or 1)))
+    revisions = list(by_key.values())
     for r in fetch(db, """SELECT l.aggregate_kind kind,l.aggregate_uid uid,l.event_body
         FROM ops_replica_log l JOIN syn_replica_identity i ON i.tenant_id=l.tenant_id
         AND i.branch_id=l.branch_id AND i.entity_kind=l.aggregate_kind AND i.entity_uid=l.aggregate_uid
@@ -138,9 +157,31 @@ def register(bp, authenticated, body):
         p, ctx = context(db, tid, bid)
         data = body()
         kind = data.get("mode")
-        require(kind in ("probe", "analyse", "refresh", "retry", "device", "hosting"), "Invalid request")
+        require(kind in ("missing", "probe", "analyse", "refresh", "retry", "device", "hosting"), "Invalid request")
         require(ctx["branch_status"] == ctx["tenant_status"] == "active", "Branch is inactive")
         targets = [d for d in inventory(db,p) if active(d)]
+        batches = {}
+        if kind == "missing":
+            require(data.get("confirm") is True and str(data.get("head")) == str(ctx["replica_head_seq"]),
+                    "Branch changed. Analyse again.")
+            tokens = data.get("proof")
+            require(isinstance(tokens,list) and 1 <= len(tokens) <= 200,"Select up to 200 records")
+            view = hosting(db,p)
+            seen = {(r["kind"],r["uid"]) for r in view["revisions"]}
+            seen.update(("sales_document",r["uid"]) for r in view["bills"])
+            for token in tokens:
+                try:
+                    item = ticket(actor).loads(token,max_age=600)
+                except (BadData,TypeError):
+                    raise ApiError(409,"STALE_REVIEW","Analyse again before importing") from None
+                key = item["kind"],item["uid"]
+                require((item["t"],item["b"]) == (tid,bid) and item["head"] == ctx["replica_head_seq"]
+                    and item["state"] == "PENDING" and item["base"] == 0 and key not in seen
+                    and item.get("create"),"Record changed or already present. Analyse again.")
+                seen.add(key)
+                batches.setdefault((item["d"],item["inst"]),[]).append(item)
+            targets = [d for d in targets if (d["device_id"],d["inst"]) in batches]
+            require(len(targets)==len(batches),"Device activation changed")
         require(targets, "No activated devices")
         if kind in ("retry","refresh","device","hosting"):
             require(data.get("confirm") is True, "Confirm this action")
@@ -157,6 +198,8 @@ def register(bp, authenticated, body):
             rev = fetch(db, """SELECT server_revision FROM syn_replica_identity WHERE tenant_id=:t
                 AND branch_id=:b AND entity_kind=:kind AND entity_uid=:uid""", {**p,**proof})
             current = rev[0]["server_revision"] if rev else 0
+            if proof["kind"] == "sales_document" and kind != "retry":
+                require(kind == "device" and proof.get("chain") and proof.get("selectable"))
             if kind=="retry":
                 require(proof["state"]=="PENDING" and current == proof["base"],
                         "Hosting has another version. Retry cannot overwrite it.")
@@ -178,6 +221,16 @@ def register(bp, authenticated, body):
                     include_backup=True,include_raw_db=False,ttl_seconds=600,reason="Console analyse branch"))
             else:
                 statements = []
+                if kind == "missing":
+                    group = batches[(did,d["inst"])]
+                    for start in range(0,len(group),20):
+                        chunk = group[start:start+20]
+                        matches = " OR ".join(["(record_uid=? AND request_hash=? AND aggregate_kind=? AND aggregate_uid=?)"]*len(chunk))
+                        statements.append(dict(sql="""UPDATE syn_replica_commands SET next_attempt_ms=NULL
+                            WHERE branch_id IN (SELECT branch_id FROM org_branches WHERE tenant_uid=? AND branch_uid=?)
+                            AND installation_uid=? AND state='PENDING' AND deleted_at_ms IS NULL
+                            AND base_revision=0 AND (""" + matches + ")",
+                            args=[str(tid),str(bid),d["inst"],*[x[k] for x in chunk for k in ("op","hash","kind","uid")]]))
                 if kind in ("hosting","device"):
                     statements = resolution.statements(proof,kind,current,now())
                 elif proof:
@@ -214,7 +267,7 @@ def register(bp, authenticated, body):
         require(len(jobs)==1)
         j=jobs[0]
         reason=json.loads(j["parameters_json"]).get("reason","")
-        require(reason in {"Console "+k+" branch" for k in ("probe","analyse","retry","refresh","device","hosting")})
+        require(reason in {"Console "+k+" branch" for k in ("probe","analyse","retry","refresh","device","hosting","missing")})
         if j["status"]!="COMPLETED":
             return {"status":"EXPIRED" if j["expires_ms"]<now() else j["status"]}
         require(j["completed_ms"] >= now()-600000,"Snapshot expired. Analyse again.")
@@ -225,7 +278,9 @@ def register(bp, authenticated, body):
             stats=rows[-1]["rows"][0]
             result["stats"]={k:stats[k] for k in ("pending","held","legacy","cursor_seq")}
             if len(rows)>1:
-                result["matched"]=rows[0].get("affected_rows")==1
+                result["matched"]=rows[0].get("affected_rows",0)>0 and rows[-2].get("affected_rows")==1
+            if reason=="Console missing branch":
+                result["matched"]=all(r.get("affected_rows",0)>0 for r in rows[:-1])
             return result
         require(j["query_id"]=="device.upload_db_snapshot" and reason=="Console analyse branch")
         return result,j,ctx
@@ -253,5 +308,5 @@ def register(bp, authenticated, body):
             if cmd["state"]=="PENDING" or (cmd["state"]=="CONFLICT" and cmd.get("selectable")):
                 cmd["proof"] = signer.dumps(dict(t=tid,b=bid,d=job["device_id"],inst=job["installation_uid"],
                     kind=cmd["kind"],uid=cmd["uid"],op=op,hash=digest,base=cmd["base_revision"],
-                    state=cmd["state"],head=ctx["replica_head_seq"],selectable=cmd.get("selectable",False)))
+                    state=cmd["state"],create=cmd.get("create",False),chain=cmd.pop("chain",None),amount=cmd.get("amount"),head=ctx["replica_head_seq"],selectable=cmd.get("selectable",False)))
         return success({**result,"report":report})
