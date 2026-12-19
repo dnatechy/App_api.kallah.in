@@ -2851,6 +2851,104 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             self.assertEqual(db.execute(text("SELECT doc_status FROM ops_documents")).scalar_one(), "cancelled")
             self.assertEqual(db.execute(text("SELECT payment_status FROM fin_payments")).scalar_one(), "void")
 
+    def _tracked_edit(self, qty=1000):
+        import copy
+
+        with self.engine.begin() as db:
+            db.execute(text("ALTER TABLE ops_document_items ADD COLUMN deleted_at_ms BIGINT"))
+        rows = self.bill()
+        self.applied(self.send(rows))
+        line = copy.deepcopy(rows[1])
+        rows[1]["deleted"] = True
+        rows[1]["row"]["deleted_at_ms"] = 1700000000150
+        line["uid_val"] = line["row"]["sale_line_uid"] = "replacement"
+        total = qty * 3
+        line["row"].update(line_no=2, qty_milli=qty, unit_price_paise=3000, line_total_paise=total)
+        rows.append(line)
+        rows[0]["row"].update(sub_total_paise=total, total_paise=total)
+        rows[2]["row"]["amount_paise"] = total
+        if qty > 1000:
+            delta = copy.deepcopy(rows[3])
+            delta["uid_val"] = delta["row"]["movement_uid"] = "delta"
+            delta["row"].update(sale_line_uid="replacement", qty_delta_milli=1000 - qty)
+            rows.append(delta)
+        return rows
+
+    def test_tracked_edit_price_only_keeps_original_stock(self):
+        rows = self._tracked_edit()
+        self.applied(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar_one(), 1)
+            self.assertEqual(float(db.execute(text("SELECT grand_total_amount FROM ops_documents")).scalar_one()), 30)
+
+    def test_two_offline_edits_same_facts_ack_once_different_facts_hold(self):
+        import copy
+        rows = self._tracked_edit(1500)
+        self.applied(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1))
+        def peer(graph, seq):
+            return self._push(
+                {**self.scope, "device_uid": "22", "installation_uid": self.inst_b},
+                self.headers_b, seq, "sales_document", "sale-a", "sales.billing.post_bill",
+                dict(action="EDIT_POSTED_BILL", canonical_graph=dict(version=1, rows=graph)),
+                base_rev=1, actor="32")
+        identical = peer(rows, 1)
+        self.applied(identical)
+        self.assertEqual(identical.json["data"]["receipts"][0]["server_revision"], 2)
+        other = copy.deepcopy(rows)
+        other[0]["row"].update(total_paise=6000, sub_total_paise=6000)
+        other[2]["row"]["amount_paise"] = 6000
+        other[4]["row"].update(unit_price_paise=4000, line_total_paise=6000)
+        conflict = peer(other, 2).json["data"]["receipts"][0]
+        self.assertEqual(conflict["status"], "CONFLICT")
+        self.assertNotIn("Force Sync", conflict["error_message"])
+        self.applied(self.send(self.bill("other"), uid="other", seq=3))
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(change_seq) FROM ops_replica_log")).scalar_one(), 3)
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_payments")).scalar_one(), 2)
+            self.assertEqual(db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "7.500")
+
+    def test_tracked_edit_increment_deducted_once(self):
+        rows = self._tracked_edit(1500)
+        op = str(uuid4())
+        for _ in range(2):
+            self.applied(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1, op_uid=op))
+        with self.engine.connect() as db:
+            self.assertEqual(tuple(db.execute(text("SELECT COUNT(*),SUM(quantity_change) FROM inv_stock_movements")).one()), (2, -1.5))
+
+            self.assertEqual(db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "8.500")
+        changes = self.client.get(
+            "/api/v1/sync/v2/changes", headers=self.headers_b,
+            query_string={**self.scope, "device_uid": "22", "installation_uid": self.inst_b,
+                          "stream": "page:sales", "filter_version": 1, "after": 0},
+        )
+        self.assertEqual(changes.status_code, 200, changes.json)
+        peer = changes.json["data"]["changes"][-1]["aggregate"]["canonical_graph"]["rows"]
+        self.assertEqual(sum(e["row"]["qty_delta_milli"] for e in peer
+                             if e["table"] == "inv_stock_movements"), -1500)
+        self.assertEqual([e["row"]["qty_milli"] for e in peer
+                          if e["table"] == "pos_sale_lines" and not e["deleted"]], [1500])
+
+    def test_tracked_edit_rejects_changed_history_and_missing_lines(self):
+        rows = self._tracked_edit(1500)
+        rows[3]["row"]["qty_delta_milli"] = -900
+        rows[-1]["row"]["qty_delta_milli"] = -600
+        self.assertEqual(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1).status_code, 409)
+        rows.pop(3)
+        rows.pop(1)
+        rows[-1]["row"]["qty_delta_milli"] = -1500
+        self.assertEqual(self.send(rows, action="EDIT_POSTED_BILL", seq=3, base_rev=1).status_code, 409)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT on_hand_qty FROM inv_stock_balances")).scalar_one(), "9.000")
+
+    def test_tracked_edit_rejects_double_charge_or_missing_history(self):
+        rows = self._tracked_edit(1500)
+        rows[-1]["row"]["qty_delta_milli"] = -1500
+        self.assertEqual(self.send(rows, action="EDIT_POSTED_BILL", seq=2, base_rev=1).status_code, 409)
+        rows.pop(3)
+        self.assertEqual(self.send(rows, action="EDIT_POSTED_BILL", seq=3, base_rev=1).status_code, 409)
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM inv_stock_movements")).scalar_one(), 1)
+
     def test_edited_then_voided_sale_with_retired_lines_on_two_terminals(self):
         import copy
 

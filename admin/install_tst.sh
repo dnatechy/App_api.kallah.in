@@ -7,7 +7,7 @@ py="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
 zip="$HOME/KALLAH-Admin-TST.zip"
 private="$HOME/.kallah-private/admin-sync"
 cd "$root/tst"
-[[ "$(git branch --show-current)" == Test_v01 && "$(git -C .. branch --show-current)" == Hosting_v01 ]]
+[[ "$(git branch --show-current)" == Tst_v02 && "$(git -C .. branch --show-current)" == Hosting_v01 ]]
 [[ -f "$web/index.html" && -f "$zip" && ! -L "$web" && ! -L "$zip" ]] || { echo STOP_CHECK_WEB_ROOT_AND_ZIP; exit 1; }
 [[ ! -e "$web/tst" && ! -L "$web/tst" ]] || { echo STOP_EXISTING_ADMIN_TST; exit 1; }
 [[ "$(sha256sum "$zip" | cut -d' ' -f1)" == "$1" ]] || { echo STOP_ARCHIVE_CHANGED; exit 1; }

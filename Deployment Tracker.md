@@ -131,3 +131,6 @@ Local console 9/9, operational 46/46, TST web build and ZIP verified. SHA256 8e4
 
 ### ADMIN-SSO-TST-20261218
 Dev_v01@3fbb3253aef4519029e28fcc4c334e249c64b69a -> Test_v01@25237ae21c00bbaed9db03f302c8306e8b41fd98 SELF:ADMIN-SSO-TST-20261218. Owner confirmed DEV OTP/status/analysis. Scoped Admin issuer validation, sync UI/API layout and checkpoint fixes. Publish DEV source 97ee415. Hosting and cross-environment tests pending. No DDL.
+
+### PROM-V02-API-20261219
+Dev_v02@efdebeb3ad4ec902863e1db1f35837c5813608e3 -> Tst_v02 base Test_v01@ec5d32b653145a94bf4d5ea163d4aba0b15e9dff SELF:PROM-V02-API-20261219. Bill recovery, financial sync modules, scoped TST mail alerts, device probe timing, v02 checkout guards. TST installer and DB isolation retained. Combined API tests 111 PASS. No SQL. Owner approved Git migration. Live acceptance pending. Rollback by reviewed revert of this promotion.

@@ -756,7 +756,7 @@ class ReceiptFontMediaTests(unittest.TestCase):
 
     def test_font_upload_rejects_staff_mixed_media_extensions_and_oversize(self):
         from app.core.errors import ApiError
-        with self.assertRaises(ApiError) as denied:
+        with patch("app.core.database.get_engine"), patch("app.core.business_access.load_business_policy", return_value=(None, None, {})), self.assertRaises(ApiError) as denied:
             self.media.create_upload_url({**self.session, "role_code": "cashier"}, self.payload())
         self.assertEqual(denied.exception.status, 403)
         for changes in ({"extension": "png"}, {"entity_kind": "branch"},
@@ -981,6 +981,7 @@ class LocalDevIsolationTests(unittest.TestCase):
                 self.assertEqual(config.hosted_environment_identity(),
                     {"environment": "dev", "api_base_url": "https://local-dev.kallah.invalid/dev"})
 
+    @patch.dict(os.environ, KALLAH_DEPLOY_ENV="dev")
     def test_local_configuration_accepts_only_loopback_or_rfc1918_host(self):
         from app.core import config
         for address in ("127.0.0.1", "192.168.1.13", "10.1.2.3", "172.16.1.10"):

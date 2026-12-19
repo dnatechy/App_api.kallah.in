@@ -16,8 +16,8 @@ require_environment_repo() {
   local base actual_branch
   base="$(cd -- "$HOME/api.kallah.in" && pwd -P)" || fail "Hosting root not found."
   case "$(pwd -P)" in
-    "$base/dev") DEPLOY_ENV=DEV; DEPLOY_BRANCH=Dev_v01 ;;
-    "$base/tst") DEPLOY_ENV=TST; DEPLOY_BRANCH=Test_v01 ;;
+    "$base/dev") DEPLOY_ENV=DEV; DEPLOY_BRANCH=Dev_v02 ;;
+    "$base/tst") DEPLOY_ENV=TST; DEPLOY_BRANCH=Tst_v02 ;;
     "$base/prd") DEPLOY_ENV=PRD; DEPLOY_BRANCH=prd_v01 ;;
     *) fail "Unapproved checkout location. Legacy production root is intentionally excluded." ;;
   esac

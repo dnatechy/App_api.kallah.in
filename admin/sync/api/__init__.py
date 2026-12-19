@@ -197,7 +197,9 @@ def register(bp, authenticated, body):
                     args=[str(bid),d["inst"],str(tid),str(bid),str(tid),str(bid)]))
                 job = devices.admin_create_device_sqlite_repair(db,actor,did,dict(
                     statements=statements,trigger_sync=kind!="probe",reset_checkpoints=False,
-                    ttl_seconds=120,reason="Console "+kind+" branch"))
+                    # A sleeping Android client may poll only on its 15-minute job.
+                    # Never extend the authorization window for repairs.
+                    ttl_seconds=1800 if kind == "probe" else 120,reason="Console "+kind+" branch"))
             if not old:
                 require((job["tenant_id"],job["branch_id"],job["installation_uid"]) == (tid,bid,d["inst"]))
             auth.audit(db,"sync."+kind,str(job["request_uid"]),"queued",actor)
