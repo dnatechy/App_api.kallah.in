@@ -6,7 +6,7 @@
 [submodule "tst"]
     path = tst
     url = ./
-    branch = Test_v01
+	branch = Tst_v02
     ignore = all
 [submodule "prd"]
     path = prd
