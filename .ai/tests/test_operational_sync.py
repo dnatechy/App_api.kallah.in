@@ -3153,6 +3153,56 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             "local": rows, "repair": mode, "repair_token": token, **overrides,
         })
 
+    def test_refresh_indexes_branch_and_inserts_missing_once(self):
+        def check(uids, **scope):
+            return self.client.post("/api/v1/sync/v2/record-check", headers=self.headers_a,
+                json={**self.scope, **scope, "aggregate_kind":"sales_document",
+                      "aggregate_uid":"sale-a", "local":{"posted_uids":uids}})
+        self.assertEqual(check(["sale-a"], branch_uid="99").status_code, 403)
+        self.assertEqual(check(["sale-a"]*251).status_code, 400)
+        self.assertEqual(check(["sale-a"]).json["data"]["missing_uids"], ["sale-a"])
+        rows = self.bill()
+        first = self.repair(rows, "preview_missing")
+        self.assertEqual(first.status_code, 200, first.json)
+        token = first.json["data"]["repair_token"]
+        second = self.repair(rows, "preview_missing").json["data"]["repair_token"]
+        self.assertEqual(self.repair(rows, "apply", token).status_code, 409)
+        saved = self.repair(rows, "insert_missing", token)
+        self.assertEqual(saved.status_code, 200, saved.json)
+        self.assertEqual(self.repair(rows, "insert_missing", token).json["data"], saved.json["data"])
+        self.assertEqual(self.repair(rows, "insert_missing", second).status_code, 409)
+        self.assertEqual(self.repair(rows, "preview_missing").status_code, 409)
+        self.assertEqual(check(["sale-a","sale-b"]).json["data"]["missing_uids"], ["sale-b"])
+        with self.engine.connect() as db:
+            for table in ("ops_documents", "ops_document_items", "fin_payments", "inv_stock_movements", "ops_replica_log"):
+                self.assertEqual(db.execute(text("SELECT COUNT(*) FROM "+table)).scalar_one(), 1)
+
+    def test_refresh_does_not_confirm_pending_upi(self):
+        rows = self.bill()
+        rows[0]["row"]["sale_no"] = "POS-B0517-sample"
+        rows[2]["row"].update(method="UPI", payment_status="PENDING")
+        preview = self.repair(rows, "preview_missing")
+        self.assertEqual(preview.status_code, 200, preview.json)
+        saved = self.repair(rows, "insert_missing", preview.json["data"]["repair_token"])
+        self.assertEqual(saved.status_code, 200, saved.json)
+        with self.engine.connect() as db:
+            pay = db.execute(text("SELECT payment_status,payment_method FROM fin_payments")).one()
+            self.assertEqual((pay[0].lower(),pay[1].lower()), ("pending","upi"))
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM fin_cash_entries")).scalar_one(), 0)
+
+    def test_refresh_rejects_retired_colliding_or_nonposted_sales(self):
+        for status in ("DRAFT", "VOID"):
+            rows = self.bill()
+            rows[0]["row"]["status"] = status
+            self.assertEqual(self.repair(rows, "preview_missing").status_code, 409)
+        self.applied(self.send(self.bill()))
+        other = self.bill("sale-b")
+        other[0]["row"]["sale_no"] = "sale-a"
+        self.assertEqual(self.repair(other, "preview_missing", aggregate_uid="sale-b").status_code, 409)
+        with self.engine.begin() as db:
+            db.execute(text("DELETE FROM ops_documents"))
+        self.assertEqual(self.repair(self.bill(), "preview_missing").status_code, 409)
+
     def test_manual_record_repair_inserts_missing_bill_once(self):
         rows = self.bill()
         preview = self.repair(rows)
