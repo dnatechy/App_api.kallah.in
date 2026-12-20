@@ -2230,6 +2230,10 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             plan = db.execute(
                 text("SELECT plan_id FROM org_licenses WHERE branch_id=11 LIMIT 1")
             ).scalar_one()
+            # Employee peer needs the parent view as well as the checkout actions.
+            db.execute(text("INSERT INTO org_tenant_role_permissions "
+                            "SELECT 7,11,32,'employee',feature_id,1 FROM org_features "
+                            "WHERE feature_code='sales.view'"))
             keys = [
                 "sales.billing.post_bill",
                 "customers.customer_directory.add_customer",
@@ -2445,6 +2449,21 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
     def applied(self, response):
         self.assertEqual(response.status_code, 200, response.json)
         self.assertEqual(response.json["data"]["receipts"][0]["status"], "APPLIED", response.json)
+
+    def test_employee_sale_requires_view_even_with_post_grant(self):
+        with self.engine.begin() as db:
+            db.execute(text("UPDATE org_tenant_role_permissions SET is_allowed=0 "
+                            "WHERE tenant_id=7 AND branch_id=11 AND user_id=32 "
+                            "AND feature_id IN (SELECT feature_id FROM org_features "
+                            "WHERE feature_code='sales.view')"))
+        result = self._push(
+            {**self.scope, "device_uid": "22", "installation_uid": self.inst_b},
+            self.headers_b, 1, "sales_document", "sale-a", "sales.billing.post_bill",
+            dict(action="post", canonical_graph=dict(version=1, rows=self.bill())),
+            actor="32")
+        self.assertEqual(result.json["data"]["receipts"][0]["status"], "REJECTED")
+        with self.engine.connect() as db:
+            self.assertEqual(db.execute(text("SELECT COUNT(*) FROM ops_documents")).scalar_one(), 0)
 
     def test_record_check_uses_canonical_bill_and_payment_rows(self):
         rows = self.bill()

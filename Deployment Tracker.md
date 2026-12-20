@@ -134,3 +134,7 @@ Dev_v01@3fbb3253aef4519029e28fcc4c334e249c64b69a -> Test_v01@25237ae21c00bbaed9d
 
 ### PROM-V02-API-20261219
 Dev_v02@efdebeb3ad4ec902863e1db1f35837c5813608e3 -> Tst_v02 base Test_v01@ec5d32b653145a94bf4d5ea163d4aba0b15e9dff SELF:PROM-V02-API-20261219. Bill recovery, financial sync modules, scoped TST mail alerts, device probe timing, v02 checkout guards. TST installer and DB isolation retained. Combined API tests 111 PASS. No SQL. Owner approved Git migration. Live acceptance pending. Rollback by reviewed revert of this promotion.
+
+### 2026-12-20 | Tst_v02 | Legacy Sales visibility
+- Enforce the parent module for sales.* entries in legacy Sales groups without explicit module codes. Explicit modules still take precedence. No migration.
+- 122 isolated tests passed including revoked visibility, branch overrides, conflict recovery and financial sync. Hosting rollout and live employee verification pending.
