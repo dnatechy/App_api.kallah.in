@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+from datetime import datetime
 
 from sqlalchemy import bindparam, text
 
@@ -15,6 +17,7 @@ from app.modules.sync.business.finance.graph import (
     _v2_financial_key,
     _v2_financial_permission,
     _v2_graph_host,
+    _v2_graph_stamp,
     _v2_graph_uid,
 )
 from app.modules.sync.business.finance.mapping import _v2_graph_mapped_values
@@ -210,6 +213,50 @@ def _missing_sales(db, scope, uids):
     return [uid for uid in uids if uid not in present]
 
 
+def _ambiguous_sales(db, scope, candidates):
+    """A new register series can reuse old display numbers after a reset."""
+    tagged = {}
+    for uid, (number, created) in candidates.items():
+        match = re.match(r"^POS-?([A-Z]+)([0-9]+)(?:-|$)", str(number).strip().upper())
+        if match:
+            series, digits = match.groups()
+            tagged[uid] = (series, digits.lstrip("0").zfill(4), created)
+    if not tagged:
+        return set()
+    # Read just the requested display numbers and the start of each series.
+    keys = {s + n for s, n, _ in tagged.values()} | {s + "0001" for s, _, _ in tagged.values()}
+    params = dict(scope)
+    filters = []
+    for size in sorted({len(k) for k in keys}):
+        labels = []
+        for key in sorted(k for k in keys if len(k) == size):
+            label = "tag" + str(len(params))
+            params[label] = key
+            labels.append(":" + label)
+        filters.append(f"SUBSTR(REPLACE(UPPER(doc_number),'POS-','POS'),4,{size}) IN ({','.join(labels)})")
+    rows = db.execute(text("""
+        SELECT doc_number,document_at FROM ops_documents
+        WHERE tenant_id=:tid AND branch_id=:bid AND doc_type='sale'
+          AND doc_number LIKE 'POS%'
+          AND (""" + " OR ".join(filters) + ")"), params)
+    seen, starts = set(), {}
+    for number, stamp in rows:
+        match = re.match(r"^POS-?([A-Z]+)([0-9]+)(?:-|$)", str(number).strip().upper())
+        if not match:
+            continue
+        series, digits = match.groups()
+        key = series + digits.lstrip("0").zfill(4)
+        if key not in keys:
+            continue
+        seen.add(key)
+        if key == series + "0001" and stamp:
+            when = stamp if isinstance(stamp, datetime) else datetime.fromisoformat(str(stamp))
+            starts[series] = max(when, starts.get(series, when))
+    return {uid for uid, (series, digits, created) in tagged.items()
+            if series + digits in seen or (series in starts and
+               (type(created) is not int or _v2_graph_stamp(created) < starts[series]))}
+
+
 def _require_new_bill(db, scope, uid, entries, identity, before):
     # Called under the branch lock. Never resurrect a retired bill, overwrite
     # another device's version or turn a partial projection into a second sale.
@@ -231,7 +278,7 @@ def _require_new_bill(db, scope, uid, entries, identity, before):
           AND aggregate_kind IN ('sales_source','sales_document','manual_record_repair')
           AND aggregate_uid=:sale LIMIT 1
     """), {**scope, "number": number, "key": _v2_financial_key("sale", uid), "sale": uid}).first()
-    if prior:
+    if prior or _ambiguous_sales(db, scope, {uid: (number, sale.get("created_at_ms"))}):
         raise ApiError(409, "REPAIR_REVIEW_REQUIRED", "Existing bill evidence needs review")
     for e in entries:
         if e["table"] in ("pos_sale_lines", "fin_payments", "inv_stock_movements",
@@ -415,7 +462,15 @@ def v2_record_check(session: dict, body: dict, *, get_engine) -> dict:
             raise ApiError(403, "RECORD_CHECK_FORBIDDEN", "Record access is unavailable")
         if domain == "sales_document" and isinstance(local, dict) and "posted_uids" in local:
             missing = _missing_sales(db, scope, local["posted_uids"])
-            return {**reply, "status": "inventory", "missing_uids": missing}
+            hints = local.get("bill_hints", {})
+            if not isinstance(hints, dict) or len(hints) > 250:
+                raise ApiError(400, "INVALID_RECORD", "Invalid bill metadata")
+            held = _ambiguous_sales(db, scope, {
+                key: pair for key in missing if isinstance((pair := hints.get(key)), list)
+                and len(pair) == 2 and isinstance(pair[0], str)
+            })
+            return {**reply, "status": "inventory", "missing_uids": missing,
+                    "review_uids": sorted(held)}
         if domain == "customer":
             if not isinstance(local, dict):
                 raise ApiError(400, "INVALID_RECORD", "Customer fields are required")
