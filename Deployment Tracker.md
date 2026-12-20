@@ -95,3 +95,7 @@ Repository: **dnatechy/App_api.kallah.in**; this checkout: **DEV / Dev_v01**. Le
 - TST 5554 reached the API after DNS recovery. Direct R2 upload still failed TLS. POS dashboard showed All synced. No evidence of a corrupt backup.
 - Authenticated POST fallback for claimed, unexpired portable backups only (8 MiB). Server derives the scoped object key. No schema, shared settings or trust changes. Old clients keep direct upload.
 - 114/114 isolated tests per branch in the relay regression run. Live DEV/TST rollout, backup comparison and remaining device gates pending. Shared verifier also contacts PRD.
+
+### 2026-12-20 | Admin backup transport
+- DEV gateway rejects binary POST and limits bodies to 2 MiB. Advertise 512 KiB JSON parts, keep direct R2 first. Check the command scope per part and digest before publishing. Temporary encrypted spool in the existing private hosting directory.
+- No schema, shared gateway or role changes. Keep release on hold until live analysis and device checks.

@@ -167,7 +167,14 @@ def submit_device_command_result(command_uid):
 @blueprint.post("/devices/commands/<command_uid>/snapshot-backup")
 @require_authentication
 def relay_device_backup(command_uid):
-    # Only this authenticated binary route gets a larger body allowance.
+    if request.is_json:
+        if not 0 < (request.content_length or 0) <= 1024 * 1024:
+            raise ApiError(413, "INVALID_SIZE", "Backup part outside relay limit")
+        part = request.get_json(silent=True)
+        if not isinstance(part, dict) or "offset" not in part:
+            raise ApiError(415, "INVALID_TYPE", "Backup part required")
+        return success(service.relay_backup_part(g.auth_session, command_uid, part))
+    # Compatibility for clients with direct binary transport.
     if request.mimetype != "application/octet-stream":
         raise ApiError(415, "INVALID_TYPE", "Binary backup required")
     if not 0 < (request.content_length or 0) <= service.SNAPSHOT_RELAY_MAX:
