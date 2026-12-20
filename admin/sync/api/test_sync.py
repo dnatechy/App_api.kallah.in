@@ -261,7 +261,8 @@ class Recovery(unittest.TestCase):
           INSERT INTO syn_replica_commands VALUES(8,'i','o','h','customer','c',1,'CONFLICT',NULL,1,1,'x',1,'f','{}',1,NULL);
           CREATE TABLE syn_replica_checkpoints(branch_id,installation_uid,stream_key,snapshot_uid,applied_seq,confirmed_ms);
           INSERT INTO syn_replica_checkpoints VALUES(8,'i','general','snap',1,1);
-          CREATE TABLE syn_queue(branch_uid,direction,status);
+          CREATE TABLE syn_queue(branch_uid,direction,status TEXT NOT NULL,event_uid UNIQUE,table_name,
+            record_uid,changes_json,device_uid,created_at);
           CREATE TABLE syn_replica_identity(branch_id,entity_kind,entity_uid,server_revision);
           CREATE TABLE pos_sales(branch_id,sale_id,sale_uid,sale_no,total_paise,status,sync_status,deleted_at_ms);
           INSERT INTO pos_sales VALUES(8,10,'uid','B1',2000,'POSTED','SYNCED',NULL),(9,20,'foreign','B2',50,'VOID','SYNCED',NULL);
@@ -380,6 +381,10 @@ class Recovery(unittest.TestCase):
         unsafe = rows + [dict(table="inv_stock_movements",uid_val="peer-only")]
         self.assertRaises(ApiError, prepare_edit, proof, dict(canonical_graph=dict(rows=unsafe)),3)
         prepare_edit(proof,dict(canonical_graph=dict(rows=rows)),3)
+        proof["d"] = 42
+        self.db.execute("""CREATE TRIGGER capture AFTER UPDATE OF line_no ON pos_sale_lines
+            WHEN NOT EXISTS (SELECT 1 FROM syn_queue WHERE direction='PULL' AND status='APPLYING')
+            BEGIN INSERT INTO syn_queue(branch_uid,direction,status) VALUES('7','PUSH','PENDING'); END""")
         ops = statements(proof,"device",2,3)
         ops.append(dict(sql="SELECT changes() AS inserted",args=[]))
         ops.extend(align_lines(proof,ops[1]["args"][0]))
@@ -390,9 +395,39 @@ class Recovery(unittest.TestCase):
                     if cursor.description:
                         self.assertEqual(cursor.fetchone()[0],expected)
         self.assertEqual(self.db.execute("SELECT line_no FROM pos_sale_lines").fetchone()[0],2)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM syn_queue").fetchone()[0],0)
         body,digest=self.db.execute("SELECT command_body,request_hash FROM syn_replica_commands WHERE deleted_at_ms IS NULL").fetchone()
         self.assertEqual(hashlib.sha256(body.encode()).hexdigest(),digest)
         self.assertTrue(json.loads(body)["canonical_graph"]["rows"][-1]["deleted"])
+
+    def test_repair_only_acked_admin_renumber_echo(self):
+        from .resolution import reconcile_renumbered_lines
+        from app.modules.devices.service import _validate_sqlite_repair_params
+        self.db.execute("ALTER TABLE pos_sale_lines ADD COLUMN sale_line_uid")
+        self.db.execute("UPDATE pos_sale_lines SET sale_line_uid='line',line_no=5")
+        self.db.execute("UPDATE syn_replica_commands SET aggregate_kind='sales_document',aggregate_uid='uid',deleted_at_ms=5")
+        self.db.execute("INSERT INTO syn_replica_identity VALUES(8,'sales_document','uid',3)")
+        raw=json.dumps(dict(canonical_graph=dict(rows=[dict(table="pos_sale_lines",uid_val="line",
+            row=dict(sale_uid="uid",line_no=5))])))
+        self.db.execute("""INSERT INTO syn_replica_commands VALUES(8,'i','r','h','sales_document','uid',
+            2,'PENDING',NULL,5,2,'x',1,'f',?,1,NULL)""",(raw,))
+        old=dict(line_no=2,sale_line_uid="line",qty_milli=1000)
+        for qty in (1000,2000):
+            event=json.dumps(dict(op="UPDATE",old=old,new=dict(old,line_no=5,qty_milli=qty)))
+            self.db.execute("""INSERT INTO syn_queue VALUES('7','PUSH','PENDING',?,'pos_sale_lines','line',?,'42',6)""",
+                            (str(qty),event))
+        def run(t=1,b=7,d=42,i="i"):
+            stmt=reconcile_renumbered_lines(t,b,d,i)
+            _validate_sqlite_repair_params(dict(statements=[stmt]))
+            return self.db.execute(stmt["sql"],stmt["args"]).rowcount
+        self.assertEqual(run(),0)
+        self.db.execute("UPDATE syn_replica_commands SET state='APPLIED' WHERE record_uid='r'")
+        self.assertEqual([run(t=2),run(b=8),run(d=43),run(i="other")],[0]*4)
+        self.db.execute("UPDATE syn_replica_identity SET server_revision=2")
+        self.assertEqual(run(),0)
+        self.db.execute("UPDATE syn_replica_identity SET server_revision=3")
+        self.assertEqual([run(),run()],[1,0])
+        self.assertEqual(self.db.execute("SELECT event_uid FROM syn_queue WHERE status='PENDING'").fetchall(),[("2000",)])
 
     def test_archived_item_is_never_importable(self):
         raw=json.dumps(dict(action="archive",fields=dict(item_code="A")))

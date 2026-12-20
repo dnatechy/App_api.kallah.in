@@ -223,6 +223,8 @@ def register(bp, authenticated, body):
                     include_backup=True,include_raw_db=False,ttl_seconds=1800,reason="Console analyse branch"))
             else:
                 statements = []
+                if kind == "refresh":
+                    statements.append(resolution.reconcile_renumbered_lines(tid,bid,did,d["inst"]))
                 if kind == "missing":
                     group = batches[(did,d["inst"])]
                     for start in range(0,len(group),20):
@@ -307,12 +309,16 @@ def register(bp, authenticated, body):
             require(rows and all(r.get("ok") is True for r in rows),"Device rejected this check")
             stats=rows[-1]["rows"][0]
             result["stats"]={k:stats[k] for k in ("pending","held","legacy","cursor_seq")}
-            if len(rows)>1:
+            if len(rows)>1 and reason!="Console refresh branch":
                 result["matched"]=rows[0].get("affected_rows",0)>0
                 if reason=="Console device branch":
                     result["matched"] = (result["matched"] and len(rows) >= 4
                         and rows[2].get("rows")==[{"inserted":1}]
-                        and all(r.get("affected_rows")==1 for r in rows[3:-1]))
+                        and (len(rows)==4 or (
+                            len(rows)==8 and rows[3].get("kind")=="INSERT"
+                            and rows[4].get("affected_rows",0)>0
+                            and rows[5].get("affected_rows")==rows[6].get("affected_rows")==1)
+                            or all(r.get("affected_rows")==1 for r in rows[3:-1])))
                 elif reason=="Console hosting branch":
                     result["matched"]=result["matched"] and rows[-2].get("affected_rows")==1
             if reason=="Console missing branch":
