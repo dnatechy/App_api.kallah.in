@@ -15,7 +15,7 @@ from app.integrations.r2 import bucket_name
 from app.modules.devices import service as devices
 from app.modules.platform_admin import service as auth
 from .resolution import fields
-from .analysis import MAX_ROWS, load_backup, require
+from .analysis import MAX_ROWS, comparison_revisions, load_backup, require
 
 
 def now():
@@ -149,7 +149,9 @@ def register(bp, authenticated, body):
     @authenticated()
     def branch_hosting(db, actor, tid, bid):
         p, ctx = context(db, tid, bid)
-        return dict(head=ctx["replica_head_seq"], **hosting(db,p))
+        report = hosting(db, p)
+        report["revisions"] = comparison_revisions(report["revisions"], bid)
+        return dict(head=ctx["replica_head_seq"], **report)
 
     @bp.post(path + "/jobs")
     @authenticated()
