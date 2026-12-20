@@ -284,12 +284,12 @@ class AdminSecurityTests(unittest.TestCase):
         self.assertFalse(effective['items'][0]['allowed'])
         self.assertEqual(effective['items'][0]['reason_code'], 'ROLE_GRANT_REQUIRED')
 
-    def test_08_rotation_digest_commit_once_and_claimed_device_binding_preserved(self):
+    def test_08_rotation_digest_commit_once_and_only_target_claim_released(self):
         self.mobile()
         row = self.stage('rotate-key', 'licenses', changes={}, phone=True)
         result = self.data(self.approve(row))
         key = result['one_time_key']['value']
-        self.assertRegex(key, r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertRegex(key, '^' + m.license_key_prefix() + r'(?:-[A-HJ-NP-Z2-9]{4}){2}$')
         with self.engine.connect() as db:
             digest = db.execute(select(m.licenses.c.activation_key_digest)).scalar_one()
             self.assertEqual(digest, hashlib.sha256(key.encode()).digest())
@@ -300,15 +300,17 @@ class AdminSecurityTests(unittest.TestCase):
         self.assertNotIn(key, str(self.data(
             self.call('/licenses/1', method='GET', phone=True))))
 
-        # Claimed device is not transferred or reset by a signed key rotation.
+        # A signed rotation allows reactivation and must revoke only the scoped session.
         instance = c.uid()
         claimed_at = m.utc()
         with self.engine.begin() as db:
+            db.exec_driver_sql('CREATE TABLE org_auth_sessions (device_id INTEGER, tenant_id INTEGER, branch_id INTEGER, revoked_at DATETIME)')
             db.execute(insert(m.devices).values(
                 device_id=1, tenant_id=1, branch_id=1, license_id=1,
                 install_key_digest=b'y' * 32, status='active', platform='android',
                 activation_claimed_at=claimed_at, installation_instance_id=instance,
-                updated_at=m.utc()))
+                activation_request_id=c.uid(), updated_at=m.utc()))
+            db.exec_driver_sql('INSERT INTO org_auth_sessions VALUES (1,1,1,NULL),(1,1,2,NULL),(2,1,1,NULL),(1,2,1,NULL)')
         pending = self.stage('rotate-key', 'devices', changes={}, phone=True)
         self.assertNotIn('one_time_key', str(pending))
         with self.engine.connect() as db:
@@ -317,15 +319,20 @@ class AdminSecurityTests(unittest.TestCase):
             self.assertEqual(before['install_key_digest'], b'y' * 32)
         committed = self.data(self.approve(pending))
         rotated = committed['one_time_key']['value']
-        self.assertRegex(rotated, r'^[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}$')
+        self.assertRegex(rotated, r'^DA(?:-[A-HJ-NP-Z2-9]{4}){2}$')
         self.assertEqual(committed['one_time_key']['type'], 'device_installation')
         with self.engine.connect() as db:
             after = db.execute(select(m.devices).where(
                 m.devices.c.device_id == 1)).mappings().one()
             for field in ('device_id', 'tenant_id', 'branch_id', 'license_id',
-                          'installation_instance_id', 'activation_claimed_at',
                           'platform', 'status', 'revoked_at'):
                 self.assertEqual(after[field], before[field])
+            for field in ('installation_instance_id', 'activation_claimed_at', 'activation_request_id'):
+                self.assertIsNotNone(before[field])
+                self.assertIsNone(after[field])
+            self.assertEqual(db.exec_driver_sql(
+                'SELECT device_id,tenant_id,branch_id FROM org_auth_sessions WHERE revoked_at IS NOT NULL'
+            ).all(), [(1, 1, 1)])
             self.assertEqual(after['install_key_digest'],
                              hashlib.sha256(rotated.encode('ascii')).digest())
             self.assertNotEqual(after['install_key_digest'], before['install_key_digest'])
@@ -344,6 +351,7 @@ class AdminSecurityTests(unittest.TestCase):
     def test_08b_unclaimed_device_key_rotation_and_incomplete_binding_denied(self):
         self.mobile()
         with self.engine.begin() as db:
+            db.exec_driver_sql('CREATE TABLE org_auth_sessions (device_id INTEGER, tenant_id INTEGER, branch_id INTEGER, revoked_at DATETIME)')
             db.execute(insert(m.devices).values(
                 device_id=2, tenant_id=1, branch_id=1, license_id=1,
                 install_key_digest=b'z' * 32, status='active', platform='android',
