@@ -3177,6 +3177,25 @@ branch_id INTEGER NOT NULL REFERENCES org_branches(branch_id) ,
             for table in ("ops_documents", "ops_document_items", "fin_payments", "inv_stock_movements", "ops_replica_log"):
                 self.assertEqual(db.execute(text("SELECT COUNT(*) FROM "+table)).scalar_one(), 1)
 
+    def test_refresh_review_for_reused_numbers_and_prior_register_series(self):
+        sale = self.bill()
+        sale[0]["row"]["sale_no"] = "POS-B0001-current"
+        self.applied(self.send(sale))
+        hints = {"old": ["POS-B0517-old", 1699900000000],
+                 "collision": ["POS-B0001-another", 1700000100000],
+                 "new": ["POS-B0517-new", 1700000100000],
+                 "other": ["POS-A0001-other", 1699900000000]}
+        res = self.client.post("/api/v1/sync/v2/record-check", headers=self.headers_a, json={
+            **self.scope, "aggregate_kind": "sales_document", "aggregate_uid": "old",
+            "local": {"posted_uids": list(hints), "bill_hints": hints}})
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertEqual(res.json["data"]["review_uids"], ["collision", "old"])
+        for name, (number, stamp) in hints.items():
+            rows = self.bill("sale-b")
+            rows[0]["row"].update(sale_no=number, created_at_ms=stamp)
+            result = self.repair(rows, "preview_missing", aggregate_uid="sale-b")
+            self.assertEqual(result.status_code, 409 if name in ("collision", "old") else 200, result.json)
+
     def test_refresh_does_not_confirm_pending_upi(self):
         rows = self.bill()
         rows[0]["row"]["sale_no"] = "POS-B0517-sample"
