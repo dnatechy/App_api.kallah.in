@@ -708,9 +708,10 @@ class RemoteSqliteRepairTests(unittest.TestCase):
             # Targeted device (41) receives and verifies the signed cmd1. envelope.
             with patch("app.core.business_access.load_business_policy",
                        return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
-                target_claim = device_service.claim_device_commands(
-                    {}, {"installation_uid": "inst-target-41", "limit": "1"}
-                )
+                with patch.object(device_service, "_command_time_ms", return_value=queued["created_ms"] + 3000):
+                    target_claim = device_service.claim_device_commands(
+                        {}, {"installation_uid": "inst-target-41", "limit": "1"}
+                    )
             self.assertEqual(len(target_claim["commands"]), 1)
             envelope = target_claim["commands"][0]["signed_envelope"]
             decoded = verify_signed_envelope(envelope, "cmd1")
@@ -852,9 +853,16 @@ class RemoteSqliteRepairTests(unittest.TestCase):
 
             with patch("app.core.business_access.load_business_policy",
                        return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
-                claimed = device_service.claim_device_commands(
-                    {}, {"installation_uid": "inst-snap-41", "limit": "1"}
-                )
+                args = {"installation_uid": "inst-snap-41", "limit": "1"}
+                start = queued["created_ms"]
+                for poll, locked in ((start - 27, start + 2), (start, start + 2999),
+                                     (start + 3000, queued["expires_ms"])):
+                    with patch.object(device_service, "_command_time_ms", side_effect=[poll, locked]):
+                        self.assertEqual(device_service.claim_device_commands({}, args)["commands"], [])
+                with patch.object(device_service, "_command_time_ms", return_value=start + 3000):
+                    claimed = device_service.claim_device_commands({}, args)
+                    self.assertEqual(len(claimed["commands"]), 1)
+                    self.assertEqual(device_service.claim_device_commands({}, args)["commands"], [])
                 decoded = verify_signed_envelope(claimed["commands"][0]["signed_envelope"], "cmd1")
                 self.assertEqual(decoded["query_id"], "device.upload_db_snapshot")
 
