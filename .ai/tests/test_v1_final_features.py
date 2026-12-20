@@ -750,6 +750,32 @@ class RemoteSqliteRepairTests(unittest.TestCase):
             self.assertEqual(status["result"]["rows"][0]["affected_rows"], 1)
             self.assertEqual(len(listed["commands"]), 1)
 
+    def test_snapshot_relay_only_lifts_limit_for_authenticated_backup(self):
+        from app.modules.devices.routes import blueprint
+        from app.core.errors import register_error_handlers
+        from flask import Flask
+        app = Flask(__name__)
+        app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+        register_error_handlers(app)
+        app.register_blueprint(blueprint, url_prefix="/api/v1")
+        client = app.test_client()
+        path = "/api/v1/devices/commands/test-id/snapshot-backup"
+        self.assertEqual(client.post(path).status_code, 401)
+        headers = {"Authorization": "Bearer fixture", "X-Snapshot-Request": "test-id",
+                   "X-Snapshot-Installation": "inst", "X-Snapshot-SHA256": "hash"}
+        with patch("app.modules.auth.service.authenticate_access_token", return_value={}), \
+                patch("app.modules.devices.service.relay_device_backup", return_value={"ok": True}) as send:
+            self.assertEqual(client.post(path, headers=headers, json={}).status_code, 415)
+            self.assertEqual(client.post(path, headers=headers, content_type="application/octet-stream",
+                                         data=b"").status_code, 413)
+            send.assert_not_called()
+            blob = b"x" * (app.config["MAX_CONTENT_LENGTH"] + 1)
+            self.assertEqual(client.post(path, headers=headers, content_type="application/octet-stream",
+                                         data=blob).status_code, 200)
+            send.assert_called_once_with({}, "test-id", {"request_uid": "test-id",
+                                         "installation_uid": "inst", "sha256": "hash"}, blob)
+            self.assertEqual(app.config["MAX_CONTENT_LENGTH"], 2 * 1024 * 1024)
+
     def test_admin_db_snapshot_queue_upload_urls_and_download_urls(self):
         import os
         from unittest.mock import MagicMock, patch
@@ -845,6 +871,21 @@ class RemoteSqliteRepairTests(unittest.TestCase):
                 self.assertIn("put_object", urls["db_upload_url"])
                 self.assertIn("put_object", urls["backup_upload_url"])
 
+                from app.core.errors import ApiError
+                blob = b"encrypted-fixture"
+                meta = dict(request_uid=queued["request_uid"], installation_uid="inst-snap-41",
+                            sha256=hashlib.sha256(blob).hexdigest())
+                scope = {"tenant_code": "K46680", "branch_code": "B46"}
+                for bad in (dict(installation_uid="different"), dict(sha256="wrong"),
+                            dict(request_uid="other-request")):
+                    with self.assertRaises(ApiError):
+                        device_service.relay_device_backup(scope, queued["command_uid"], {**meta, **bad}, blob)
+                mock_r2.put_object.assert_not_called()
+                relayed = device_service.relay_device_backup(scope, queued["command_uid"], meta, blob)
+                self.assertEqual(relayed["backup_r2_key"], urls["backup_r2_key"])
+                mock_r2.put_object.assert_called_once_with(Bucket="kallah-dev", Key=urls["backup_r2_key"],
+                                                         Body=blob, ContentType="application/octet-stream")
+
                 receipt = device_service.submit_device_command_result(
                     {},
                     queued["command_uid"],
@@ -874,6 +915,9 @@ class RemoteSqliteRepairTests(unittest.TestCase):
                     },
                 )
                 self.assertTrue(receipt["accepted"])
+                with self.assertRaises(ApiError):
+                    device_service.relay_device_backup(scope, queued["command_uid"], meta, blob)
+                self.assertEqual(mock_r2.put_object.call_count, 1)
 
             with engine.connect() as db:
                 detail = device_service.admin_get_device_command(db, queued["request_uid"])

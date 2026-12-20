@@ -164,6 +164,22 @@ def submit_device_command_result(command_uid):
     return success(service.submit_device_command_result(g.auth_session, command_uid, body))
 
 
+@blueprint.post("/devices/commands/<command_uid>/snapshot-backup")
+@require_authentication
+def relay_device_backup(command_uid):
+    # Only this authenticated binary route gets a larger body allowance.
+    if request.mimetype != "application/octet-stream":
+        raise ApiError(415, "INVALID_TYPE", "Binary backup required")
+    if not 0 < (request.content_length or 0) <= service.SNAPSHOT_RELAY_MAX:
+        raise ApiError(413, "INVALID_SIZE", "Backup outside relay limit")
+    request.max_content_length = service.SNAPSHOT_RELAY_MAX
+    return success(service.relay_device_backup(g.auth_session, command_uid, {
+        "installation_uid": request.headers.get("X-Snapshot-Installation"),
+        "request_uid": request.headers.get("X-Snapshot-Request"),
+        "sha256": request.headers.get("X-Snapshot-SHA256"),
+    }, request.get_data(cache=False)))
+
+
 @blueprint.post("/devices/commands/<command_uid>/snapshot-upload-urls")
 @require_authentication
 def create_device_snapshot_upload_urls(command_uid):
