@@ -86,3 +86,7 @@ Repository: **dnatechy/App_api.kallah.in**; this checkout: **DEV / Dev_v01**. Le
 ### 2026-12-20 | Dev_v02 | Legacy Sales visibility
 - Enforce the parent module for sales.* entries in legacy Sales groups without explicit module codes. Explicit modules still take precedence. No migration.
 - 122 isolated tests passed including revoked visibility, branch overrides, conflict recovery and financial sync. Hosting rollout and live employee verification pending.
+
+### 2026-12-20 | TST B49 snapshot review
+- Both v02 candidates passed 124 isolated tests each. Compare setting: and bset: aliases for the same branch and revision. Report device upload failures separately from backup integrity failures. No stored ID changes.
+- Live pre-fix TST B49 showed identical receipt template revision 6 under both IDs. Devices 5 and 8 reported 31 bills, no outstanding commands. Device 7 reported a socket failure. Deployment and live post-check pending.

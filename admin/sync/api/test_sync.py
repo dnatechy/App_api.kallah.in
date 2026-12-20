@@ -11,11 +11,39 @@ from unittest.mock import patch
 
 from sqlalchemy import text
 from app.core.errors import ApiError
-from .analysis import unpack, project
+from .analysis import unpack, project, load_backup, comparison_revisions
 from .resolution import statements
 from . import hosting
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]/".ai/tests"))
 import test_platform_admin as fixture
+
+
+class SettingAliasTests(unittest.TestCase):
+    def test_only_equivalent_settings_in_this_branch_coalesce(self):
+        old = dict(kind="branch_settings", uid="setting:1:admin.business.receipt_template", revision=6)
+        new = dict(old, uid="bset:1:admin.business.receipt_template")
+        self.assertEqual(comparison_revisions([old], 1), [new])
+        self.assertEqual(comparison_revisions([old, new], 1), [new])
+        self.assertEqual(comparison_revisions([new, old], "1"), [new])
+        stale = dict(old, revision=5)
+        self.assertEqual(comparison_revisions([stale, new], 1), [stale, new])
+        self.assertEqual(comparison_revisions([old], 2), [old])
+        other = dict(old, kind="customer")
+        self.assertEqual(comparison_revisions([other], 1), [other])
+
+
+class SnapshotFailure(unittest.TestCase):
+    def test_failed_upload_is_not_a_corrupt_backup(self):
+        for error, label in (
+            ("Snapshot failed (_ClientSocketException)", "connectivity"),
+            ("secret/path", "could not create"),
+        ):
+            job = {"result_json": json.dumps({"rows": [{"ok": False, "error": error}]})}
+            with self.assertRaises(ApiError) as caught:
+                load_backup(job, {})
+            self.assertEqual(caught.exception.code, "SNAPSHOT_UNAVAILABLE")
+            self.assertIn(label, caught.exception.message)
+            self.assertNotIn(error, caught.exception.message)
 
 
 class Boundary(unittest.TestCase):
