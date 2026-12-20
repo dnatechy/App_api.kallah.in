@@ -49,6 +49,20 @@ class OnboardingCredentialsTests(unittest.TestCase):
         self.assertEqual(response.get_json()['error']['code'], 'INVALID_FIELDS')
 
     def test_create_generates_next_code_and_active_hashed_owner(self):
+        # The SQLite fixture has no hosting trigger. Emulate server allocation
+        # only when the API delegates the code, preserving the legacy preview check.
+        with self.f.engine.begin() as db:
+            db.exec_driver_sql("""
+                CREATE TRIGGER qa_allocate_tenant_code AFTER INSERT ON org_tenants
+                WHEN NEW.tenant_code = ''
+                BEGIN
+                    UPDATE org_tenants SET tenant_code=(
+                        SELECT printf('KAL-%06d', max(2000, coalesce(
+                            max(cast(substr(tenant_code,5) AS INTEGER)), 0)) + 1)
+                        FROM org_tenants WHERE tenant_code GLOB 'KAL-[0-9]*')
+                    WHERE branch_id=NEW.branch_id AND tenant_id=NEW.tenant_id;
+                END
+            """)
         password = 'SyntheticOwnerPassword123!'
         request = self.data(self.stage('tenants', {
             'tenant_name': 'Bakery Test', 'business_type': 'bakery',

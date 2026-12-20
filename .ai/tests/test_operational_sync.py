@@ -660,11 +660,16 @@ class SyncV2AndDeviceCommandTests(unittest.TestCase):
         req_uid = created.json['data']['request_uid']
         cmd_uid = created.json['data']['command_uid']
 
-        # Claim signed command from inbox.
-        inbox = self.client.get(
-            f'/api/v1/devices/commands?installation_uid={self.inst}&limit=1',
-            headers=self.base.headers,
-        )
+        # A poll racing the insert must leave the command available for a later poll.
+        start = created.json['data']['created_ms']
+        url = f'/api/v1/devices/commands?installation_uid={self.inst}&limit=1'
+        clock = 'app.modules.devices.service._command_time_ms'
+        with patch(clock, return_value=start - 27):
+            early = self.client.get(url, headers=self.base.headers)
+            self.assertEqual(early.status_code, 200, early.json)
+            self.assertEqual(early.json['data']['commands'], [])
+        with patch(clock, return_value=start + 3000):
+            inbox = self.client.get(url, headers=self.base.headers)
         self.assertEqual(inbox.status_code, 200, inbox.json)
         cmds = inbox.json['data']['commands']
         self.assertEqual(len(cmds), 1)
