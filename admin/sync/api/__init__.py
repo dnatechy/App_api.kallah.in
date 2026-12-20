@@ -213,8 +213,15 @@ def register(bp, authenticated, body):
             did = int(d["device_id"])
             old = fetch(db, """SELECT request_uid FROM ops_device_commands WHERE tenant_id=:t
                 AND branch_id=:b AND device_id=:d AND installation_uid=:inst AND status IN ('PENDING','CLAIMED')
-                AND expires_ms>:now AND parameters_json LIKE :reason LIMIT 1""",
-                {**p,"d":did,"inst":d["inst"],"now":now(),"reason":"%Console "+kind+" %"})
+                AND expires_ms>:now AND parameters_json LIKE :reason
+                AND NOT (:analysis=1 AND query_id='device.upload_db_snapshot'
+                    AND status='CLAIMED' AND claimed_ms IS NOT NULL AND claimed_ms<:stale)
+                ORDER BY created_ms DESC LIMIT 1""",
+                # A killed client cannot claim the old snapshot twice. Allow a fresh
+                # explicit analysis after the ten-minute review window, without
+                # replaying repairs or extending the old command authorization.
+                {**p,"d":did,"inst":d["inst"],"now":now(),"reason":"%Console "+kind+" %",
+                 "analysis":int(kind=="analyse"),"stale":now()-600000})
             if old:
                 require(kind in ("probe","analyse","refresh"), "Request already queued. Check devices first.")
                 job = old[0]

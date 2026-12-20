@@ -150,6 +150,22 @@ class Boundary(unittest.TestCase):
                                      {"id":job["request"]}).scalar_one()
                     self.assertEqual(ttl,1800000)
 
+    def test_only_stale_claimed_snapshot_allows_new_analysis(self):
+        with patch("app.core.device_crypto.sign_device_command", return_value="test"):
+            for mode in ("analyse", "refresh"):
+                def request():
+                    data=self.case.data(self.call("1/1/jobs",dict(mode=mode,head=7,confirm=True)))
+                    return data["jobs"][0]["request"]
+                first=request()
+                with self.case.engine.begin() as db:
+                    db.execute(text("UPDATE ops_device_commands SET status='CLAIMED',claimed_ms=created_ms WHERE request_uid=:id"),{"id":first})
+                self.assertEqual(request(),first)
+                with self.case.engine.begin() as db:
+                    db.execute(text("UPDATE ops_device_commands SET claimed_ms=created_ms-601000 WHERE request_uid=:id"),{"id":first})
+                current=request()
+                self.assertEqual(first!=current,mode=="analyse")
+                self.assertEqual(request(),current)
+
     def test_signed_retry_and_session_binding(self):
         with patch("app.core.device_crypto.sign_device_command",return_value="test"):
             job=self.case.data(self.call("1/1/jobs",{"mode":"analyse"}))["jobs"][0]
