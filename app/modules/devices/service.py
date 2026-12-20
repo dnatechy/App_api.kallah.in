@@ -666,6 +666,10 @@ def get_device_data_request(session: dict, request_uid: str) -> dict:
     }
 
 
+def _command_time_ms() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
 def claim_device_commands(session: dict, args) -> dict:
     from app.core.business_access import load_business_policy
     installation_uid = (args.get("installation_uid") or "").strip()
@@ -675,7 +679,6 @@ def claim_device_commands(session: dict, args) -> dict:
     if limit_raw not in ("1", 1):
         raise ApiError(400, "INVALID_INPUT", "limit must be 1")
     engine = get_engine()
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     with engine.begin() as db:
         _require_device_commands_table(db)
         scope, _, _ = load_business_policy(db, session)
@@ -690,13 +693,19 @@ def claim_device_commands(session: dict, args) -> dict:
             raise ApiError(403, "SCOPE_MISMATCH", "Installation does not match authenticated device")
         lock = "" if engine.dialect.name == "sqlite" else " FOR UPDATE"
         row = db.execute(text(f"""
-            SELECT command_uid, signed_envelope
+            SELECT command_uid, signed_envelope, created_ms, expires_ms
             FROM ops_device_commands
             WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
               AND installation_uid=:inst AND status='PENDING' AND expires_ms>:now
             ORDER BY created_ms ASC LIMIT 1{lock}
-        """), {**scope, "inst": installation_uid, "now": now_ms}).mappings().first()
+        """), {**scope, "inst": installation_uid, "now": _command_time_ms()}).mappings().first()
         if row is None:
+            return {"commands": []}
+        # The poll may predate the insert or wait on a lock. Keep FIFO and let
+        # slightly slower device clocks reach the signed creation time. Never
+        # backdate a signature, extend its expiry or sleep inside the transaction.
+        now_ms = _command_time_ms()
+        if not int(row["created_ms"]) + 3000 <= now_ms < int(row["expires_ms"]):
             return {"commands": []}
         updated = db.execute(text("""
             UPDATE ops_device_commands
