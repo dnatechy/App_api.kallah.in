@@ -184,14 +184,21 @@ class BranchFeatureOverridesTests(unittest.TestCase):
             self.assertEqual(len(entitlements), 2)
             self.assertTrue(all(e['is_enabled'] == 1 for e in entitlements))
 
-    def test_tier_owner_scope_duplicate_and_plan_denial(self):
-        for feature_id, code in [('102', 'PLAN_DENIED'), ('103', 'OWNER_IMPLICIT')]:
-            denied = self.request('/approvals', 'POST', {
-                'idempotency_key': c.uid(), 'resource': 'branch-features',
-                'operation': 'create', 'reason': 'Reject unsupported feature',
-                'changes': {'tenant_id': '1', 'branch_id': '1',
-                            'feature_id': feature_id, 'is_enabled': True}})
-            self.assertEqual(denied.get_json()['error']['code'], code)
+    def test_signed_higher_tier_override_preserves_role_and_recovery_boundaries(self):
+        self.assertFalse(self.effective(1, 202)['102']['allowed'])
+        pending = self.stage('create', {'tenant_id': '1', 'branch_id': '1',
+                                        'feature_id': '102', 'is_enabled': True})
+        self.assertFalse(self.effective(1, 202)['102']['allowed'])
+        self.data(self.f.approve(pending))
+        self.assertTrue(self.effective(1, 202)['102']['allowed'])
+        self.assertFalse(self.effective(1, 201)['102']['allowed'])
+        self.assertFalse(self.effective(2, 201)['102']['allowed'])
+        denied = self.request('/approvals', 'POST', {
+            'idempotency_key': c.uid(), 'resource': 'branch-features',
+            'operation': 'create', 'reason': 'Reject recovery override',
+            'changes': {'tenant_id': '1', 'branch_id': '1',
+                        'feature_id': '103', 'is_enabled': True}})
+        self.assertEqual(denied.get_json()['error']['code'], 'OWNER_IMPLICIT')
 
         other_tenant = self.request('/approvals', 'POST', {
             'idempotency_key': c.uid(), 'resource': 'branch-features',
@@ -212,7 +219,7 @@ class BranchFeatureOverridesTests(unittest.TestCase):
         self.assertEqual(duplicate.get_json()['error']['code'], 'ALREADY_EXISTS')
 
 
-    def test_branch_enable_cannot_override_explicit_global_plan_disable(self):
+    def test_signed_branch_enable_is_scoped_and_does_not_change_global_plan(self):
         with self.f.engine.begin() as db:
             db.execute(update(m.entitlements).where(m.entitlements.c.plan_id == 1,
                 m.entitlements.c.feature_id == 101).values(is_enabled=0, updated_at=m.utc()))
@@ -223,8 +230,14 @@ class BranchFeatureOverridesTests(unittest.TestCase):
             'operation': 'create', 'reason': 'Try to override plan lock',
             'changes': {'tenant_id': '1', 'branch_id': '1',
                         'feature_id': '101', 'is_enabled': True}})
-        self.assertEqual(response.status_code, 409, response.get_json())
-        self.assertEqual(response.get_json()['error']['code'], 'PLAN_DENIED')
+        pending = self.data(response)
+        self.assertFalse(self.effective(1)['101']['allowed'])
+        self.data(self.f.approve(pending))
+        self.assertTrue(self.effective(1)['101']['allowed'])
+        self.assertFalse(self.effective(2)['101']['allowed'])
+        with self.f.engine.connect() as db:
+            self.assertEqual(db.execute(select(m.entitlements.c.is_enabled).where(
+                m.entitlements.c.plan_id == 1, m.entitlements.c.feature_id == 101)).scalar_one(), 0)
 
     def test_signed_owner_role_and_user_denies_override_default_access(self):
         self.assertTrue(self.effective(1, 202)['100']['allowed'])

@@ -82,3 +82,7 @@ Repository: **dnatechy/App_api.kallah.in**; this checkout: **DEV / Dev_v01**. Le
 - Owner-supplied cPanel transcript (attachment `1cf8f09f-a0c7-4ff3-8e35-45471f5a1e4c`, `Pasted text.txt`) confirms DEV API `1516da6` deployed, regional table created, schema_max=11, API health/protected diagnostics/environment/DB/R2 checks and `DEV_DEPLOY_AND_MIGRATION_OK`. Earlier context saying this deployment is pending is historical; this evidence supersedes that status only.
 - DEV APK 1.3.9+15 built; owner reports app print OK. New feature A <-> hosting <-> B, offline recovery/custom-font delivery and exact installed-version acceptance remain unverified. Windows build blocked by PDFium dependency download. Do not infer full G5/G6 PASS from printing or hosting health.
 - This docs-only setup does **not** promote these features to TST/PRD and does not deploy anything. Historical sync tests do not prove current feature acceptance. Future promotion must resolve remaining DEV evidence, re-read all heads and obtain the scoped report approval.
+
+### 2026-12-20 | Dev_v02 | Legacy Sales visibility
+- Enforce the parent module for sales.* entries in legacy Sales groups without explicit module codes. Explicit modules still take precedence. No migration.
+- 122 isolated tests passed including revoked visibility, branch overrides, conflict recovery and financial sync. Hosting rollout and live employee verification pending.
