@@ -5,7 +5,7 @@ import hashlib
 import json
 import logging
 
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from app.core.errors import ApiError
 from app.modules.sync.business.customers import apply_customer as _v2_apply_customer
@@ -194,6 +194,52 @@ def _v2_repair_host_view(db, scope, domain, uid, identity, entries):
     return view
 
 
+def _missing_sales(db, scope, uids):
+    # Resolve against durable document rows, not just the current feed window.
+    if not isinstance(uids, list) or not 1 <= len(uids) <= 250:
+        raise ApiError(400, "INVALID_RECORD", "Expected a bounded bill list")
+    for uid in uids:
+        _v2_graph_uid(uid)
+    present = set(db.execute(text("""
+        SELECT i.entity_uid FROM syn_replica_identity i
+        JOIN ops_documents d ON d.tenant_id=i.tenant_id AND d.branch_id=i.branch_id
+          AND CAST(d.document_id AS CHAR)=i.host_key AND d.doc_type='sale'
+        WHERE i.tenant_id=:tid AND i.branch_id=:bid AND i.entity_kind='row:pos_sales'
+          AND i.entity_uid IN :uids
+    """).bindparams(bindparam("uids", expanding=True)), {**scope, "uids": uids}).scalars())
+    return [uid for uid in uids if uid not in present]
+
+
+def _require_new_bill(db, scope, uid, entries, identity, before):
+    # Called under the branch lock. Never resurrect a retired bill, overwrite
+    # another device's version or turn a partial projection into a second sale.
+    root = next(e for e in entries if e["table"] == "pos_sales")
+    sale = root["row"]
+    number = sale.get("sale_no")
+    if (identity or before or root["deleted"] or sale.get("deleted_at_ms") is not None
+            or sale.get("status") != "POSTED" or not isinstance(number, str) or not number.strip()
+            or not any(e["table"] == "pos_sale_lines" and not e["deleted"] for e in entries)):
+        raise ApiError(409, "REPAIR_REVIEW_REQUIRED", "Only absent posted bills can be restored")
+    prior = db.execute(text("""
+        SELECT 1 FROM ops_documents WHERE tenant_id=:tid AND branch_id=:bid
+          AND (doc_number=:number OR request_key=:key)
+        UNION ALL SELECT 1 FROM syn_replica_identity WHERE tenant_id=:tid AND branch_id=:bid
+          AND entity_kind IN ('sales_document','row:pos_sales') AND entity_uid=:sale
+        UNION ALL SELECT 1 FROM ops_replica_log WHERE tenant_id=:tid AND branch_id=:bid
+          AND aggregate_kind='sales_document' AND aggregate_uid=:sale AND result_code='APPLIED'
+        UNION ALL SELECT 1 FROM ops_revision_audit WHERE tenant_id=:tid AND branch_id=:bid
+          AND aggregate_kind IN ('sales_source','sales_document','manual_record_repair')
+          AND aggregate_uid=:sale LIMIT 1
+    """), {**scope, "number": number, "key": _v2_financial_key("sale", uid), "sale": uid}).first()
+    if prior:
+        raise ApiError(409, "REPAIR_REVIEW_REQUIRED", "Existing bill evidence needs review")
+    for e in entries:
+        if e["table"] in ("pos_sale_lines", "fin_payments", "inv_stock_movements",
+                          "crd_obligations", "crd_allocations") and _v2_get_identity(
+                              db, scope["bid"], "row:" + e["table"], e["uid_val"]):
+            raise ApiError(409, "REPAIR_REVIEW_REQUIRED", "Existing ledger entry needs review")
+
+
 def v2_manual_record_repair(session, body, *, get_engine):
     from itsdangerous import BadSignature, URLSafeTimedSerializer
     from uuid import uuid4
@@ -202,6 +248,9 @@ def v2_manual_record_repair(session, body, *, get_engine):
 
     domain, uid, local = body.get("aggregate_kind"), body.get("aggregate_uid"), body.get("local")
     mode = body.get("repair")
+    insert_only = domain == "sales_document" and mode in ("preview_missing", "insert_missing")
+    if insert_only:
+        mode = "preview" if mode == "preview_missing" else "apply"
     if domain not in ("sales_document", "customer") or mode not in ("preview", "apply"):
         raise ApiError(400, "INVALID_REPAIR", "Select a supported record and repair action")
     _v2_graph_uid(uid)
@@ -237,7 +286,7 @@ def v2_manual_record_repair(session, body, *, get_engine):
         _v2_verify_scope(body, scope, installation, epoch)
         reply = {**_v2_scope_envelope(scope, installation, epoch),
                  "aggregate_kind": domain, "aggregate_uid": uid}
-        request_key = digest([scope["uid"], reply, local])
+        request_key = digest([scope["uid"], reply, local] + (["insert_missing"] if insert_only else []))
         identity = _v2_get_identity(db, scope["bid"], domain, uid)
         if identity and int(identity["tenant_id"]) != scope["tid"]:
             raise ApiError(403, "REPAIR_FORBIDDEN", "Record scope mismatch")
@@ -258,6 +307,8 @@ def v2_manual_record_repair(session, body, *, get_engine):
                 return {**reply, "status": "repaired", "revision": prior, "repair_id": claim["operation"]}
 
         before = _v2_repair_host_view(db, scope, domain, uid, identity, entries)
+        if insert_only:
+            _require_new_bill(db, scope, uid, entries, identity, before)
         revision = int(identity["server_revision"]) if identity else (
             int(before["record_version"]) if domain == "customer" and before else 0
         )
@@ -362,6 +413,9 @@ def v2_record_check(session: dict, body: dict, *, get_engine) -> dict:
         identity = _v2_get_identity(db, scope["bid"], domain, uid)
         if identity and int(identity["tenant_id"]) != int(scope["tid"]):
             raise ApiError(403, "RECORD_CHECK_FORBIDDEN", "Record access is unavailable")
+        if domain == "sales_document" and isinstance(local, dict) and "posted_uids" in local:
+            missing = _missing_sales(db, scope, local["posted_uids"])
+            return {**reply, "status": "inventory", "missing_uids": missing}
         if domain == "customer":
             if not isinstance(local, dict):
                 raise ApiError(400, "INVALID_RECORD", "Customer fields are required")
