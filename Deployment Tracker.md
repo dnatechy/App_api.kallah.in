@@ -90,3 +90,8 @@ Repository: **dnatechy/App_api.kallah.in**; this checkout: **DEV / Dev_v01**. Le
 ### 2026-12-20 | TST B49 snapshot review
 - Both v02 candidates passed 124 isolated tests each. Compare setting: and bset: aliases for the same branch and revision. Report device upload failures separately from backup integrity failures. No stored ID changes.
 - Live pre-fix TST B49 showed identical receipt template revision 6 under both IDs. Devices 5 and 8 reported 31 bills, no outstanding commands. Device 7 reported a socket failure. Deployment and live post-check pending.
+
+### 2026-12-20 | Encrypted snapshot relay | HOLD
+- TST 5554 reached the API after DNS recovery. Direct R2 upload still failed TLS. POS dashboard showed All synced. No evidence of a corrupt backup.
+- Authenticated POST fallback for claimed, unexpired portable backups only (8 MiB). Server derives the scoped object key. No schema, shared settings or trust changes. Old clients keep direct upload.
+- 114/114 isolated tests per branch in the relay regression run. Live DEV/TST rollout, backup comparison and remaining device gates pending. Shared verifier also contacts PRD.

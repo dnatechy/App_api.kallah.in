@@ -1183,9 +1183,12 @@ def admin_create_device_db_snapshot(db, actor: dict, target_device_id: int, body
     }
 
 
-def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: dict) -> dict:
+SNAPSHOT_RELAY_MAX = 8 * 1024 * 1024
+
+
+def _snapshot_target(session, command_uid, body, *, relay=False):
     from app.core.business_access import load_business_policy
-    from app.integrations.r2 import bucket_name, get_r2_client, mutable_object_key
+    from app.integrations.r2 import mutable_object_key
     if not isinstance(command_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(command_uid):
         raise ApiError(400, "INVALID_INPUT", "Invalid command_uid")
     request_uid = body.get("request_uid")
@@ -1204,7 +1207,7 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         _require_device_commands_table(db)
         scope, _, _ = load_business_policy(db, session)
         row = db.execute(text("""
-            SELECT command_uid, request_uid, query_id, status, expires_ms
+            SELECT command_uid, request_uid, query_id, status, expires_ms, created_ms, parameters_json
             FROM ops_device_commands
             WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
               AND command_uid=:cuid AND request_uid=:ruid AND installation_uid=:inst
@@ -1216,7 +1219,11 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         if row["status"] not in ("PENDING", "CLAIMED") or int(row["expires_ms"]) <= now_ms:
             raise ApiError(409, "COMMAND_EXPIRED", "Snapshot command is no longer active")
 
-    now = datetime.now(timezone.utc)
+    if relay and (row["status"] != "CLAIMED" or
+                  json.loads(row["parameters_json"]).get("include_backup") is not True):
+        raise ApiError(403, "SNAPSHOT_NOT_ALLOWED", "Backup not authorized")
+    # One deterministic key per issued command, even after an ambiguous PUT.
+    now = datetime.fromtimestamp(int(row["created_ms"]) / 1000, timezone.utc)
     month_part = now.strftime("%Y-%m")
     ts_part = now.strftime("%Y%m%d_%H%M%S")
     short8 = re.sub(r"[^A-Za-z0-9]", "", request_uid)[:8] or "snap"
@@ -1228,6 +1235,28 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
     db_r2_key = f"{folder_prefix}/device_{scope['did']}.db"
     backup_r2_key = f"{folder_prefix}/device_{scope['did']}.kallahbackup"
 
+    return folder_prefix, db_r2_key, backup_r2_key
+
+
+def relay_device_backup(session, command_uid, metadata, data):
+    from app.integrations.r2 import bucket_name, get_r2_client
+    if not 0 < len(data) <= SNAPSHOT_RELAY_MAX:
+        raise ApiError(413, "INVALID_SIZE", "Backup outside relay limit")
+    _, _, key = _snapshot_target(session, command_uid, metadata, relay=True)
+    digest = hashlib.sha256(data).hexdigest()
+    if metadata.get("sha256") != digest:
+        raise ApiError(400, "INVALID_DIGEST", "Backup digest mismatch")
+    try:
+        get_r2_client().put_object(Bucket=bucket_name(), Key=key, Body=data,
+                                   ContentType="application/octet-stream")
+    except Exception:
+        raise ApiError(503, "SNAPSHOT_STORAGE_UNAVAILABLE", "Backup upload unavailable") from None
+    return {"backup_r2_key": key, "sha256": digest, "size_bytes": len(data)}
+
+
+def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: dict) -> dict:
+    from app.integrations.r2 import bucket_name, get_r2_client
+    folder_prefix, db_r2_key, backup_r2_key = _snapshot_target(session, command_uid, body)
     try:
         r2 = get_r2_client()
         bucket = bucket_name()
@@ -1251,6 +1280,7 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         "db_upload_url": db_upload_url,
         "backup_r2_key": backup_r2_key,
         "backup_upload_url": backup_upload_url,
+        "backup_relay_max_bytes": SNAPSHOT_RELAY_MAX,
         "content_type": "application/octet-stream",
         "expires_in": 600,
     }
