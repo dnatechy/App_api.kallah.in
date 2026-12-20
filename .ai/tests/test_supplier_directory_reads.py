@@ -82,6 +82,7 @@ class SupplierDirectoryReadTests(unittest.TestCase):
             self.assertEqual(self.get(suffix).status_code, 403)
         self.base.sql('UPDATE org_branch_feature_overrides SET is_enabled=1')
         self.assertEqual(self.get('/2004').status_code, 200)
+        self.base.sql("DELETE FROM org_branch_feature_overrides WHERE feature_id=501")
         self.base.sql("UPDATE org_plans SET plan_code='mini'")
         self.base.sql('UPDATE org_features SET min_plan_level=4 WHERE feature_id=501')
         self.assertEqual(self.get().status_code, 403)

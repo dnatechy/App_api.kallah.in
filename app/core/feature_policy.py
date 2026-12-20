@@ -64,6 +64,11 @@ def module_for_feature(feature):
     if isinstance(module_code, str) and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', module_code):
         return module_code
     group = feature.get('feature_group')
+    # Older Sales catalogues predate 'Sales & Billing'. Only alias sales.*
+    # without an authoritative module, leaving unrelated dynamic groups intact.
+    if (isinstance(group, str) and group.strip().lower() == 'sales'
+            and (feature.get('feature_code') or '').startswith('sales.')):
+        return 'sales'
     if isinstance(group, str) and group.strip():
         return module_from_group(group)
     # Backward compatibility for synthetic records with no feature_group.

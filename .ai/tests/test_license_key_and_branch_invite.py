@@ -45,7 +45,8 @@ class LicenseAndBranchInviteTests(unittest.TestCase):
                                 target='1', changes={}, phone=True)
         rotated = self.data(self.f.approve(approval))
         issued = rotated['one_time_key']['value']
-        self.assertRegex(issued, r'^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$')
+        self.assertEqual(issued.partition('-')[0], m.license_key_prefix())
+        self.assertRegex(issued, r'^L[DTPC](-[A-HJ-NP-Z2-9]{4}){2}$')
         with self.f.engine.connect() as db:
             row = db.execute(select(m.licenses)).mappings().one()
             self.assertNotIn(issued.encode(), bytes(row['activation_key_wrapped']))

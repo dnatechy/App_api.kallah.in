@@ -666,6 +666,10 @@ def get_device_data_request(session: dict, request_uid: str) -> dict:
     }
 
 
+def _command_time_ms() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
 def claim_device_commands(session: dict, args) -> dict:
     from app.core.business_access import load_business_policy
     installation_uid = (args.get("installation_uid") or "").strip()
@@ -675,7 +679,6 @@ def claim_device_commands(session: dict, args) -> dict:
     if limit_raw not in ("1", 1):
         raise ApiError(400, "INVALID_INPUT", "limit must be 1")
     engine = get_engine()
-    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     with engine.begin() as db:
         _require_device_commands_table(db)
         scope, _, _ = load_business_policy(db, session)
@@ -690,13 +693,19 @@ def claim_device_commands(session: dict, args) -> dict:
             raise ApiError(403, "SCOPE_MISMATCH", "Installation does not match authenticated device")
         lock = "" if engine.dialect.name == "sqlite" else " FOR UPDATE"
         row = db.execute(text(f"""
-            SELECT command_uid, signed_envelope
+            SELECT command_uid, signed_envelope, created_ms, expires_ms
             FROM ops_device_commands
             WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
               AND installation_uid=:inst AND status='PENDING' AND expires_ms>:now
             ORDER BY created_ms ASC LIMIT 1{lock}
-        """), {**scope, "inst": installation_uid, "now": now_ms}).mappings().first()
+        """), {**scope, "inst": installation_uid, "now": _command_time_ms()}).mappings().first()
         if row is None:
+            return {"commands": []}
+        # The poll may predate the insert or wait on a lock. Keep FIFO and let
+        # slightly slower device clocks reach the signed creation time. Never
+        # backdate a signature, extend its expiry or sleep inside the transaction.
+        now_ms = _command_time_ms()
+        if not int(row["created_ms"]) + 3000 <= now_ms < int(row["expires_ms"]):
             return {"commands": []}
         updated = db.execute(text("""
             UPDATE ops_device_commands
@@ -1183,9 +1192,74 @@ def admin_create_device_db_snapshot(db, actor: dict, target_device_id: int, body
     }
 
 
-def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: dict) -> dict:
+SNAPSHOT_RELAY_MAX = 8 * 1024 * 1024
+# Keep signed JSON envelopes below the shared gateway limit. The private
+# spool is bounded to one encrypted backup per authorized command.
+SNAPSHOT_PART = 512 * 1024
+
+
+def relay_backup_part(session, command_uid, part):
+    import base64
+    import time
+    from pathlib import Path
+    from app.integrations.r2 import bucket_name
+
+    total, offset = part.get("size_bytes"), part.get("offset")
+    digest, encoded = part.get("sha256"), part.get("data")
+    if (type(total) is not int or not 0 < total <= SNAPSHOT_RELAY_MAX or
+            type(offset) is not int or not 0 <= offset < total or offset % SNAPSHOT_PART or
+            not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or
+            not isinstance(part.get("installation_uid"), str) or not isinstance(encoded, str) or
+            len(encoded) != 4 * ((min(total - offset, SNAPSHOT_PART) + 2) // 3)):
+        raise ApiError(400, "INVALID_PART", "Invalid backup part")
+    _, _, key = _snapshot_target(session, command_uid, part, relay=True)
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise ApiError(400, "INVALID_PART", "Invalid backup encoding") from None
+    if len(data) != min(total - offset, SNAPSHOT_PART):
+        raise ApiError(400, "INVALID_PART", "Unexpected part size")
+    if total <= SNAPSHOT_PART:
+        return relay_device_backup(session, command_uid, part, data)
+
+    private = Path.home() / ".kallah-private"
+    prefix = "backup-part-" + hashlib.sha256(bucket_name().encode()).hexdigest()[:16] + "-"
+    identity = json.dumps([key, command_uid, part["request_uid"], part["installation_uid"]])
+    spool = private / (prefix + hashlib.sha256(identity.encode()).hexdigest())
+    end = offset + len(data)
+    try:
+        if not private.is_dir() or private.is_symlink() or spool.is_symlink():
+            raise OSError
+        if offset == 0:
+            for old in private.glob(prefix + "*"):
+                if (re.fullmatch(prefix + "[a-f0-9]{64}", old.name) and
+                        old.is_file() and not old.is_symlink() and old.stat().st_mtime < time.time() - 1800):
+                    old.unlink(missing_ok=True)
+            spool.unlink(missing_ok=True)
+            spool.touch(mode=0o600, exist_ok=False)
+        if not spool.is_file() or spool.stat().st_size < offset:
+            raise ApiError(409, "MISSING_PART", "Restart the backup transfer")
+        with spool.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(data)
+            stream.truncate()
+            if end < total:
+                return {"next_offset": end, "sha256": digest}
+            stream.seek(0)
+            blob = stream.read(total + 1)
+        spool.unlink(missing_ok=True)
+    except OSError:
+        raise ApiError(503, "STAGING_UNAVAILABLE", "Backup staging unavailable") from None
+    # Recheck the claim at completion, then verify the entire digest before R2.
+    if len(blob) != total:
+        raise ApiError(400, "INVALID_SIZE", "Incomplete backup")
+    return relay_device_backup(session, command_uid, part, blob)
+
+
+
+def _snapshot_target(session, command_uid, body, *, relay=False):
     from app.core.business_access import load_business_policy
-    from app.integrations.r2 import bucket_name, get_r2_client, mutable_object_key
+    from app.integrations.r2 import mutable_object_key
     if not isinstance(command_uid, str) or not DEVICE_COMMAND_ID_RE.fullmatch(command_uid):
         raise ApiError(400, "INVALID_INPUT", "Invalid command_uid")
     request_uid = body.get("request_uid")
@@ -1204,7 +1278,7 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         _require_device_commands_table(db)
         scope, _, _ = load_business_policy(db, session)
         row = db.execute(text("""
-            SELECT command_uid, request_uid, query_id, status, expires_ms
+            SELECT command_uid, request_uid, query_id, status, expires_ms, created_ms, parameters_json
             FROM ops_device_commands
             WHERE tenant_id=:tid AND branch_id=:bid AND device_id=:did
               AND command_uid=:cuid AND request_uid=:ruid AND installation_uid=:inst
@@ -1216,7 +1290,11 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         if row["status"] not in ("PENDING", "CLAIMED") or int(row["expires_ms"]) <= now_ms:
             raise ApiError(409, "COMMAND_EXPIRED", "Snapshot command is no longer active")
 
-    now = datetime.now(timezone.utc)
+    if relay and (row["status"] != "CLAIMED" or
+                  json.loads(row["parameters_json"]).get("include_backup") is not True):
+        raise ApiError(403, "SNAPSHOT_NOT_ALLOWED", "Backup not authorized")
+    # One deterministic key per issued command, even after an ambiguous PUT.
+    now = datetime.fromtimestamp(int(row["created_ms"]) / 1000, timezone.utc)
     month_part = now.strftime("%Y-%m")
     ts_part = now.strftime("%Y%m%d_%H%M%S")
     short8 = re.sub(r"[^A-Za-z0-9]", "", request_uid)[:8] or "snap"
@@ -1228,6 +1306,28 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
     db_r2_key = f"{folder_prefix}/device_{scope['did']}.db"
     backup_r2_key = f"{folder_prefix}/device_{scope['did']}.kallahbackup"
 
+    return folder_prefix, db_r2_key, backup_r2_key
+
+
+def relay_device_backup(session, command_uid, metadata, data):
+    from app.integrations.r2 import bucket_name, get_r2_client
+    if not 0 < len(data) <= SNAPSHOT_RELAY_MAX:
+        raise ApiError(413, "INVALID_SIZE", "Backup outside relay limit")
+    _, _, key = _snapshot_target(session, command_uid, metadata, relay=True)
+    digest = hashlib.sha256(data).hexdigest()
+    if metadata.get("sha256") != digest:
+        raise ApiError(400, "INVALID_DIGEST", "Backup digest mismatch")
+    try:
+        get_r2_client().put_object(Bucket=bucket_name(), Key=key, Body=data,
+                                   ContentType="application/octet-stream")
+    except Exception:
+        raise ApiError(503, "SNAPSHOT_STORAGE_UNAVAILABLE", "Backup upload unavailable") from None
+    return {"backup_r2_key": key, "sha256": digest, "size_bytes": len(data)}
+
+
+def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: dict) -> dict:
+    from app.integrations.r2 import bucket_name, get_r2_client
+    folder_prefix, db_r2_key, backup_r2_key = _snapshot_target(session, command_uid, body)
     try:
         r2 = get_r2_client()
         bucket = bucket_name()
@@ -1251,6 +1351,8 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         "db_upload_url": db_upload_url,
         "backup_r2_key": backup_r2_key,
         "backup_upload_url": backup_upload_url,
+        "backup_relay_max_bytes": SNAPSHOT_RELAY_MAX,
+        "backup_part_bytes": SNAPSHOT_PART,
         "content_type": "application/octet-stream",
         "expires_in": 600,
     }
@@ -1933,6 +2035,65 @@ def owner_rotate_license(session: dict, body: dict) -> dict:
         "rotated_at": _time_iso(now),
         "work_item_uid": work_uid,
     }
+
+
+def owner_module_visibility(session, raw_id, body):
+    """Menu visibility only. Never grant permissions or change replica filters."""
+    from app.modules.devices.system_sync import device_visibility
+    if not isinstance(raw_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", raw_id) or int(raw_id) >= 2**63:
+        raise ApiError(400, "INVALID_DEVICE", "Choose an active branch device")
+    target = int(raw_id)
+    with get_engine().begin() as db:
+        scope, _, decisions, owners = _require_designated_owner_device(
+            db, session, ("admin.access_security.function_permission_policy",))
+        gate = decisions.get("admin.access_security.function_permission_policy")
+        if (str(session.get("role_code", "")).lower() != "owner"
+                or scope["did"] not in owners["authorized_owner_device_ids"]
+                or not gate or not gate.allowed):
+            raise ApiError(403, "OWNER_DEVICE_REQUIRED", "Owner permission required")
+        params = {**scope, "target": target, "code": f"ui.hidden.{target}"}
+        lock = " FOR UPDATE" if db.dialect.name == "mysql" else ""
+        if not db.execute(text("""
+            SELECT device_id FROM org_devices WHERE tenant_id=:tid AND branch_id=:bid
+              AND device_id=:target AND status='active' AND revoked_at IS NULL
+        """ + lock), params).first():
+            raise ApiError(404, "DEVICE_NOT_FOUND", "Choose an active branch device")
+        protected = {"dashboard"}
+        if target in owners["authorized_owner_device_ids"]:
+            protected.update(("administration", "admin"))
+        choices = {r.module_key: r.module_title for r in db.execute(text("""
+            SELECT module_key,module_title FROM org_modules
+            WHERE status='active' ORDER BY display_order,module_key
+        """)) if r.module_key not in protected}
+        version, hidden = device_visibility(db, scope, target)
+        if body is None:
+            return {"version": version, "modules": choices, "hidden": sorted(hidden & choices.keys())}
+        keys = body.get("hidden")
+        if (type(body.get("version")) is not int or not isinstance(keys, list)
+                or len(keys) > len(choices) or any(not isinstance(k, str) or k not in choices for k in keys)):
+            raise ApiError(400, "INVALID_MODULES", "Review the available modules")
+        if body["version"] != version:
+            raise ApiError(409, "VISIBILITY_CHANGED", "Reload device settings before saving")
+        params.update(version=version, now=_now_ms(),
+                      value=json.dumps({"hidden": sorted(set(keys))}))
+        if version:
+            changed = db.execute(text("""
+                UPDATE ops_branch_settings SET value_json=:value,modified_at_ms=:now,
+                  record_version=record_version+1,config_version=config_version+1
+                WHERE tenant_id=:tid AND branch_id=:bid AND setting_code=:code
+                  AND owner_scope='BRANCH' AND deleted_at_ms IS NULL AND record_version=:version
+            """), params)
+            if changed.rowcount != 1:
+                raise ApiError(409, "VISIBILITY_CHANGED", "Reload device settings before saving")
+        else:
+            db.execute(text("""
+                INSERT INTO ops_branch_settings
+                (tenant_id,branch_id,record_uid,setting_code,owner_scope,config_version,
+                 value_json,record_version,modified_at_ms,deleted_at_ms)
+                VALUES (:tid,:bid,:uid_record,:code,'BRANCH',1,:value,1,:now,NULL)
+            """), {**params, "uid_record": uuid4().hex})
+        _write_org_audit(db, scope, "DEVICE_MODULE_VISIBILITY", "success", f"DEVICE_{target}")
+        return {"version": version + 1}
 
 
 def owner_list_permissions(session: dict, args) -> dict:

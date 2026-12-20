@@ -28,7 +28,7 @@ class PilotAuthorizationTests(unittest.TestCase):
             device_id=21,license_id=1,instance_id=self.instance,features=sorted(pilot.FEATURES))]}
         with self.engine.begin() as db:
             db.execute(text('ALTER TABLE org_devices ADD COLUMN installation_instance_id TEXT'))
-            db.execute(text('ALTER TABLE org_tenants ADD COLUMN branch_code TEXT'))
+            # Phase1WorkflowTests already creates branch_code.
             db.execute(text("UPDATE org_tenants SET branch_code='PILOT-QA' WHERE tenant_id=7"))
             db.execute(text('UPDATE org_devices SET installation_instance_id=:value'),{'value':self.instance})
             db.execute(text("UPDATE org_licenses SET valid_until='2099-01-01'"))

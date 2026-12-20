@@ -39,7 +39,26 @@ def unpack(blob, tenant, branch, device):
         return encrypted
 
 
-def project(db, tenant, branch, installation):
+def comparison_revisions(rows, branch):
+    """Mirror the snapshot setting UID without changing stored IDs or repair proofs."""
+    prefix = f"setting:{branch}:"
+    current = {r["uid"]: r["revision"] for r in rows
+               if r["kind"] == "branch_settings" and r["uid"].startswith("bset:")}
+    result = []
+    for row in rows:
+        uid = row["uid"]
+        if row["kind"] == "branch_settings" and uid.startswith(prefix) and len(uid) > len(prefix):
+            canonical = "bset:" + uid[len("setting:"):]
+            if canonical not in current:
+                row = dict(row, uid=canonical)
+            elif row["revision"] == current[canonical]:
+                continue
+            # Keep both IDs visible if their revisions genuinely diverge.
+        result.append(row)
+    return result
+
+
+def project(db, tenant, branch, installation, *, reviewed=None):
     def rows(sql, args=()):
         cursor = db.execute(sql, args)
         fields = [d[0] for d in cursor.description]
@@ -107,14 +126,31 @@ def project(db, tenant, branch, installation):
                     cmd["create"]=True
             from .resolution import approve_sale
             approve_sale(chain, index[uid])
+            if reviewed is not None and uid == reviewed["uid"]:
+                require(chain[0][0].get("chain") == reviewed["chain"], "Bill changed. Analyse again.")
+                reviewed["raw"] = chain[-1][1]
     revisions = rows("""SELECT entity_kind kind,entity_uid uid,server_revision revision
         FROM syn_replica_identity WHERE branch_id=? AND entity_kind NOT LIKE 'row:%'
         AND entity_kind!='sales_document'""", bid)
-    return dict(bills=bills, commands=commands, cursors=cursors, legacy=legacy, revisions=revisions)
+    return dict(bills=bills, commands=commands, cursors=cursors, legacy=legacy,
+                revisions=comparison_revisions(revisions, branch))
 
 
-def load_backup(job, ctx):
+def load_backup(job, ctx, *, reviewed=None):
     from app.core.database import current_db_env
+    result = json.loads(job["result_json"])["rows"][0]
+    if result.get("ok") is False:
+        # Never display arbitrary exception text, signed URLs or local paths.
+        network = result.get("error") in {
+            f"Snapshot failed ({kind})" for kind in (
+                "_ClientSocketException", "SocketException", "ClientException",
+                "HandshakeException", "TimeoutException", "BackendHttpError",
+            )
+        }
+        message = ("Backup upload interrupted. Check connectivity and analyse again."
+                   if network else "Device could not create or upload its backup. Analyse again.")
+        raise ApiError(409, "SNAPSHOT_UNAVAILABLE", message)
+    require(result.get("ok") is True and result.get("bucket") == bucket_name())
     # The hosting Python environment is shared. Keep optional native wheels
     # outside the document root in the selected environment's private path.
     private = Path.home() / ".kallah-private" / "admin-sync" / current_db_env()
@@ -126,8 +162,6 @@ def load_backup(job, ctx):
     finally:
         sys.path.remove(str(private))
     tenant, branch, device = ctx["tenant_id"], ctx["branch_id"], job["device_id"]
-    result = json.loads(job["result_json"])["rows"][0]
-    require(result["ok"] is True and result["bucket"] == bucket_name())
     def code(field, default):
         return re.sub(r"[^A-Za-z0-9_-]+", "-", str(ctx[field] or default)).strip("-") or default
     prefix = mutable_object_key("tenants/" + code("tenant_code", f"T{tenant}") + "-"
@@ -157,6 +191,6 @@ def load_backup(job, ctx):
             db.execute("PRAGMA temp_store=MEMORY")
             require(db.execute("PRAGMA cipher_version").fetchone())
             require(db.execute("PRAGMA quick_check").fetchone() == ("ok",))
-            return project(db, tenant, branch, job["installation_uid"])
+            return project(db, tenant, branch, job["installation_uid"], reviewed=reviewed)
         finally:
             db.close()

@@ -13,9 +13,62 @@ from app.modules.devices import system_sync
 from app.modules.devices import service as device_service
 
 
+class DeviceVisibilityTests(unittest.TestCase):
+    def setUp(self):
+        from sqlalchemy import create_engine
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        with engine.begin() as db:
+            for sql in (
+                "CREATE TABLE org_devices(tenant_id,branch_id,device_id,status,revoked_at)",
+                "INSERT INTO org_devices VALUES(1,2,3,'active',NULL),(1,2,4,'active',NULL),(1,8,5,'active',NULL),(7,2,6,'active',NULL),(1,2,7,'active',123)",
+                "CREATE TABLE org_modules(module_key,module_title,status,display_order)",
+                "INSERT INTO org_modules VALUES('sales','Sales','active',1),('dashboard','Home','active',2),('admin','Admin','active',3)",
+                "CREATE TABLE ops_branch_settings(tenant_id,branch_id,record_uid,setting_code,owner_scope,config_version,value_json,record_version,modified_at_ms,deleted_at_ms,UNIQUE(tenant_id,branch_id,setting_code))",
+            ):
+                db.exec_driver_sql(sql)
+        self.scope = dict(tid=1, bid=2, uid=9, did=3)
+        self.engine = engine
+        decisions = {'admin.access_security.function_permission_policy': Decision(True, 'OK', 'owner')}
+        for mock in (patch.object(device_service, 'get_engine', return_value=engine),
+                     patch.object(device_service, '_require_designated_owner_device',
+                                  return_value=(self.scope, {}, decisions, {'authorized_owner_device_ids': [3]}))):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_per_device_visibility_and_revision(self):
+        call = device_service.owner_module_visibility
+        owner = {'role_code': 'owner'}
+        call(owner, '4', {'version': 0, 'hidden': ['sales']})
+        self.assertEqual(call(owner, '4', None)['hidden'], ['sales'])
+        self.assertEqual(call(owner, '3', None)['hidden'], [])
+        with self.engine.connect() as db:
+            self.assertEqual(system_sync.read_branch_settings(db, self.scope), {})
+        modules = [{'module_key': 'sales', 'enabled': True}, {'module_key': 'admin', 'enabled': False}]
+        system_sync.apply_visibility(modules, {'sales'}, False)
+        self.assertEqual([m['enabled'] for m in modules], [False, False])
+        with self.assertRaises(ApiError):
+            call(owner, '4', {'version': 0, 'hidden': []})
+        call(owner, '4', {'version': 1, 'hidden': []})
+        self.assertEqual(call(owner, '4', None)['version'], 2)
+
+    def test_deny_other_scope_revoked_nonowner_and_protected_modules(self):
+        call = device_service.owner_module_visibility
+        for target in ('5', '6', '7', '-1'):
+            with self.assertRaises(ApiError):
+                call({'role_code': 'owner'}, target, None)
+        for role, key in [('employee', 'sales'), ('owner', 'dashboard'), ('owner', 'admin'), ('owner', 'unknown')]:
+            with self.assertRaises(ApiError):
+                call({'role_code': role}, '3', {'version': 0, 'hidden': [key]})
+
+
 class _Rows:
     def __init__(self, rows):
         self.rows = rows
+
+    def one_or_none(self):
+        assert len(self.rows) <= 1
+        return self.first()
 
     def mappings(self):
         return self
@@ -163,6 +216,8 @@ class _Connection:
             return _Rows([self.device] if self.device else [])
         if "FROM org_system_notices" in str(sql):
             return _Rows(self.update_rows)
+        if "SELECT record_version,value_json FROM ops_branch_settings" in str(sql):
+            return _Rows([])
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     def __enter__(self):

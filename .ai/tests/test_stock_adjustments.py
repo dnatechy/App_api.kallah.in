@@ -97,7 +97,7 @@ class StockAdjustmentTests(unittest.TestCase):
         with self.engine.begin() as db:
             db.execute(text("INSERT INTO org_plans VALUES(3,'silver')"))
             db.execute(text("INSERT INTO org_licenses VALUES(3,7,11,3,'active')"))
-            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,3)"))
+            db.execute(text("INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id) VALUES(22,7,11,3)"))
         self.code("STOCK_NOT_ALLOWED", lambda: self.post(self.op(), {**ACTOR, "device_id": 22}))
         with self.app.app_context():
             from app.modules.sync import service
@@ -113,7 +113,7 @@ class StockAdjustmentTests(unittest.TestCase):
         operation = self.op()
         receipt = self.post(operation)
         with self.engine.begin() as db:
-            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,1)"))
+            db.execute(text("INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id) VALUES(22,7,11,1)"))
         with self.app.app_context():
             page = service.pull({**ACTOR, "device_id": 22})
             self.assertEqual(page["next_cursor"], receipt["change_seq"])
@@ -159,7 +159,7 @@ class StockAdjustmentTests(unittest.TestCase):
         operation = self.op()
         self.post(operation)
         with self.engine.begin() as db:
-            db.execute(text("INSERT INTO org_devices VALUES(22,7,11,1)"))
+            db.execute(text("INSERT INTO org_devices(device_id,tenant_id,branch_id,license_id) VALUES(22,7,11,1)"))
         self.code("OPERATION_CONFLICT", lambda: self.post(operation, {**ACTOR, "device_id": 22}))
         self.code("SEQUENCE_CONFLICT", lambda: self.post(self.op(expected_balance_version=1)))
         with self.engine.connect() as db:

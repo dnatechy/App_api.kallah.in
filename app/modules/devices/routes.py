@@ -164,6 +164,29 @@ def submit_device_command_result(command_uid):
     return success(service.submit_device_command_result(g.auth_session, command_uid, body))
 
 
+@blueprint.post("/devices/commands/<command_uid>/snapshot-backup")
+@require_authentication
+def relay_device_backup(command_uid):
+    if request.is_json:
+        if not 0 < (request.content_length or 0) <= 1024 * 1024:
+            raise ApiError(413, "INVALID_SIZE", "Backup part outside relay limit")
+        part = request.get_json(silent=True)
+        if not isinstance(part, dict) or "offset" not in part:
+            raise ApiError(415, "INVALID_TYPE", "Backup part required")
+        return success(service.relay_backup_part(g.auth_session, command_uid, part))
+    # Compatibility for clients with direct binary transport.
+    if request.mimetype != "application/octet-stream":
+        raise ApiError(415, "INVALID_TYPE", "Binary backup required")
+    if not 0 < (request.content_length or 0) <= service.SNAPSHOT_RELAY_MAX:
+        raise ApiError(413, "INVALID_SIZE", "Backup outside relay limit")
+    request.max_content_length = service.SNAPSHOT_RELAY_MAX
+    return success(service.relay_device_backup(g.auth_session, command_uid, {
+        "installation_uid": request.headers.get("X-Snapshot-Installation"),
+        "request_uid": request.headers.get("X-Snapshot-Request"),
+        "sha256": request.headers.get("X-Snapshot-SHA256"),
+    }, request.get_data(cache=False)))
+
+
 @blueprint.post("/devices/commands/<command_uid>/snapshot-upload-urls")
 @require_authentication
 def create_device_snapshot_upload_urls(command_uid):
@@ -207,6 +230,15 @@ def owner_rotate_license():
     if not isinstance(body, dict):
         raise ApiError(400, "INVALID_JSON", "A JSON object is required")
     return success(service.owner_rotate_license(g.auth_session, body))
+
+
+@blueprint.route("/devices/owner/module-visibility", methods=["GET", "POST"])
+@require_authentication
+def owner_module_visibility():
+    body = request.get_json(silent=True) if request.method == "POST" else None
+    if request.method == "POST" and not isinstance(body, dict):
+        raise ApiError(400, "INVALID_JSON", "A JSON object is required")
+    return success(service.owner_module_visibility(g.auth_session, request.args.get("device_id"), body))
 
 
 @blueprint.get("/devices/owner/permissions")

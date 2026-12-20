@@ -708,9 +708,10 @@ class RemoteSqliteRepairTests(unittest.TestCase):
             # Targeted device (41) receives and verifies the signed cmd1. envelope.
             with patch("app.core.business_access.load_business_policy",
                        return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
-                target_claim = device_service.claim_device_commands(
-                    {}, {"installation_uid": "inst-target-41", "limit": "1"}
-                )
+                with patch.object(device_service, "_command_time_ms", return_value=queued["created_ms"] + 3000):
+                    target_claim = device_service.claim_device_commands(
+                        {}, {"installation_uid": "inst-target-41", "limit": "1"}
+                    )
             self.assertEqual(len(target_claim["commands"]), 1)
             envelope = target_claim["commands"][0]["signed_envelope"]
             decoded = verify_signed_envelope(envelope, "cmd1")
@@ -749,6 +750,35 @@ class RemoteSqliteRepairTests(unittest.TestCase):
             self.assertEqual(status["status"], "COMPLETED")
             self.assertEqual(status["result"]["rows"][0]["affected_rows"], 1)
             self.assertEqual(len(listed["commands"]), 1)
+
+    def test_snapshot_relay_only_lifts_limit_for_authenticated_backup(self):
+        from app.modules.devices.routes import blueprint
+        from app.core.errors import register_error_handlers
+        from flask import Flask
+        app = Flask(__name__)
+        app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+        register_error_handlers(app)
+        app.register_blueprint(blueprint, url_prefix="/api/v1")
+        client = app.test_client()
+        path = "/api/v1/devices/commands/test-id/snapshot-backup"
+        self.assertEqual(client.post(path).status_code, 401)
+        headers = {"Authorization": "Bearer fixture", "X-Snapshot-Request": "test-id",
+                   "X-Snapshot-Installation": "inst", "X-Snapshot-SHA256": "hash"}
+        with patch("app.modules.auth.service.authenticate_access_token", return_value={}), \
+                patch("app.modules.devices.service.relay_device_backup", return_value={"ok": True}) as send:
+            self.assertEqual(client.post(path, headers=headers, json={}).status_code, 415)
+            self.assertEqual(client.post(path, headers=headers, content_type="application/octet-stream",
+                                         data=b"").status_code, 413)
+            with patch("app.modules.devices.service.relay_backup_part", return_value={"next_offset": 1}) as stage:
+                self.assertEqual(client.post(path, headers=headers, json={"offset": 0}).status_code, 200)
+                stage.assert_called_once_with({}, "test-id", {"offset": 0})
+            send.assert_not_called()
+            blob = b"x" * (app.config["MAX_CONTENT_LENGTH"] + 1)
+            self.assertEqual(client.post(path, headers=headers, content_type="application/octet-stream",
+                                         data=blob).status_code, 200)
+            send.assert_called_once_with({}, "test-id", {"request_uid": "test-id",
+                                         "installation_uid": "inst", "sha256": "hash"}, blob)
+            self.assertEqual(app.config["MAX_CONTENT_LENGTH"], 2 * 1024 * 1024)
 
     def test_admin_db_snapshot_queue_upload_urls_and_download_urls(self):
         import os
@@ -823,9 +853,16 @@ class RemoteSqliteRepairTests(unittest.TestCase):
 
             with patch("app.core.business_access.load_business_policy",
                        return_value=({"tid": 7, "bid": 11, "did": 41, "uid": 1}, {}, {})):
-                claimed = device_service.claim_device_commands(
-                    {}, {"installation_uid": "inst-snap-41", "limit": "1"}
-                )
+                args = {"installation_uid": "inst-snap-41", "limit": "1"}
+                start = queued["created_ms"]
+                for poll, locked in ((start - 27, start + 2), (start, start + 2999),
+                                     (start + 3000, queued["expires_ms"])):
+                    with patch.object(device_service, "_command_time_ms", side_effect=[poll, locked]):
+                        self.assertEqual(device_service.claim_device_commands({}, args)["commands"], [])
+                with patch.object(device_service, "_command_time_ms", return_value=start + 3000):
+                    claimed = device_service.claim_device_commands({}, args)
+                    self.assertEqual(len(claimed["commands"]), 1)
+                    self.assertEqual(device_service.claim_device_commands({}, args)["commands"], [])
                 decoded = verify_signed_envelope(claimed["commands"][0]["signed_envelope"], "cmd1")
                 self.assertEqual(decoded["query_id"], "device.upload_db_snapshot")
 
@@ -844,6 +881,52 @@ class RemoteSqliteRepairTests(unittest.TestCase):
                 self.assertTrue(urls["backup_r2_key"].endswith("device_41.kallahbackup"))
                 self.assertIn("put_object", urls["db_upload_url"])
                 self.assertIn("put_object", urls["backup_upload_url"])
+
+                from app.core.errors import ApiError
+                blob = b"encrypted-fixture"
+                meta = dict(request_uid=queued["request_uid"], installation_uid="inst-snap-41",
+                            sha256=hashlib.sha256(blob).hexdigest())
+                scope = {"tenant_code": "K46680", "branch_code": "B46"}
+                for bad in (dict(installation_uid="different"), dict(sha256="wrong"),
+                            dict(request_uid="other-request")):
+                    with self.assertRaises(ApiError):
+                        device_service.relay_device_backup(scope, queued["command_uid"], {**meta, **bad}, blob)
+                mock_r2.put_object.assert_not_called()
+                relayed = device_service.relay_device_backup(scope, queued["command_uid"], meta, blob)
+                self.assertEqual(relayed["backup_r2_key"], urls["backup_r2_key"])
+                mock_r2.put_object.assert_called_once_with(Bucket="kallah-dev", Key=urls["backup_r2_key"],
+                                                         Body=blob, ContentType="application/octet-stream")
+
+                import tempfile, base64
+                from pathlib import Path
+                with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+                    spool = Path(td) / ".kallah-private"
+                    spool.mkdir()
+                    n = urls["backup_part_bytes"]
+                    payload = b"a" * (4 * n) + b"end"
+                    def send_part(offset, **changes):
+                        part = {**meta, "size_bytes": len(payload), "offset": offset,
+                                "sha256": hashlib.sha256(payload).hexdigest(),
+                                "data": base64.b64encode(payload[offset:offset+n]).decode(), **changes}
+                        return device_service.relay_backup_part(scope, queued["command_uid"], part)
+                    mock_r2.put_object.reset_mock()
+                    for offset in (n, -1, 1, len(payload)):
+                        with self.assertRaises(ApiError):
+                            send_part(offset)
+                    for bad in (dict(installation_uid="other"), dict(data="invalid"), dict(size_bytes=8388609)):
+                        with self.assertRaises(ApiError):
+                            send_part(0, **bad)
+                    for offset in (0, 0, n, 2*n, 3*n):
+                        self.assertEqual(send_part(offset)["next_offset"], offset+n)
+                    with self.assertRaises(ApiError):
+                        send_part(4*n, sha256="0"*64)
+                    mock_r2.put_object.assert_not_called()
+                    for offset in range(0, len(payload), n):
+                        result = send_part(offset)
+                    self.assertEqual(result["backup_r2_key"], urls["backup_r2_key"])
+                    self.assertEqual(list(spool.iterdir()), [])
+                    mock_r2.put_object.assert_called_once_with(Bucket="kallah-dev", Key=urls["backup_r2_key"],
+                                                              Body=payload, ContentType="application/octet-stream")
 
                 receipt = device_service.submit_device_command_result(
                     {},
@@ -874,6 +957,9 @@ class RemoteSqliteRepairTests(unittest.TestCase):
                     },
                 )
                 self.assertTrue(receipt["accepted"])
+                with self.assertRaises(ApiError):
+                    device_service.relay_device_backup(scope, queued["command_uid"], meta, blob)
+                self.assertEqual(mock_r2.put_object.call_count, 1)
 
             with engine.connect() as db:
                 detail = device_service.admin_get_device_command(db, queued["request_uid"])

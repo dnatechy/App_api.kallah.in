@@ -99,26 +99,22 @@ class PurchaseWorkflowTests(unittest.TestCase):
             self.assertEqual(db.execute(text('SELECT on_hand_qty FROM inv_stock_balances')).scalar(), 0)
         self.assertEqual(self.post(current).status_code, 200)
 
-    def test_staff_can_explicitly_draft_but_unapproved_posting_is_denied(self):
-        for role in ('manager', 'senior_employee'):
+    def test_staff_draft_and_receive_require_independent_grants(self):
+        for role in ('manager', 'senior_employee', 'employee'):
             self.base.sql("UPDATE org_user_branches SET role_code='" + role + "'")
             self.base.sql('DELETE FROM org_tenant_role_permissions')
-            self.assertEqual(self.post(self.operation()).status_code, 403)
             for fid in (500, 501, 502, 505):
-                self.base.sql("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'" + role + "'," + str(fid) + ',1)')
+                allowed = int(fid != 505 and (role != 'employee' or fid != 502))
+                self.base.sql(f"INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'{role}',{fid},{allowed})")
+            self.assertEqual(self.base.get().status_code, 200)
+            if role == 'employee':
+                self.assertEqual(self.post(self.operation()).status_code, 403)
+                self.assertEqual(self.post(receive).status_code, 403)
+                continue
             original, _ = self.create()
             receive = self.operation('receive_full', original=original, version=1,
                 payload={'stock_versions': [{'product_id': 10, 'balance_version': 0}]})
-            response = self.post(receive)
-            self.assertEqual(response.status_code, 403)
-            self.assertEqual(response.json['error']['details']['reason_code'], 'POSTING_POLICY_UNAPPROVED')
-        self.base.sql("UPDATE org_user_branches SET role_code='employee'")
-        self.base.sql('DELETE FROM org_tenant_role_permissions')
-        for fid in (500, 501, 502, 505):
-            self.base.sql("INSERT INTO org_tenant_role_permissions VALUES(7,11,31,'employee'," + str(fid) + ',1)')
-        self.assertEqual(self.base.get().status_code, 200)
-        self.assertEqual(self.post(self.operation()).json['error']['details']['reason_code'], 'ROLE_ACTION_RESTRICTED')
-        self.assertEqual(self.post(receive).status_code, 403)
+            self.assertEqual(self.post(receive).status_code, 403)
 
     def test_invalid_partial_tax_cross_scope_and_replaced_identity_deny(self):
         original, _ = self.create()

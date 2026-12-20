@@ -19,6 +19,7 @@ class RoleFeatureBatchTests(unittest.TestCase):
                 (102, 'reports.forecast', 'Reports & Analytics', 4, 0),
                 (103, 'license.recover', 'Admin', 1, 1),
                 (104, 'purchase.receive_post', 'Purchase', 1, 0),
+                (105, 'purchase.view', 'Purchase', 1, 0),
             ]:
                 db.execute(insert(m.features).values(
                     feature_id=fid, feature_code=code, feature_name=code,
@@ -75,23 +76,24 @@ class RoleFeatureBatchTests(unittest.TestCase):
     def test_all_on_off_is_one_signed_approval_and_branch_scoped(self):
         self.assertEqual(self.effective()['100']['reason_code'], 'ROLE_GRANT_REQUIRED')
         pending = self.data(self.stage())
-        self.assertEqual(pending['change']['before']['eligible_features'], 2)
+        self.assertEqual(pending['change']['before']['eligible_features'], 4)
         self.assertEqual(pending['change']['before']['role_allowed_before'], 0)
         self.assertFalse(self.effective()['100']['allowed'])  # Stage alone cannot grant.
         result = self.data(self.f.approve(pending))
-        self.assertEqual(result['changed_features'], 2)
+        self.assertEqual(result['changed_features'], 4)
         self.assertEqual(self.effective()['100']['reason_code'], 'ROLE_GRANTED')
         self.assertTrue(self.effective()['101']['allowed'])
         self.assertFalse(self.effective()['102']['allowed'])  # Diamond tier.
         self.assertFalse(self.effective()['103']['allowed'])  # Owner-only recovery.
-        self.assertFalse(self.effective()['104']['allowed'])  # Special posting policy.
+        self.assertTrue(self.effective()['104']['allowed'])
+        self.assertFalse(self.effective(2)['104']['allowed'])
         self.assertFalse(self.effective(2)['100']['allowed'])  # Other branch untouched.
 
         with self.f.engine.connect() as db:
             rows = db.execute(select(m.permissions).where(
                 m.permissions.c.branch_id == 1,
                 m.permissions.c.role_code == 'manager')).mappings().all()
-            self.assertEqual({r['feature_id'] for r in rows}, {100, 101})
+            self.assertEqual({r['feature_id'] for r in rows}, {100, 101, 104, 105})
         pending = self.data(self.stage(allowed=False))
         self.data(self.f.approve(pending))
         self.assertEqual(self.effective()['100']['reason_code'], 'ROLE_DENIED')
@@ -102,7 +104,7 @@ class RoleFeatureBatchTests(unittest.TestCase):
         with self.f.engine.connect() as db:
             self.assertEqual(len(db.execute(select(m.permissions).where(
                 m.permissions.c.branch_id == 1,
-                m.permissions.c.role_code == 'manager')).all()), 2)
+                m.permissions.c.role_code == 'manager')).all()), 4)
 
     def test_module_only_and_user_specific_deny_precedence(self):
         with self.f.engine.begin() as db:
@@ -133,8 +135,13 @@ class RoleFeatureBatchTests(unittest.TestCase):
         ]:
             response = self.stage(**kwargs)
             self.assertEqual(response.get_json()['error']['code'], error)
-        # Granting the other eligible module cannot bypass staff posting limits.
-        self.assertEqual(self.stage(module='purchase').status_code, 409)
+        # An explicitly approved purchase grant is scoped to its own module.
+        staged = self.data(self.stage(module='purchase'))
+        self.assertFalse(self.effective()['104']['allowed'])
+        self.data(self.f.approve(staged))
+        self.assertTrue(self.effective()['104']['allowed'])
+        self.assertFalse(self.effective()['100']['allowed'])
+        self.assertFalse(self.effective(2)['104']['allowed'])
 
     def test_stale_plan_or_role_change_rolls_back_entire_batch(self):
         pending = self.data(self.stage(module='sales'))

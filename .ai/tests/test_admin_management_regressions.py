@@ -100,7 +100,7 @@ class ManagementRegressionTests(unittest.TestCase):
         self.assertEqual(completed['status'], 'completed')
         updated = self.data(self.call('/modules/901', method='GET'))
         self.assertEqual((updated['module_title'], updated['display_order']),
-                         ('Billing & Sales', 2))
+                         ('Billing & Sales', '2'))
         self.error(self.stage('modules', {'module_code': 'changed_identity'}, '901'),
                    400, 'INVALID_FIELDS')
         self.error(self.call('/approvals', {

@@ -1,1 +1,1 @@
-"""Phase-0 sync; business mutations deliberately unavailable."""
+"""Authenticated sync, scoped business replication and device recovery."""

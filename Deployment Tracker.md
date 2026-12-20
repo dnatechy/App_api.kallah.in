@@ -118,3 +118,6 @@ Test_v01@c4f56ad to prd_v01 base ca9e38b target SELF:PROM-20261218-SYNC-PRD. Own
 
 ### ADMIN-SSO-PRD-20261218
 Test_v01@ec5d32b653145a94bf4d5ea163d4aba0b15e9dff -> prd_v01 base 2d3a292a23865cc97c568afbc1f5b9b34c2f13d9 SELF:ADMIN-SSO-PRD-20261218. TST deployment and acceptance confirmed by owner. PRD issuer grants scoped Admin access subject to active phone checks. Sync console and private SQLCipher check. Website Publish source 3dccc40. No SQL. Live PRD verification pending.
+
+### PRD-V02-api-01 / migration only / release HOLD
+Tst_v02@6097530b2ed4b55d54d23f304401363cdc7756c9 -> prd_v02 from 2069afb2b70cc9c576202e3f8613b17b1105d194. Owner approved migration after B49 snapshots on four devices with zero differences. Conflict recovery and backup retries, sales, printing and background sync. Test devices used mixed builds. Stock and cross-branch live tests deferred. No public release or schema change. Rollback target 2069afb2b70cc9c576202e3f8613b17b1105d194.

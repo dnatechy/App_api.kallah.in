@@ -15,7 +15,7 @@ from app.integrations.r2 import bucket_name
 from app.modules.devices import service as devices
 from app.modules.platform_admin import service as auth
 from .resolution import fields
-from .analysis import MAX_ROWS, load_backup, require
+from .analysis import MAX_ROWS, comparison_revisions, load_backup, require
 
 
 def now():
@@ -149,7 +149,9 @@ def register(bp, authenticated, body):
     @authenticated()
     def branch_hosting(db, actor, tid, bid):
         p, ctx = context(db, tid, bid)
-        return dict(head=ctx["replica_head_seq"], **hosting(db,p))
+        report = hosting(db, p)
+        report["revisions"] = comparison_revisions(report["revisions"], bid)
+        return dict(head=ctx["replica_head_seq"], **report)
 
     @bp.post(path + "/jobs")
     @authenticated()
@@ -211,16 +213,26 @@ def register(bp, authenticated, body):
             did = int(d["device_id"])
             old = fetch(db, """SELECT request_uid FROM ops_device_commands WHERE tenant_id=:t
                 AND branch_id=:b AND device_id=:d AND installation_uid=:inst AND status IN ('PENDING','CLAIMED')
-                AND expires_ms>:now AND parameters_json LIKE :reason LIMIT 1""",
-                {**p,"d":did,"inst":d["inst"],"now":now(),"reason":"%Console "+kind+" %"})
+                AND expires_ms>:now AND parameters_json LIKE :reason
+                AND NOT (:analysis=1 AND query_id='device.upload_db_snapshot'
+                    AND status='CLAIMED' AND claimed_ms IS NOT NULL
+                    AND (claimed_ms<=:stale OR (created_ms<=:stale AND claimed_ms<=:grace)))
+                ORDER BY created_ms DESC LIMIT 1""",
+                # A killed client cannot claim the old snapshot twice. Allow a fresh
+                # explicit analysis after the five-minute console window, without
+                # replaying repairs or extending the old command authorization.
+                {**p,"d":did,"inst":d["inst"],"now":now(),"reason":"%Console "+kind+" %",
+                 "analysis":int(kind=="analyse"),"stale":now()-300000,"grace":now()-120000})
             if old:
-                require(kind in ("probe","analyse"), "Request already queued. Check devices first.")
+                require(kind in ("probe","analyse","refresh"), "Request already queued. Check devices first.")
                 job = old[0]
             elif kind == "analyse":
                 job = devices.admin_create_device_db_snapshot(db,actor,did,dict(
-                    include_backup=True,include_raw_db=False,ttl_seconds=600,reason="Console analyse branch"))
+                    include_backup=True,include_raw_db=False,ttl_seconds=1800,reason="Console analyse branch"))
             else:
                 statements = []
+                if kind == "refresh":
+                    statements.append(resolution.reconcile_renumbered_lines(tid,bid,did,d["inst"]))
                 if kind == "missing":
                     group = batches[(did,d["inst"])]
                     for start in range(0,len(group),20):
@@ -232,10 +244,33 @@ def register(bp, authenticated, body):
                             AND base_revision=0 AND (""" + matches + ")",
                             args=[str(tid),str(bid),d["inst"],*[x[k] for x in chunk for k in ("op","hash","kind","uid")]]))
                 if kind in ("hosting","device"):
+                    if proof["kind"] == "sales_document":
+                        require(proof.get("snapshot"), "Refresh the device snapshot")
+                        snapshot = job_progress(db, actor, tid, bid, proof["snapshot"])
+                        require(isinstance(snapshot, tuple) and snapshot[1]["device_id"] == did
+                                and snapshot[1]["installation_uid"] == proof["inst"])
+                        try:
+                            load_backup(snapshot[1], ctx, reviewed=proof)
+                        except ApiError:
+                            raise
+                        except Exception:
+                            raise ApiError(409,"BACKUP_UNAVAILABLE","Request a fresh analysis.") from None
+                        saved = fetch(db, """SELECT event_body FROM ops_replica_log
+                            WHERE tenant_id=:t AND branch_id=:b AND aggregate_kind='sales_document'
+                            AND aggregate_uid=:uid AND result_revision=:rev AND result_code='APPLIED'
+                            AND change_seq IS NOT NULL AND deleted_at_ms IS NULL""",
+                            {**p, "uid":proof["uid"], "rev":current})
+                        require(len(saved)==1 and saved[0]["event_body"] and proof.get("raw"),
+                                "Complete bill history required")
+                        try:
+                            resolution.prepare_edit(proof, json.loads(saved[0]["event_body"]), now())
+                        except (KeyError, TypeError, ValueError, AttributeError):
+                            raise ApiError(409,"STALE_REVIEW","Incomplete bill history. Analyse again.") from None
                     statements = resolution.statements(proof,kind,current,now())
                     if kind == "device":
                         # Android rawInsert returns last_insert_id even for some no-op inserts.
                         statements.append(dict(sql="SELECT changes() AS inserted",args=[]))
+                        statements.extend(resolution.align_lines(proof, statements[1]["args"][0]))
                 elif proof:
                     statements.append(dict(sql="""UPDATE syn_replica_commands SET next_attempt_ms=NULL
                         WHERE branch_id IN (SELECT branch_id FROM org_branches WHERE tenant_uid=? AND branch_uid=?)
@@ -253,7 +288,9 @@ def register(bp, authenticated, body):
                     args=[str(bid),d["inst"],str(tid),str(bid),str(tid),str(bid)]))
                 job = devices.admin_create_device_sqlite_repair(db,actor,did,dict(
                     statements=statements,trigger_sync=kind!="probe",reset_checkpoints=False,
-                    ttl_seconds=120,reason="Console "+kind+" branch"))
+                    # A sleeping Android client may poll only on its 15-minute job.
+                    # Never extend the authorization window for repairs.
+                    ttl_seconds=1800 if kind in ("probe","refresh") else 120,reason="Console "+kind+" branch"))
             if not old:
                 require((job["tenant_id"],job["branch_id"],job["installation_uid"]) == (tid,bid,d["inst"]))
             auth.audit(db,"sync."+kind,str(job["request_uid"]),"queued",actor)
@@ -280,10 +317,16 @@ def register(bp, authenticated, body):
             require(rows and all(r.get("ok") is True for r in rows),"Device rejected this check")
             stats=rows[-1]["rows"][0]
             result["stats"]={k:stats[k] for k in ("pending","held","legacy","cursor_seq")}
-            if len(rows)>1:
+            if len(rows)>1 and reason!="Console refresh branch":
                 result["matched"]=rows[0].get("affected_rows",0)>0
                 if reason=="Console device branch":
-                    result["matched"]=result["matched"] and rows[-2].get("rows")==[{"inserted":1}]
+                    result["matched"] = (result["matched"] and len(rows) >= 4
+                        and rows[2].get("rows")==[{"inserted":1}]
+                        and (len(rows)==4 or (
+                            len(rows)==8 and rows[3].get("kind")=="INSERT"
+                            and rows[4].get("affected_rows",0)>0
+                            and rows[5].get("affected_rows")==rows[6].get("affected_rows")==1)
+                            or all(r.get("affected_rows")==1 for r in rows[3:-1])))
                 elif reason=="Console hosting branch":
                     result["matched"]=result["matched"] and rows[-2].get("affected_rows")==1
             if reason=="Console missing branch":
@@ -314,6 +357,6 @@ def register(bp, authenticated, body):
             op, digest = cmd.pop("op"), cmd.pop("request_hash")
             if cmd["state"]=="PENDING" or (cmd["state"]=="CONFLICT" and cmd.get("selectable")):
                 cmd["proof"] = signer.dumps(dict(t=tid,b=bid,d=job["device_id"],inst=job["installation_uid"],
-                    kind=cmd["kind"],uid=cmd["uid"],op=op,hash=digest,base=cmd["base_revision"],
+                    snapshot=rid,kind=cmd["kind"],uid=cmd["uid"],op=op,hash=digest,base=cmd["base_revision"],
                     state=cmd["state"],create=cmd.get("create",False),chain=cmd.pop("chain",None),amount=cmd.get("amount"),head=ctx["replica_head_seq"],selectable=cmd.get("selectable",False)))
         return success({**result,"report":report})
