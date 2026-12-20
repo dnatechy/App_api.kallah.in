@@ -11,5 +11,5 @@
 [submodule "prd"]
     path = prd
     url = ./
-    branch = prd_v01
+    branch = prd_v02
     ignore = all
