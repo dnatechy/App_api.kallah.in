@@ -221,8 +221,12 @@ function render(){
       }
       if(d.id==='host'&&c){
         const btn=node('button','Request hosting sync');btn.onclick=()=>confirmAction('refresh');box.append(btn);
-      }else if(c?.command?.proof&&c.command.state==='CONFLICT'&&row.cells.get('host')?.revision>c.command.base_revision){
-        for(const [action,title] of [['hosting','Use hosting on this device'],['device','Use this device’s edit']]){
+      }else if(c?.command?.proof&&c.command.state==='CONFLICT'&&
+               Number(row.cells.get('host')?.bill?.revision??row.cells.get('host')?.revision)>Number(c.command.base_revision)){
+        // Posted sales can replay a verified edit. Only masters support discarding local changes.
+        const actions=[['device','Use this device’s edit']];
+        if(row.kind!=='sales_document')actions.unshift(['hosting','Use hosting on this device']);
+        for(const [action,title] of actions){
           const btn=node('button',title);btn.onclick=()=>confirmAction(action,row,d,c.command.proof);box.append(btn);
         }
       }else if(c?.command?.proof&&c.command.state==='PENDING'){
