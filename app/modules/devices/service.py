@@ -1184,6 +1184,68 @@ def admin_create_device_db_snapshot(db, actor: dict, target_device_id: int, body
 
 
 SNAPSHOT_RELAY_MAX = 8 * 1024 * 1024
+# Keep signed JSON envelopes below the shared gateway limit. The private
+# spool is bounded to one encrypted backup per authorized command.
+SNAPSHOT_PART = 512 * 1024
+
+
+def relay_backup_part(session, command_uid, part):
+    import base64
+    import time
+    from pathlib import Path
+    from app.integrations.r2 import bucket_name
+
+    total, offset = part.get("size_bytes"), part.get("offset")
+    digest, encoded = part.get("sha256"), part.get("data")
+    if (type(total) is not int or not 0 < total <= SNAPSHOT_RELAY_MAX or
+            type(offset) is not int or not 0 <= offset < total or offset % SNAPSHOT_PART or
+            not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or
+            not isinstance(part.get("installation_uid"), str) or not isinstance(encoded, str) or
+            len(encoded) != 4 * ((min(total - offset, SNAPSHOT_PART) + 2) // 3)):
+        raise ApiError(400, "INVALID_PART", "Invalid backup part")
+    _, _, key = _snapshot_target(session, command_uid, part, relay=True)
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise ApiError(400, "INVALID_PART", "Invalid backup encoding") from None
+    if len(data) != min(total - offset, SNAPSHOT_PART):
+        raise ApiError(400, "INVALID_PART", "Unexpected part size")
+    if total <= SNAPSHOT_PART:
+        return relay_device_backup(session, command_uid, part, data)
+
+    private = Path.home() / ".kallah-private"
+    prefix = "backup-part-" + hashlib.sha256(bucket_name().encode()).hexdigest()[:16] + "-"
+    identity = json.dumps([key, command_uid, part["request_uid"], part["installation_uid"]])
+    spool = private / (prefix + hashlib.sha256(identity.encode()).hexdigest())
+    end = offset + len(data)
+    try:
+        if not private.is_dir() or private.is_symlink() or spool.is_symlink():
+            raise OSError
+        if offset == 0:
+            for old in private.glob(prefix + "*"):
+                if (re.fullmatch(prefix + "[a-f0-9]{64}", old.name) and
+                        old.is_file() and not old.is_symlink() and old.stat().st_mtime < time.time() - 1800):
+                    old.unlink(missing_ok=True)
+            spool.unlink(missing_ok=True)
+            spool.touch(mode=0o600, exist_ok=False)
+        if not spool.is_file() or spool.stat().st_size < offset:
+            raise ApiError(409, "MISSING_PART", "Restart the backup transfer")
+        with spool.open("r+b") as stream:
+            stream.seek(offset)
+            stream.write(data)
+            stream.truncate()
+            if end < total:
+                return {"next_offset": end, "sha256": digest}
+            stream.seek(0)
+            blob = stream.read(total + 1)
+        spool.unlink(missing_ok=True)
+    except OSError:
+        raise ApiError(503, "STAGING_UNAVAILABLE", "Backup staging unavailable") from None
+    # Recheck the claim at completion, then verify the entire digest before R2.
+    if len(blob) != total:
+        raise ApiError(400, "INVALID_SIZE", "Incomplete backup")
+    return relay_device_backup(session, command_uid, part, blob)
+
 
 
 def _snapshot_target(session, command_uid, body, *, relay=False):
@@ -1281,6 +1343,7 @@ def create_device_snapshot_upload_urls(session: dict, command_uid: str, body: di
         "backup_r2_key": backup_r2_key,
         "backup_upload_url": backup_upload_url,
         "backup_relay_max_bytes": SNAPSHOT_RELAY_MAX,
+        "backup_part_bytes": SNAPSHOT_PART,
         "content_type": "application/octet-stream",
         "expires_in": 600,
     }

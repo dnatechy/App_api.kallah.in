@@ -768,6 +768,9 @@ class RemoteSqliteRepairTests(unittest.TestCase):
             self.assertEqual(client.post(path, headers=headers, json={}).status_code, 415)
             self.assertEqual(client.post(path, headers=headers, content_type="application/octet-stream",
                                          data=b"").status_code, 413)
+            with patch("app.modules.devices.service.relay_backup_part", return_value={"next_offset": 1}) as stage:
+                self.assertEqual(client.post(path, headers=headers, json={"offset": 0}).status_code, 200)
+                stage.assert_called_once_with({}, "test-id", {"offset": 0})
             send.assert_not_called()
             blob = b"x" * (app.config["MAX_CONTENT_LENGTH"] + 1)
             self.assertEqual(client.post(path, headers=headers, content_type="application/octet-stream",
@@ -885,6 +888,37 @@ class RemoteSqliteRepairTests(unittest.TestCase):
                 self.assertEqual(relayed["backup_r2_key"], urls["backup_r2_key"])
                 mock_r2.put_object.assert_called_once_with(Bucket="kallah-dev", Key=urls["backup_r2_key"],
                                                          Body=blob, ContentType="application/octet-stream")
+
+                import tempfile, base64
+                from pathlib import Path
+                with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)):
+                    spool = Path(td) / ".kallah-private"
+                    spool.mkdir()
+                    n = urls["backup_part_bytes"]
+                    payload = b"a" * (4 * n) + b"end"
+                    def send_part(offset, **changes):
+                        part = {**meta, "size_bytes": len(payload), "offset": offset,
+                                "sha256": hashlib.sha256(payload).hexdigest(),
+                                "data": base64.b64encode(payload[offset:offset+n]).decode(), **changes}
+                        return device_service.relay_backup_part(scope, queued["command_uid"], part)
+                    mock_r2.put_object.reset_mock()
+                    for offset in (n, -1, 1, len(payload)):
+                        with self.assertRaises(ApiError):
+                            send_part(offset)
+                    for bad in (dict(installation_uid="other"), dict(data="invalid"), dict(size_bytes=8388609)):
+                        with self.assertRaises(ApiError):
+                            send_part(0, **bad)
+                    for offset in (0, 0, n, 2*n, 3*n):
+                        self.assertEqual(send_part(offset)["next_offset"], offset+n)
+                    with self.assertRaises(ApiError):
+                        send_part(4*n, sha256="0"*64)
+                    mock_r2.put_object.assert_not_called()
+                    for offset in range(0, len(payload), n):
+                        result = send_part(offset)
+                    self.assertEqual(result["backup_r2_key"], urls["backup_r2_key"])
+                    self.assertEqual(list(spool.iterdir()), [])
+                    mock_r2.put_object.assert_called_once_with(Bucket="kallah-dev", Key=urls["backup_r2_key"],
+                                                              Body=payload, ContentType="application/octet-stream")
 
                 receipt = device_service.submit_device_command_result(
                     {},

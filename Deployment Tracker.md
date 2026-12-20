@@ -147,3 +147,7 @@ Dev_v02@efdebeb3ad4ec902863e1db1f35837c5813608e3 -> Tst_v02 base Test_v01@ec5d32
 - TST 5554 reached the API after DNS recovery. Direct R2 upload still failed TLS. POS dashboard showed All synced. No evidence of a corrupt backup.
 - Authenticated POST fallback for claimed, unexpired portable backups only (8 MiB). Server derives the scoped object key. No schema, shared settings or trust changes. Old clients keep direct upload.
 - 114/114 isolated tests per branch in the relay regression run. Live DEV/TST rollout, backup comparison and remaining device gates pending. Shared verifier also contacts PRD.
+
+### 2026-12-20 | Admin backup transport
+- DEV gateway rejects binary POST and limits bodies to 2 MiB. Advertise 512 KiB JSON parts, keep direct R2 first. Check the command scope per part and digest before publishing. Temporary encrypted spool in the existing private hosting directory.
+- No schema, shared gateway or role changes. Keep release on hold until live analysis and device checks.
