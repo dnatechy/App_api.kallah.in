@@ -304,6 +304,57 @@ class Recovery(unittest.TestCase):
         self.apply("hosting")
         self.assertEqual(self.db.execute("SELECT snapshot_uid,applied_seq FROM syn_replica_checkpoints").fetchone(),(None,1))
 
+    def test_restore_cash_to_hosting_draft_and_reject_replay(self):
+        from .hosting_sale import restore
+        self.db.executescript("""
+          UPDATE syn_replica_commands SET aggregate_kind='sales_document',aggregate_uid='uid';
+          ALTER TABLE syn_replica_identity ADD COLUMN modified_at_ms;
+          INSERT INTO syn_replica_identity VALUES(8,'sales_document','uid',1,0);
+          CREATE TABLE mst_items(item_uid,tenant_uid,item_id);
+          INSERT INTO mst_items VALUES('it','1',3);
+          CREATE TABLE mst_parties(party_uid,party_id,tenant_uid,branch_id);
+          CREATE TABLE mst_customer_item_prices(branch_id,source_sale_uid,deleted_at_ms);
+          CREATE TABLE pos_returns(sale_id);
+          CREATE TABLE inv_stock_movements(sale_line_id);
+        """)
+        for table,columns in {
+            "pos_sales":"resource_id customer_id sub_total_paise discount_paise tax_paise posted_at_ms last_updated",
+            "pos_sale_lines":"sale_line_id sale_line_uid item_id unit_code_snapshot discount_paise tax_paise customer_price_override customer_price_version tax_rate_milli_pct sync_status last_updated",
+            "fin_payments":"direction cash_session_id payment_uid last_updated sync_status occurred_at_ms reference_code",
+        }.items():
+            for col in columns.split():
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
+        self.db.executescript("""
+          UPDATE fin_payments SET direction='IN',payment_uid='p';
+          UPDATE pos_sale_lines SET sale_line_uid='old';
+          CREATE UNIQUE INDEX line_uid ON pos_sale_lines(sale_line_uid);
+          CREATE UNIQUE INDEX line_no ON pos_sale_lines(sale_id,line_no);
+        """)
+        proof=dict(self.proof,uid="uid",hostable=True,chain=[["o","h",1,"CONFLICT"]],
+                   local_revision=1,amount=2000,d=2)
+        host=dict(uid="uid",revision=2,status="DRAFT",amount=1500,payments=[],
+                  lines=[dict(name="Tea",qty=1000,price=1500,amount=1500)])
+        event=dict(canonical_graph=dict(rows=[
+            dict(table="pos_sales",row=dict(sale_uid="uid",status="DRAFT",total_paise=1500,
+                sub_total_paise=1500,discount_paise=0,tax_paise=0)),
+            dict(table="pos_sale_lines",row=dict(sale_uid="uid",sale_line_uid="new",item_uid="it",
+                item_name_snapshot="Tea",qty_milli=1000,line_no=1,unit_price_paise=1500,line_total_paise=1500))]))
+        def execute(data):
+            with self.db:
+                for op in restore(data,event,host,[],123):
+                    self.db.execute(op["sql"],op["args"]).fetchall()
+        with self.assertRaises(sqlite3.DatabaseError):
+            execute(dict(proof,local_revision=0))
+        self.assertIsNone(self.db.execute("SELECT deleted_at_ms FROM syn_replica_commands").fetchone()[0])
+        execute(proof)
+        self.assertEqual(self.db.execute("SELECT status,total_paise FROM pos_sales ORDER BY branch_id").fetchall(),
+                         [("DRAFT",1500),("VOID",50)])
+        self.assertEqual(self.db.execute("SELECT payment_status,deleted_at_ms FROM fin_payments").fetchone(),("CANCELLED",123))
+        self.assertEqual(self.db.execute("SELECT sale_line_uid FROM pos_sale_lines WHERE deleted_at_ms IS NULL").fetchall(),[("new",)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM syn_queue").fetchone()[0],0)
+        with self.assertRaises(sqlite3.DatabaseError):
+            execute(proof)
+
     def test_stale_or_financial_conflict(self):
         self.proof["hash"]="changed"
         self.apply("device")

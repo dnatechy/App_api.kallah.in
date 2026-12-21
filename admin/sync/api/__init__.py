@@ -162,6 +162,9 @@ def register(bp, authenticated, body):
         require(kind in ("missing", "probe", "analyse", "refresh", "retry", "device", "hosting"), "Invalid request")
         require(ctx["branch_status"] == ctx["tenant_status"] == "active", "Branch is inactive")
         targets = [d for d in inventory(db,p) if active(d)]
+        if kind == "analyse" and data.get("target") is not None:
+            targets = [d for d in targets if str(d["device_id"]) == str(data["target"])]
+            require(len(targets)==1, "Device not available")
         batches = {}
         if kind == "missing":
             require(data.get("confirm") is True and str(data.get("head")) == str(ctx["replica_head_seq"]),
@@ -201,12 +204,13 @@ def register(bp, authenticated, body):
                 AND branch_id=:b AND entity_kind=:kind AND entity_uid=:uid""", {**p,**proof})
             current = rev[0]["server_revision"] if rev else 0
             if proof["kind"] == "sales_document" and kind != "retry":
-                require(kind == "device" and proof.get("chain") and proof.get("selectable"))
+                require(proof.get("chain") and (proof.get("hostable") if kind=="hosting" else proof.get("selectable")))
             if kind=="retry":
                 require(proof["state"]=="PENDING" and current == proof["base"],
                         "Hosting has another version. Retry cannot overwrite it.")
             else:
-                require(proof["head"] == ctx["replica_head_seq"] and proof["selectable"],
+                require(proof["head"] == ctx["replica_head_seq"] and (proof["selectable"]
+                        or (kind=="hosting" and proof.get("hostable"))),
                         "Reanalyse before resolving this conflict")
         jobs = []
         for d in targets:
@@ -250,6 +254,7 @@ def register(bp, authenticated, body):
                         require(isinstance(snapshot, tuple) and snapshot[1]["device_id"] == did
                                 and snapshot[1]["installation_uid"] == proof["inst"])
                         try:
+                            proof["restore_hosting"] = kind == "hosting"
                             load_backup(snapshot[1], ctx, reviewed=proof)
                         except ApiError:
                             raise
@@ -263,10 +268,27 @@ def register(bp, authenticated, body):
                         require(len(saved)==1 and saved[0]["event_body"] and proof.get("raw"),
                                 "Complete bill history required")
                         try:
-                            resolution.prepare_edit(proof, json.loads(saved[0]["event_body"]), now())
+                            event = json.loads(saved[0]["event_body"])
+                            if kind == "hosting":
+                                from .hosting_sale import restore
+                                bill, = [x for x in hosting(db,p)["bills"] if x["uid"]==proof["uid"]]
+                                prices = fetch(db, """SELECT record_uid,party_uid,item_uid,unit_price_paise,
+                                    source_sale_uid,actor_uid,record_version,modified_at_ms,deleted_at_ms
+                                    FROM mst_customer_item_prices WHERE tenant_id=:t AND branch_id=:b
+                                    AND source_sale_uid=:uid""", {**p,"uid":proof["uid"]})
+                                for pair in proof["price_keys"]:
+                                    prices.extend(fetch(db, """SELECT record_uid,party_uid,item_uid,unit_price_paise,
+                                        source_sale_uid,actor_uid,record_version,modified_at_ms,deleted_at_ms
+                                        FROM mst_customer_item_prices WHERE tenant_id=:t AND branch_id=:b
+                                        AND party_uid=:party_uid AND item_uid=:item_uid AND source_sale_uid<>:uid""",
+                                        {**p,**pair,"uid":proof["uid"]}))
+                                statements = restore(proof,event,bill,prices,now())
+                            else:
+                                resolution.prepare_edit(proof, event, now())
                         except (KeyError, TypeError, ValueError, AttributeError):
                             raise ApiError(409,"STALE_REVIEW","Incomplete bill history. Analyse again.") from None
-                    statements = resolution.statements(proof,kind,current,now())
+                    if not statements:
+                        statements = resolution.statements(proof,kind,current,now())
                     if kind == "device":
                         # Android rawInsert returns last_insert_id even for some no-op inserts.
                         statements.append(dict(sql="SELECT changes() AS inserted",args=[]))
@@ -287,7 +309,8 @@ def register(bp, authenticated, body):
                     AND branch_id IN (SELECT branch_id FROM org_branches WHERE tenant_uid=? AND branch_uid=?)""",
                     args=[str(bid),d["inst"],str(tid),str(bid),str(tid),str(bid)]))
                 job = devices.admin_create_device_sqlite_repair(db,actor,did,dict(
-                    statements=statements,trigger_sync=kind!="probe",reset_checkpoints=False,
+                    statements=statements,trigger_sync=kind!="probe" and not (
+                        kind=="hosting" and proof["kind"]=="sales_document"),reset_checkpoints=False,
                     # A sleeping Android client may poll only on its 15-minute job.
                     # Never extend the authorization window for repairs.
                     ttl_seconds=1800 if kind in ("probe","refresh") else 120,reason="Console "+kind+" branch"))
@@ -355,8 +378,9 @@ def register(bp, authenticated, body):
         signer = ticket(actor)
         for cmd in report["commands"]:
             op, digest = cmd.pop("op"), cmd.pop("request_hash")
-            if cmd["state"]=="PENDING" or (cmd["state"]=="CONFLICT" and cmd.get("selectable")):
+            if cmd["state"]=="PENDING" or (cmd["state"]=="CONFLICT" and (cmd.get("selectable") or cmd.get("hostable"))):
                 cmd["proof"] = signer.dumps(dict(t=tid,b=bid,d=job["device_id"],inst=job["installation_uid"],
                     snapshot=rid,kind=cmd["kind"],uid=cmd["uid"],op=op,hash=digest,base=cmd["base_revision"],
-                    state=cmd["state"],create=cmd.get("create",False),chain=cmd.pop("chain",None),amount=cmd.get("amount"),head=ctx["replica_head_seq"],selectable=cmd.get("selectable",False)))
+                    state=cmd["state"],create=cmd.get("create",False),chain=cmd.pop("chain",None),amount=cmd.get("amount"),head=ctx["replica_head_seq"],selectable=cmd.get("selectable",False),
+                    hostable=cmd.get("hostable",False),local_revision=cmd.get("local_revision")))
         return success({**result,"report":report})

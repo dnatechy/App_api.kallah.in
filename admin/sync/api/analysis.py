@@ -126,9 +126,15 @@ def project(db, tenant, branch, installation, *, reviewed=None):
                     cmd["create"]=True
             from .resolution import approve_sale
             approve_sale(chain, index[uid])
+            from .hosting_sale import review
+            review(chain, index[uid])
             if reviewed is not None and uid == reviewed["uid"]:
                 require(chain[0][0].get("chain") == reviewed["chain"], "Bill changed. Analyse again.")
                 reviewed["raw"] = chain[-1][1]
+                if reviewed.get("restore_hosting"):
+                    require(chain[0][0].get("hostable") and not legacy)
+                    reviewed["price_keys"] = rows("""SELECT party_uid,item_uid FROM mst_customer_item_prices
+                        WHERE branch_id=? AND source_sale_uid=? AND deleted_at_ms IS NULL""", (*bid,uid))
     revisions = rows("""SELECT entity_kind kind,entity_uid uid,server_revision revision
         FROM syn_replica_identity WHERE branch_id=? AND entity_kind NOT LIKE 'row:%'
         AND entity_kind!='sales_document'""", bid)
