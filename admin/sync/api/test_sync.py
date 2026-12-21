@@ -331,7 +331,7 @@ class Recovery(unittest.TestCase):
           CREATE UNIQUE INDEX line_no ON pos_sale_lines(sale_id,line_no);
         """)
         proof=dict(self.proof,uid="uid",hostable=True,chain=[["o","h",1,"CONFLICT"]],
-                   local_revision=1,amount=2000,d=2)
+                   local_revision=1,amount=2000,d=2,sale_id=10)
         host=dict(uid="uid",revision=2,status="DRAFT",amount=1500,payments=[],
                   lines=[dict(name="Tea",qty=1000,price=1500,amount=1500)])
         event=dict(canonical_graph=dict(rows=[

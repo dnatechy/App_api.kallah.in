@@ -78,13 +78,15 @@ def restore(proof, saved, host, prices, stamp):
         AND aggregate_kind='sales_document' AND aggregate_uid=? AND deleted_at_ms IS NULL AND state!='APPLIED')
         AND NOT EXISTS (SELECT 1 FROM syn_queue WHERE branch_uid=? AND direction='PUSH' AND status!='SYNCED')
         AND EXISTS (SELECT 1 FROM pos_sales s WHERE sale_id={sid} AND status='POSTED'
-        AND total_paise=? AND resource_id IS NULL AND NOT EXISTS (SELECT 1 FROM pos_returns WHERE sale_id=s.sale_id)
+        AND s.sale_id=? AND total_paise=? AND resource_id IS NULL AND NOT EXISTS (SELECT 1 FROM pos_returns WHERE sale_id=s.sale_id)
         AND NOT EXISTS (SELECT 1 FROM pos_sale_lines l JOIN inv_stock_movements m ON m.sale_line_id=l.sale_line_id WHERE l.sale_id=s.sale_id)
         AND (SELECT count(*) FROM fin_payments WHERE sale_id=s.sale_id AND deleted_at_ms IS NULL)=1
         AND EXISTS (SELECT 1 FROM fin_payments WHERE sale_id=s.sale_id AND branch_id=s.branch_id
           AND direction='IN' AND cash_session_id IS NULL AND method='CASH' AND payment_status='CONFIRMED'
           AND deleted_at_ms IS NULL AND amount_paise=s.total_paise AND (? OR payment_uid=?)))""",
-        n,*key,b,*key,proof["amount"],int(draft),None if draft else pays[0]["payment_uid"])
+        n,*key,b,*key,proof["sale_id"],proof["amount"],int(draft),None if draft else pays[0]["payment_uid"])
+    # The transaction has locked and matched the scoped sale's primary key.
+    sid, key = "?", [proof["sale_id"]]
     marker = uuid.uuid4().hex
     add("""INSERT INTO syn_queue(event_uid,direction,table_name,record_uid,changes_json,device_uid,branch_uid,created_at,status)
         VALUES(?,'PULL','syn_replica_identity',?,'{}',?,?,?,'APPLYING')""",marker,uid,str(proof["d"]),b,stamp)
@@ -117,7 +119,7 @@ def restore(proof, saved, host, prices, stamp):
         add(f"UPDATE fin_payments SET amount_paise=?,reference_code=?,occurred_at_ms=?,last_updated=?,sync_status='SYNCED' WHERE sale_id={sid} AND deleted_at_ms IS NULL",host["amount"],pays[0].get("reference_code"),pays[0]["occurred_at_ms"],stamp,*key)
     check("changes()=1")
     add(f"""UPDATE mst_customer_item_prices SET deleted_at_ms=? WHERE branch_id={scope}
-        AND source_sale_uid=? AND deleted_at_ms IS NULL""",stamp,*key)
+        AND source_sale_uid=? AND deleted_at_ms IS NULL""",stamp,t,b,uid)
     cols="record_uid party_uid item_uid unit_price_paise source_sale_uid actor_uid record_version modified_at_ms deleted_at_ms".split()
     if prices:
         data=json.dumps([[r[c] for c in cols] for r in prices],separators=(",",":"))
@@ -127,7 +129,7 @@ def restore(proof, saved, host, prices, stamp):
             FROM json_each(?) WHERE 1 ON CONFLICT(branch_id,party_uid,item_uid) DO UPDATE SET {assign}
             WHERE source_sale_uid=? OR (source_sale_uid=excluded.source_sale_uid AND record_version<=excluded.record_version)""",t,b,data,uid)
     add(f"""UPDATE syn_replica_identity SET server_revision=?,modified_at_ms=? WHERE branch_id={scope}
-        AND entity_kind='sales_document' AND entity_uid=? AND server_revision=?""",rev,stamp,*key,proof["local_revision"])
+        AND entity_kind='sales_document' AND entity_uid=? AND server_revision=?""",rev,stamp,t,b,uid,proof["local_revision"])
     check("changes()=1")
     add("DELETE FROM syn_queue WHERE event_uid=? AND direction='PULL' AND status='APPLYING'",marker)
     return ops

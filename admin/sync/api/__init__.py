@@ -311,6 +311,10 @@ def register(bp, authenticated, body):
                 restoring = kind=="hosting" and proof["kind"]=="sales_document"
                 if restoring:
                     from .hosting_sale import packetize
+                    statements[-1] = dict(sql="""SELECT count(*) pending,coalesce(sum(state!='PENDING'),0) held,
+                        0 legacy,NULL cursor_seq FROM syn_replica_commands WHERE state!='APPLIED'
+                        AND deleted_at_ms IS NULL AND branch_id=(SELECT branch_id FROM pos_sales WHERE sale_id=?)""",
+                        args=[proof["sale_id"]])
                     for packet in packetize(statements,proof,now()):
                         staged = devices.admin_create_device_sqlite_repair(db,actor,did,dict(
                             statements=packet,trigger_sync=False,reset_checkpoints=False,

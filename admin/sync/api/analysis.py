@@ -133,6 +133,8 @@ def project(db, tenant, branch, installation, *, reviewed=None):
                 reviewed["raw"] = chain[-1][1]
                 if reviewed.get("restore_hosting"):
                     require(chain[0][0].get("hostable") and not legacy)
+                    reviewed["sale_id"] = rows("SELECT sale_id FROM pos_sales WHERE branch_id=? AND sale_uid=?",
+                                               (*bid,uid))[0]["sale_id"]
                     reviewed["price_keys"] = rows("""SELECT party_uid,item_uid FROM mst_customer_item_prices
                         WHERE branch_id=? AND source_sale_uid=? AND deleted_at_ms IS NULL""", (*bid,uid))
     revisions = rows("""SELECT entity_kind kind,entity_uid uid,server_revision revision
