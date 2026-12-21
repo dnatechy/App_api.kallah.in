@@ -128,6 +128,38 @@ def hosting(db, p):
     return dict(bills=bills, revisions=revisions)
 
 
+def catalog_comparison(db, p, revisions):
+    """Mirror POS snapshot keys for display only. Never authorize recovery from these."""
+    index = {(r["kind"], r["uid"]): r for r in revisions}
+    # Units and categories are shared dictionaries. Products require branch membership.
+    for kind, prefix, source in (
+        ("inv_unit", "host:unit:", "SELECT unit_id AS id FROM mst_units"),
+        ("inv_category", "host:cat:", "SELECT category_id AS id FROM mst_categories"),
+        ("inv_product", "host:item:", """SELECT m.product_id AS id FROM mst_products m
+            JOIN mst_units u ON u.unit_id=m.unit_id
+            JOIN mst_branch_products b ON b.product_id=m.product_id
+            WHERE b.tenant_id=:t AND b.branch_id=:b"""),
+    ):
+        sql = f"""SELECT d.id FROM ({source}) d WHERE NOT EXISTS (
+            SELECT 1 FROM syn_replica_identity i WHERE i.tenant_id=:t AND i.branch_id=:b
+            AND i.entity_kind=:kind AND i.host_key=CAST(d.id AS CHAR))"""
+        for row in fetch(db, sql, dict(p, kind=kind)):
+            uid = prefix + str(row["id"])
+            index.setdefault((kind, uid), dict(kind=kind, uid=uid, revision=1))
+    kind = "regional_name_product"
+    for row in fetch(db, """SELECT r.record_uid, r.record_version FROM mst_regional_names r
+        WHERE r.tenant_id=:t AND r.branch_id=:b AND r.entity_type='PRODUCT'
+        AND (r.deleted_at_ms IS NOT NULL OR EXISTS (
+            SELECT 1 FROM mst_branch_products b LEFT JOIN syn_replica_identity i
+            ON i.tenant_id=b.tenant_id AND i.branch_id=b.branch_id AND i.entity_kind='inv_product'
+            AND i.host_key=CAST(b.product_id AS CHAR)
+            WHERE b.tenant_id=:t AND b.branch_id=:b
+            AND (r.entity_uid=CONCAT('host:item:',b.product_id) OR r.entity_uid=i.entity_uid)))""", p):
+        uid = row["record_uid"]
+        index[(kind, uid)] = dict(kind=kind, uid=uid, revision=int(row["record_version"]))
+    return list(index.values())
+
+
 def ticket(actor):
     return URLSafeTimedSerializer(auth.secret(), salt="sync-review:"+guard()+":"+actor["session_id"])
 
@@ -150,7 +182,7 @@ def register(bp, authenticated, body):
     def branch_hosting(db, actor, tid, bid):
         p, ctx = context(db, tid, bid)
         report = hosting(db, p)
-        report["revisions"] = comparison_revisions(report["revisions"], bid)
+        report["revisions"] = comparison_revisions(catalog_comparison(db, p, report["revisions"]), bid)
         return dict(head=ctx["replica_head_seq"], **report)
 
     @bp.post(path + "/jobs")

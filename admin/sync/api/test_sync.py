@@ -13,9 +13,41 @@ from sqlalchemy import text
 from app.core.errors import ApiError
 from .analysis import unpack, project, load_backup, comparison_revisions
 from .resolution import statements
-from . import hosting
+from . import hosting, catalog_comparison
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]/".ai/tests"))
 import test_platform_admin as fixture
+
+
+class CatalogTests(unittest.TestCase):
+    def test_snapshot_keys_and_real_differences(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.create_function("CONCAT", 2, lambda x, y: x + str(y))
+        db.executescript("""
+            CREATE TABLE mst_units(unit_id);
+            CREATE TABLE mst_categories(category_id);
+            CREATE TABLE mst_products(product_id,unit_id);
+            CREATE TABLE mst_branch_products(tenant_id,branch_id,product_id);
+            CREATE TABLE syn_replica_identity(tenant_id,branch_id,entity_kind,host_key,entity_uid);
+            CREATE TABLE mst_regional_names(tenant_id,branch_id,entity_type,record_uid,record_version,entity_uid,deleted_at_ms);
+            INSERT INTO mst_units VALUES(1);
+            INSERT INTO mst_categories VALUES(3);
+            INSERT INTO mst_products VALUES(4,1),(5,1),(6,1),(7,1);
+            INSERT INTO mst_branch_products VALUES(1,2,4),(1,2,5),(1,3,6),(2,2,7);
+            INSERT INTO syn_replica_identity VALUES(1,2,'inv_product','5','custom');
+            INSERT INTO mst_regional_names VALUES(1,2,'PRODUCT','a',3,'custom',NULL),
+                (1,2,'PRODUCT','b',2,'host:item:4',NULL),(1,2,'PRODUCT','orphan',1,'host:item:6',NULL),
+                (1,2,'PRODUCT','deleted',4,'host:item:6',99),(2,2,'PRODUCT','other',5,'custom',NULL);
+        """)
+        def read(conn, sql, params):
+            return list(conn.execute(sql, params))
+        original = [dict(kind="inv_product", uid="custom", revision=9)]
+        with patch.dict(catalog_comparison.__globals__, fetch=read):
+            rows = catalog_comparison(db, dict(t=1,b=2), original)
+        self.assertEqual(len(original), 1)
+        self.assertEqual({r["uid"]: r["revision"] for r in rows},
+                         {"host:unit:1":1,"host:cat:3":1,"host:item:4":1,"custom":9,"a":3,"b":2,"deleted":4})
 
 
 class SettingAliasTests(unittest.TestCase):
