@@ -131,3 +131,49 @@ def restore(proof, saved, host, prices, stamp):
     check("changes()=1")
     add("DELETE FROM syn_queue WHERE event_uid=? AND direction='PULL' AND status='APPLYING'",marker)
     return ops
+
+
+def packetize(ops, proof, stamp):
+    """Older clients accept at most 16 KiB including the signed envelope.
+
+    Only non-executable data goes into inert, branch-bound PULL rows. All
+    business changes still execute together in the final signed transaction.
+    """
+    branch, device = str(proof["b"]), str(proof["d"])
+    tag = "admin_bill_restore"
+    packets, keys, sources = [], [], {}
+    for op in ops:
+        op["sql"] = " ".join(op["sql"].split())
+        if "json_each(?)" not in op["sql"]:
+            continue
+        index = op["sql"].split("json_each(?)")[0].count("?")
+        value = op["args"].pop(index)
+        if value not in sources:
+            pieces = []
+            remaining = value
+            while remaining:
+                length = min(7600,len(remaining))
+                while len(json.dumps(remaining[:length]).encode()) > 8400:
+                    length //= 2
+                part,remaining = remaining[:length],remaining[length:]
+                key = uuid.uuid4().hex
+                keys.append(key)
+                packets.append([
+                    dict(sql="""DELETE FROM syn_queue WHERE direction='PULL' AND status='SYNCED'
+                        AND table_name=? AND branch_uid=? AND device_uid=? AND created_at<?""",
+                         args=[tag,branch,device,stamp-86400000]),
+                    dict(sql="""INSERT INTO syn_queue(event_uid,direction,table_name,record_uid,
+                        changes_json,device_uid,branch_uid,created_at,status)
+                        VALUES(?,'PULL',?,?,json_array(?),?,?,?,'SYNCED')""",
+                         args=[key,tag,proof["uid"],part,device,branch,stamp])])
+                pieces.append("(SELECT json_extract(changes_json,'$[0]') FROM syn_queue WHERE event_uid='"+key+"')")
+            sources[value] = "||".join(pieces)
+        op["sql"] = op["sql"].replace("json_each(?)","json_each("+sources[value]+")")
+    require(0 < len(keys) <= 3, "Bill too large for this app version")
+    where = ("direction='PULL' AND status='SYNCED' AND table_name=? AND branch_uid=? AND device_uid=? "
+             "AND record_uid=? AND event_uid IN (" + ",".join("?" for _ in keys) + ")")
+    args = [tag,branch,device,proof["uid"],*keys]
+    ops.insert(1,dict(sql="SELECT CASE WHEN (SELECT count(*) FROM syn_queue WHERE "+where+
+        ")=? THEN 1 ELSE json('missing') END AS ready",args=[*args,len(keys)]))
+    ops.insert(-1,dict(sql="DELETE FROM syn_queue WHERE "+where,args=args))
+    return packets

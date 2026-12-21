@@ -305,7 +305,7 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT snapshot_uid,applied_seq FROM syn_replica_checkpoints").fetchone(),(None,1))
 
     def test_restore_cash_to_hosting_draft_and_reject_replay(self):
-        from .hosting_sale import restore
+        from .hosting_sale import restore, packetize
         self.db.executescript("""
           UPDATE syn_replica_commands SET aggregate_kind='sales_document',aggregate_uid='uid';
           ALTER TABLE syn_replica_identity ADD COLUMN modified_at_ms;
@@ -339,12 +339,22 @@ class Recovery(unittest.TestCase):
                 sub_total_paise=1500,discount_paise=0,tax_paise=0)),
             dict(table="pos_sale_lines",row=dict(sale_uid="uid",sale_line_uid="new",item_uid="it",
                 item_name_snapshot="Tea",qty_milli=1000,line_no=1,unit_price_paise=1500,line_total_paise=1500))]))
-        def execute(data):
+        def execute(data, missing=False):
+            ops=restore(data,event,host,[],123)
+            packets=packetize(ops,data,123)
+            if not missing:
+                for packet in packets:
+                    with self.db:
+                        for op in packet:
+                            self.db.execute(op["sql"],op["args"])
             with self.db:
-                for op in restore(data,event,host,[],123):
+                for op in ops:
                     self.db.execute(op["sql"],op["args"]).fetchall()
         with self.assertRaises(sqlite3.DatabaseError):
+            execute(proof, missing=True)
+        with self.assertRaises(sqlite3.DatabaseError):
             execute(dict(proof,local_revision=0))
+        self.db.execute("DELETE FROM syn_queue WHERE table_name='admin_bill_restore'")
         self.assertIsNone(self.db.execute("SELECT deleted_at_ms FROM syn_replica_commands").fetchone()[0])
         execute(proof)
         self.assertEqual(self.db.execute("SELECT status,total_paise FROM pos_sales ORDER BY branch_id").fetchall(),

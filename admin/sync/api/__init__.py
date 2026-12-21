@@ -308,17 +308,35 @@ def register(bp, authenticated, body):
                     FROM syn_replica_commands WHERE state!='APPLIED' AND deleted_at_ms IS NULL
                     AND branch_id IN (SELECT branch_id FROM org_branches WHERE tenant_uid=? AND branch_uid=?)""",
                     args=[str(bid),d["inst"],str(tid),str(bid),str(tid),str(bid)]))
+                restoring = kind=="hosting" and proof["kind"]=="sales_document"
+                if restoring:
+                    from .hosting_sale import packetize
+                    for packet in packetize(statements,proof,now()):
+                        staged = devices.admin_create_device_sqlite_repair(db,actor,did,dict(
+                            statements=packet,trigger_sync=False,reset_checkpoints=False,
+                            ttl_seconds=120,reason="Console bill data"))
+                        require((staged["tenant_id"],staged["branch_id"],staged["installation_uid"]) ==
+                                (tid,bid,d["inst"]))
+                        check_size(db,staged)
+                        # Inbox FIFO orders by created_ms, including on fast hosts.
+                        time.sleep(0.002)
                 job = devices.admin_create_device_sqlite_repair(db,actor,did,dict(
-                    statements=statements,trigger_sync=kind!="probe" and not (
-                        kind=="hosting" and proof["kind"]=="sales_document"),reset_checkpoints=False,
+                    statements=statements,trigger_sync=kind!="probe" and not restoring,reset_checkpoints=False,
                     # A sleeping Android client may poll only on its 15-minute job.
                     # Never extend the authorization window for repairs.
                     ttl_seconds=1800 if kind in ("probe","refresh") else 120,reason="Console "+kind+" branch"))
+                if restoring:
+                    check_size(db,job)
             if not old:
                 require((job["tenant_id"],job["branch_id"],job["installation_uid"]) == (tid,bid,d["inst"]))
             auth.audit(db,"sync."+kind,str(job["request_uid"]),"queued",actor)
             jobs.append(dict(id=str(did),request=job["request_uid"]))
         return dict(jobs=jobs)
+
+    def check_size(db, job):
+        row, = fetch(db,"SELECT length(signed_envelope) n FROM ops_device_commands WHERE request_uid=:r",
+                     {"r":job["request_uid"]})
+        require(row["n"] < 15800, "Bill exceeds device response limit")
 
     def job_progress(db,actor,tid,bid,rid):
         p,ctx=context(db,tid,bid)
