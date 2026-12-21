@@ -373,7 +373,12 @@ def register(bp, authenticated, body):
                             and rows[5].get("affected_rows")==rows[6].get("affected_rows")==1)
                             or all(r.get("affected_rows")==1 for r in rows[3:-1])))
                 elif reason=="Console hosting branch":
-                    result["matched"]=result["matched"] and rows[-2].get("affected_rows")==1
+                    if len(rows)>3 and rows[-2].get("kind")=="DELETE":
+                        # The last two writes remove one pull marker and 1-3 data packets.
+                        result["matched"] = (result["matched"] and rows[-3].get("kind")=="DELETE"
+                            and rows[-3].get("affected_rows")==1 and 1<=rows[-2].get("affected_rows",0)<=3)
+                    else:
+                        result["matched"]=result["matched"] and rows[-2].get("affected_rows")==1
             if reason=="Console missing branch":
                 result["matched"]=all(r.get("affected_rows",0)>0 for r in rows[:-1])
             return result
