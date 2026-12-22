@@ -1064,3 +1064,7 @@ DEV POS uses the existing customer/supplier display-name and contact-name column
 - **Follow-up fix (2026-12-13):** Restored `owner`/`manager` fast-path before DB policy lookup in `app/modules/media_sync/service.py` and `app/modules/voice_models/service.py` (while still keeping hardcoded `receipt_font` / voice `model` role-denials removed so any non-owner with granted Admin feature permissions succeeds). Verified `test_app_updates.py` **31/31 passed** (`deploy.sh --dev` pre-deploy gate).
 
 DEV sync recovery | financial_sync.py verifies equivalent concurrent bill edits against the latest event and canonical facts. service.py acknowledges matching retries once and holds divergent edits. Regression in test_operational_sync.py.
+
+## 2026-12-22 V05 pilot
+
+See Scripts/v05/README.md for the DEV-only /api/v1/v05 API, Admin approval, rollout and rollback. Separate V05 owners and journal only. No legacy business migration.

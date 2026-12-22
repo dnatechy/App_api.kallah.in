@@ -548,3 +548,7 @@ Fixed the live Cash-sale open-drawer sync crash and hardened the entire v2 sync 
 - **Root Cause**: When a posted customer bill was edited (`EDIT_POSTED_BILL`), old lines were soft-deleted and replacement lines had `customer_price_override=0`, yet `_v2_financial_projection()` still emitted stale/unmatched `mst_customer_item_prices` rows in `sales_document` snapshots, causing POS clients to throw `Customer price has no matching posted customer sale.` and pause sync.
 - **Change (`app/modules/sync/service.py`)**: Added a post-pass in `_v2_financial_projection()` that drops projected active `mst_customer_item_prices` rows with no matching active posted `pos_sale_lines` row (`sale_uid`, `item_uid`, `unit_price_paise`) and sets `customer_price_override=1` on matching active lines so both existing and updated POS clients apply snapshots cleanly.
 - **Verification**: `python -m py_compile app/modules/sync/service.py` -> PASS; full hosting unittest suite runs automatically via `deploy.sh`.
+
+## 2026-12-22 V05 pilot
+
+See Scripts/v05/README.md for the DEV-only /api/v1/v05 API, Admin approval, rollout and rollback. Separate V05 owners and journal only. No legacy business migration.

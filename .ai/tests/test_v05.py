@@ -1,0 +1,97 @@
+"""Local synthetic Android contract. Never uses hosting credentials or data."""
+import unittest
+import test_platform_admin as fixture
+from app.modules.v05.identity import metadata
+from app.modules.platform_admin import crypto as c
+
+
+class NativeTest(unittest.TestCase):
+    def setUp(self):
+        self.a = a = fixture.AdminSecurityTests()
+        a.setUp()
+        self.addCleanup(a.tearDown)
+        a.app.config["V05_TEST"]=True
+        metadata.create_all(a.engine)
+        with a.engine.begin() as db:
+            db.exec_driver_sql("ALTER TABLE org_tenants ADD replica_head_seq INTEGER DEFAULT 0")
+            db.exec_driver_sql("""CREATE TABLE ops_replica_log (
+                tenant_id,branch_id,record_uid,installation_uid,local_seq,aggregate_kind,
+                aggregate_uid,actor_uid,policy_revision,base_revision,result_revision,
+                result_code,request_hash,change_seq,event_body,processed_ms,record_version,
+                modified_at_ms,PRIMARY KEY(branch_id,record_uid),UNIQUE(branch_id,installation_uid,local_seq))""")
+        a.mobile()
+
+    def post(self,path,data,token=None,status=200):
+        r=self.a.web.post("/api/v1/v05/"+path,json=data,base_url="https://api.kallah.in",
+            headers={"Authorization":"Bearer "+(token or "")})
+        self.assertEqual(r.status_code,status,r.get_json())
+        return r.get_json().get("data")
+
+    def approved(self,number="9876543210"):
+        a=self.a
+        install=c.uid()
+        data=self.post("login/request",dict(installation=install,mobile=number))
+        self.assertNotIn("code",data)
+        rid=data["request_id"]
+        path="/pos-secret-access/"
+        pending=a.data(a.call(path+"pending",method="GET",phone=True))["items"]
+        self.assertIn(rid,[e["request_id"] for e in pending])
+        path+=rid+"/"
+        proof=a.signed(a.data(a.call(path+"challenge",{"decision":"confirm"},phone=True)))
+        otp=a.data(a.call(path+"confirm",proof,phone=True))["code"]
+        self.assertRegex(otp,r"^[0-9]{4}$")
+        return dict(code=otp,proof=data["proof"],request_id=rid,installation=install)
+
+    def test_binding_lock_and_expiry(self):
+        body=self.approved()
+        self.post("login/verify",dict(body,installation=c.uid()),status=403)
+        self.post("login/verify",dict(body,proof="bad"),status=403)
+        bad=dict(body,code=str((int(body["code"])+1)%10000).zfill(4))
+        for i in range(3):
+            self.post("login/verify",bad,status=401)
+            self.a.now.return_value+=12
+        self.post("login/verify",body,status=409)
+        expired=self.approved("9876543211")
+        self.a.now.return_value+=301
+        self.post("login/verify",expired,status=409)
+
+    def test_signup_peer_sync_and_revoke(self):
+        body=self.approved()
+        a=self.post("login/verify",body)["token"]
+        self.post("login/verify",body,status=409)
+        self.assertTrue(self.post("business",{},a)["new"])
+        profile=self.post("business",dict(type="restaurant",shop="Test Kitchen"),a)
+        self.assertEqual(profile["type"],"restaurant")
+        self.a.now.return_value+=65
+        b=self.post("login/verify",self.approved())["token"]
+        self.assertEqual(self.post("business",{},b)["branch"],profile["branch"])
+        sale=dict(kind="sale",id=c.uid(),name="Bill",amount=2000,time=123,
+                  lines=[dict(name="Tea",id=c.uid(),qty=2,price=1000)])
+        body=dict(cursor=0,items=[dict(seq=1,event=sale)])
+        for _ in range(2):
+            result=self.post("sync",body,a)
+            self.assertEqual(result["cursor"],1)
+            self.assertEqual(result["ack"],[sale["id"]])
+        self.assertEqual(self.post("sync",dict(cursor=0,items=[]),b)["events"],[sale])
+        self.post("sync",body,b,409)
+        order=dict(sale,id=c.uid(),kind="kot")
+        settle=dict(order,id=c.uid(),ref=order["id"],kind="settle")
+        def upload(token,seq,*events):
+            return self.post("sync",dict(cursor=1,items=[
+                dict(seq=seq+i,event=event) for i,event in enumerate(events)]),token)
+        self.assertEqual(upload(a,2,order,settle)["review"],[])
+        loser=dict(settle,id=c.uid())
+        next_bill=dict(sale,id=c.uid())
+        peer=upload(b,1,loser,next_bill)
+        self.assertEqual(peer["review"],[loser["id"]])
+        self.assertEqual(peer["ack"],[next_bill["id"]])
+        self.assertEqual(peer["events"],[order,settle,next_bill])
+        refund=dict(sale,id=c.uid(),kind="return",ref=settle["id"])
+        self.assertEqual(upload(b,3,refund)["ack"],[refund["id"]])
+        duplicate=dict(refund,id=c.uid())
+        self.assertEqual(upload(a,4,duplicate)["review"],[duplicate["id"]])
+        other=self.post("login/verify",self.approved("9876543212"))["token"]
+        self.post("business",dict(type="pharmacy",shop="QA Pharmacy"),other)
+        self.assertEqual(self.post("sync",dict(cursor=0,items=[]),other)["events"],[])
+        self.post("devices",dict(remove=int(profile["device"])),b)
+        self.post("sync",body,a,401)

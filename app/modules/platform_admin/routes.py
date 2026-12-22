@@ -233,24 +233,39 @@ def reject(db, actor, lid):
 @blueprint.get('/pos-secret-access/pending')
 @authenticated(mobile=True)
 def pending_pos_secret_access(db, actor):
-    return s.pending_pos_secret_access(db, actor)
+    from app.modules.v05.identity import pending
+    result = s.pending_pos_secret_access(db, actor)
+    result['items'].extend(pending(db))
+    return result
 
 
 @blueprint.post('/pos-secret-access/<rid>/challenge')
 @authenticated(mobile=True)
 def pos_secret_access_challenge(db, actor, rid):
+    from app.modules.v05.identity import approval
+    login = approval(db, actor, rid, body().get('decision'))
+    if login is not None:
+        return login
     return s.pos_secret_access_challenge(db, actor, rid, body().get('decision'))
 
 
 @blueprint.post('/pos-secret-access/<rid>/confirm')
 @authenticated(mobile=True)
 def pos_secret_access_confirm(db, actor, rid):
+    from app.modules.v05.identity import approval
+    login = approval(db, actor, rid, 'confirm', body())
+    if login is not None:
+        return login
     return s.decide_pos_secret_access(db, actor, rid, body(), 'confirm')
 
 
 @blueprint.post('/pos-secret-access/<rid>/reject')
 @authenticated(mobile=True)
 def pos_secret_access_reject(db, actor, rid):
+    from app.modules.v05.identity import approval
+    login = approval(db, actor, rid, 'reject', body())
+    if login is not None:
+        return login
     return s.decide_pos_secret_access(db, actor, rid, body(), 'reject')
 
 

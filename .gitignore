@@ -68,3 +68,5 @@ dev_server.py
 /.ai/worktrees/
 /.ai/**/__pycache__/
 /.ai/**/*.pyc
+
+/.v05-enabled

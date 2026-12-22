@@ -56,6 +56,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     from app.modules.platform_admin.cli import cli as platform_admin_cli
     app.register_blueprint(platform_admin, url_prefix="/api/v1/admin")
     app.cli.add_command(platform_admin_cli)
+    from app.modules.v05.routes import bp as native
+    app.register_blueprint(native, url_prefix='/api/v1/v05')
 
     app.add_url_rule("/check", view_func=check_dashboard)
 
