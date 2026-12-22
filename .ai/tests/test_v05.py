@@ -132,3 +132,29 @@ class NativeTest(unittest.TestCase):
         self.post("sync",page(paid=1063),token,400)
         self.post("sync",page(amount=1000),token,400)
         self.assertEqual(self.post("sync",page(),token)["ack"],[bill["id"]])
+
+    def test_party_identity_and_conflicting_receipts(self):
+        token = self.post("login/verify", self.approved())["token"]
+        self.post("business", dict(type="retail", shop="Directory"), token)
+        def upload(seq, *events, status=200):
+            items = [dict(seq=seq+i, event=event) for i, event in enumerate(events)]
+            return self.post("sync", dict(cursor=0, items=items), token, status)
+        customer = dict(id=c.uid(), name="Same name", kind="customer", time=1, amount=0)
+        second = dict(customer, id=c.uid())
+        bill = dict(id=c.uid(), name="Same name", partyId=customer["id"], kind="sale",
+                    time=2, amount=500, paid=100, lines=[dict(id=c.uid(), name="Tea", price=500, qty=1)])
+        upload(1, dict(bill, partyId=c.uid()), status=400)
+        self.assertEqual(upload(1, customer, second, bill)["cursor"], 3)
+        payment = dict(id=c.uid(), kind="payment", name="Receipt", invoice=bill["id"],
+                       before=400, amount=250, time=3, supplier=False)
+        self.assertEqual(upload(4, payment)["ack"], [payment["id"]])
+        stale = dict(payment, id=c.uid())
+        self.assertEqual(upload(5, stale)["review"], [stale["id"]])
+        refund = dict(bill, id=c.uid(), ref=bill["id"], kind="return", paid=500)
+        upload(6, dict(refund, partyId=second["id"]), status=400)
+        self.assertEqual(upload(6, refund)["ack"], [refund["id"]])
+        activity = dict(id=c.uid(), name="Service", kind="feedback", amount=0,
+                        time=4, linked=customer["id"], stars=5)
+        upload(7, dict(activity, linked=bill["id"]), status=400)
+        upload(7, dict(activity, stars=0), status=400)
+        self.assertEqual(upload(7, activity)["ack"], [activity["id"]])

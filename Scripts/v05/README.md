@@ -20,3 +20,5 @@ Every sync checks the device, subscription, active branch assignment and request
 Invoice amounts use paise. The discount precedes a single additional tax in basis points rounded half up. Invoice-linked payments include the expected balance. Stale collections and losing ticket transitions go to review. The app does not move money. Check cash and stock against the actual transactions after offline conflicts.
 
 Run python -m unittest discover -s .ai/tests -p test_v05.py -v with the project's test dependencies in an isolated test environment. Exercise the team and two-device flows on DEV before rollout. No live provisioning or host changes are part of this source update.
+
+Protocol 3 validates optional partyId on new invoices against the customer or supplier event in the same shop. Ticket status changes, settlements and returns preserve it. Legacy free-text names are never merged. Feedback and follow-up records require senior access, supplier quotes and asset events require manager access, and leave, payroll and incentives are restricted to owners. These activity records are informational. They do not initiate payouts or update account balances.

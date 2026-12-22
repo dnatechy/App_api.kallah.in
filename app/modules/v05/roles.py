@@ -11,10 +11,10 @@ from .identity import access, mac
 OFFERS = {"offer_cashier": "employee", "offer_senior": "senior_employee",
           "offer_manager": "manager"}
 COUNTER = frozenset("sale order kot ready settle quote customer booking".split())
-SENIOR = COUNTER | {"return", "payment"}
-MANAGER = SENIOR | set("supplier product purchase stock expense cash asset po maintenance attendance".split())
+SENIOR = COUNTER | {"return", "payment", "feedback", "followup"}
+MANAGER = SENIOR | set("supplier product purchase stock expense cash asset po maintenance attendance vendorquote assignment warranty lifecycle".split())
 WRITES = {"employee": COUNTER, "senior_employee": SENIOR,
-          "manager": MANAGER, "owner": MANAGER | {"staff", "branch"}}
+          "manager": MANAGER, "owner": MANAGER | {"staff", "branch", "leave", "payroll", "incentive"}}
 
 
 def current(db, row):

@@ -8,7 +8,10 @@ from app.modules.platform_admin import crypto as c
 from app.modules.sync.replica_contract import V2_MAX_COMMANDS, V2_MAX_CHANGES
 from app.modules.sync.replica_store import _v2_now_ms
 
-KINDS={"product","stock","sale","customer","supplier","expense","payment","purchase",
+LINKS = {"feedback": "customer", "followup": "customer", "vendorquote": "supplier",
+         "leave": "staff", "payroll": "staff", "incentive": "staff",
+         "assignment": "asset", "warranty": "asset", "lifecycle": "asset"}
+KINDS=set(LINKS) | {"product","stock","sale","customer","supplier","expense","payment","purchase",
        "order","kot","ready","settle","return","quote","booking","cash","staff","asset","maintenance","attendance","branch","po"}
 
 
@@ -23,6 +26,18 @@ def validate(event):
         c.fail("NAME",400,"Invalid description")
     if not integer(event.get("amount")):
         c.fail("AMOUNT",400,"Amount must be in paise")
+    if event["kind"] in LINKS:
+        c.uuid(event.get("linked"))
+        if (event["kind"] in {"vendorquote", "payroll", "incentive"}) != (event["amount"] > 0):
+            c.fail("VALUE",400,"Invalid amount for this activity")
+        if event["kind"] == "feedback" and not integer(event.get("stars"), 1, 5):
+            c.fail("STARS",400,"Choose a rating from 1 to 5")
+        if event["kind"] in {"warranty", "leave", "followup", "payroll"}:
+            from datetime import date
+            try:
+                date.fromisoformat(event.get("date"))
+            except (TypeError, ValueError):
+                c.fail("DATE",400,"Select a valid activity date")
     if event["kind"] == "payment" and "invoice" in event:
         c.uuid(event["invoice"])
         if (not integer(event.get("before"),1) or not 0 < event["amount"] <= event["before"]
@@ -113,6 +128,20 @@ def exchange(db,actor,branch,body,role):
             ack.append(uid)
             continue
         aggregate=uid
+        link_kind = LINKS.get(kind)
+        link = ev.get("linked")
+        if ev.get("partyId"):
+            if kind not in {"sale","purchase","po","quote","order","kot","settle","return","ready"}:
+                c.fail("PARTY",400,"This record cannot link to a party")
+            link_kind = "supplier" if kind in {"purchase","po"} else "customer"
+            link = ev["partyId"]
+        if link_kind:
+            key = c.uuid(link)
+            parent = db.execute(text("SELECT record_uid"+base+
+                " AND policy_revision='native-v05' AND record_uid=:key AND aggregate_kind=:kind"),
+                dict(**scope,key=key,kind="v05_"+link_kind)).scalar()
+            if not parent:
+                c.fail("LINK",400,"Choose a record in the current shop")
         if role in ("employee", "senior_employee") and kind in ("sale","quote","kot","order"):
             for line in ev["lines"]:
                 raw = db.execute(text("SELECT event_body"+base+
@@ -153,6 +182,9 @@ def exchange(db,actor,branch,body,role):
                 " AND policy_revision='native-v05' AND aggregate_kind!='v05_payment' AND (aggregate_uid=:ref OR record_uid=:ref) ORDER BY change_seq DESC LIMIT 1"),dict(**scope,ref=aggregate)).first()
             prev=json.loads(row[0]) if row else {}
             allowed={"ready":{"order","kot"},"settle":{"order","ready","kot"},"return":{"sale","settle"}}
+            if (prev.get("kind") in allowed[kind] and
+                    ev.get("partyId","") != prev.get("partyId","")):
+                c.fail("PARTY",400,"The original party cannot be changed")
             if (kind == "return" and any(ev.get(key,0) != prev.get(key,0)
                     for key in ("taxBps", "discount"))):
                 c.fail("REFUND",400,"Return must match the original bill")
