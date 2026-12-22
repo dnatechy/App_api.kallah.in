@@ -5,6 +5,7 @@ from sqlalchemy import select, update, insert, func
 from werkzeug.security import generate_password_hash
 from app.modules.platform_admin import management as m, crypto as c
 from .identity import access
+from . import roles
 
 TYPES = {"restaurant","supermarket","retail","pharmacy","bakery","tea","textiles",
          "vegetable_market","hardware","wholesale","service","token","manufacturing","custom"}
@@ -31,30 +32,34 @@ def checked(db, row):
             m.licenses.c.status=='active', m.licenses.c.valid_from<=now,
             m.licenses.c.valid_until>now)).first():
         c.fail("DEVICE",403,"Device or subscription disabled")
-    if not db.execute(select(m.assignments.c.user_id).join(m.users,
-            m.users.c.user_id==m.assignments.c.user_id).where(
-            m.assignments.c.branch_id==row.branch_id, m.assignments.c.user_id==row.user_id,
-            m.assignments.c.role_code=="owner",m.assignments.c.status=="active",
-            m.assignments.c.access_from<=now,
-            (m.assignments.c.access_until.is_(None)) | (m.assignments.c.access_until>now),
-            m.users.c.status=="active")).first():
-        c.fail("OWNER",403,"Owner access disabled")
+    roles.current(db, row)
     return branch
 
 
 def view(db,row):
     b = checked(db,row)
+    role=roles.current(db,row)
     return dict(shop=b.tenant_name, type=b.business_type, branch=str(b.branch_id),
-                device=str(row.device_id), owner=str(row.user_id))
+                device=str(row.device_id), user=str(row.user_id), role=role,
+                expires=row.expires_at, protocol=3,
+                owner=str(row.user_id) if role == "owner" else None)
 
 
 def setup(db,row,body):
     if row.status=="active":
         return view(db,row)
     prior = db.execute(select(access).where(access.c.mobile_mac==row.mobile_mac,
-        access.c.branch_id.is_not(None)).order_by(access.c.created_at.desc())).mappings().first()
+        access.c.device_id.is_not(None), access.c.branch_id.is_not(None))
+        .order_by(access.c.created_at.desc()).with_for_update()).mappings().first()
     now=m.utc()
-    if not prior:
+    if "role" in body or "user" in body or "branch" in body:
+        c.fail("ROLE", 400, "Use the assigned branch and role")
+    invite = roles.invitation(db, row, body) if not prior else None
+    if isinstance(invite, dict):
+        return invite
+    if invite:
+        tid, bid, uid = invite
+    elif not prior:
         name=body.get("shop","")
         kind=body.get("type","")
         if not name and not kind:
@@ -72,6 +77,9 @@ def setup(db,row,body):
             m.licenses.c.status=="draft").values(status="active",valid_from=now,
             valid_until=now+timedelta(days=30),updated_at=now))
     else:
+        role = roles.current(db, prior)
+        if role != "owner" and body.get("protocol") != 3:
+            c.fail("UPGRADE",409,"Install the current V05 app for staff access")
         bid,uid=prior.branch_id,prior.user_id
         tid=profile(db,prior).tenant_id
     lic=db.execute(select(m.licenses).where(m.licenses.c.branch_id==bid,
@@ -82,7 +90,9 @@ def setup(db,row,body):
     existing=db.execute(select(m.devices).where(
         m.devices.c.installation_instance_id==row.install)).mappings().first()
     if existing:
-        if existing.branch_id!=bid or existing.status!="active" or existing.revoked_at:
+        bound = db.execute(select(access.c.user_id).where(
+            access.c.device_id == existing.device_id, access.c.user_id == uid)).first()
+        if not bound or existing.branch_id!=bid or existing.status!="active" or existing.revoked_at:
             c.fail("DEVICE",403,"This installation cannot join this shop")
         did=existing.device_id
     else:
@@ -106,9 +116,10 @@ def setup(db,row,body):
 
 def devices(db,row,body):
     checked(db,row)
+    roles.require_owner(db,row)
     active=select(m.devices).where(m.devices.c.branch_id==row.branch_id,
         m.devices.c.status=="active",m.devices.c.device_id.in_(
-            select(access.c.device_id).where(access.c.mobile_mac==row.mobile_mac)))
+            select(access.c.device_id).where(access.c.mobile_mac==row.mobile_mac,access.c.user_id==row.user_id)))
     if "remove" in body:
         did=body["remove"]
         if type(did)!=int or did==row.device_id or not db.execute(active.where(

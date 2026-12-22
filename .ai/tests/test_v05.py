@@ -95,3 +95,40 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(self.post("sync",dict(cursor=0,items=[]),other)["events"],[])
         self.post("devices",dict(remove=int(profile["device"])),b)
         self.post("sync",body,a,401)
+
+    def test_owner_invite_and_role_bound_sync(self):
+        owner = self.post("login/verify", self.approved())["token"]
+        self.post("business", dict(type="retail", shop="Counter QA"), owner)
+        mobile = "9876543211"
+        body = self.approved(mobile)
+        invite = dict(request_id=body["request_id"], mobile=mobile, role="employee")
+        self.post("team", dict(invite, role="owner"), owner, 400)
+        self.post("team", invite, owner)
+        token = self.post("login/verify", body)["token"]
+        self.post("business", dict(role="owner"), token, 400)
+        offer = self.post("business", dict(protocol=3), token)
+        result = self.post("business", dict(join=offer["invite"], protocol=3), token)
+        self.assertEqual(result["role"], "employee")
+        self.post("devices", {}, token, 403)
+        self.post("team", {}, token, 403)
+        private = dict(id=c.uid(),kind="expense",name="Office",time=1,amount=100)
+        page = dict(cursor=0, items=[dict(seq=1,event=private)])
+        self.post("sync", page, owner)
+        staff = dict(page, protocol=3, role="employee")
+        self.post("sync", staff, token, 403)
+        visible = self.post("sync",dict(staff, items=[]),token)
+        self.assertEqual((visible["cursor"],visible["events"]), (1,[]))
+        self.post("team", dict(disable=int(result["user"])), owner)
+        self.post("sync", dict(staff, items=[]), token, 401)
+
+    def test_invoice_math(self):
+        token = self.post("login/verify",self.approved())["token"]
+        self.post("business",dict(type="retail",shop="Pricing"),token)
+        bill = dict(id=c.uid(), name="Sale", kind="sale", time=1, discount=100,
+                    taxBps=1800, amount=1062, paid=500,
+                    lines=[dict(id=c.uid(), name="Test", price=500, qty=2)])
+        def page(**changes):
+            return dict(items=[dict(seq=1,event=dict(bill,**changes))],cursor=0)
+        self.post("sync",page(paid=1063),token,400)
+        self.post("sync",page(amount=1000),token,400)
+        self.assertEqual(self.post("sync",page(),token)["ack"],[bill["id"]])

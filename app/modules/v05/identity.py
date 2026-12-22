@@ -34,9 +34,9 @@ def begin(db, body):
     install = c.uuid(body.get("installation"))
     now, mobile = c.now(), mac("mobile", phone)
     recent = db.execute(select(func.count()).select_from(access).where(
-        access.c.mobile_mac == mobile, access.c.created_at > now - 600)).scalar_one()
+        access.c.mobile_mac == mobile, ~access.c.status.like("offer%"), access.c.status != "accepted", access.c.created_at > now - 600)).scalar_one()
     if recent >= 3 or db.execute(select(access.c.request_id).where(
-            access.c.mobile_mac == mobile, access.c.created_at > now - 45)).first():
+            access.c.mobile_mac == mobile, ~access.c.status.like("offer%"), access.c.status != "accepted", access.c.created_at > now - 45)).first():
         c.fail("WAIT", 429, "Wait before requesting another code")
     if db.execute(select(func.count()).select_from(access).where(
             access.c.status == "pending", access.c.expires_at > now)).scalar_one() >= 10:
@@ -45,7 +45,7 @@ def begin(db, body):
     db.execute(insert(access).values(request_id=rid, mobile_mac=mobile, suffix=phone[-4:],
         install=install, proof_mac=mac("proof", proof), status="pending", created_at=now,
         expires_at=now+300, attempts=0, next_attempt=0))
-    return dict(request_id=rid, proof=proof, expires_at=now+300)
+    return dict(request_id=rid, proof=proof, expires_at=now+300, protocol=3)
 
 
 def pending(db):

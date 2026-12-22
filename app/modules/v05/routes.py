@@ -3,7 +3,7 @@ from flask import Blueprint, request, current_app
 from app.core.errors import ApiError
 from app.core.response import success
 from app.modules.platform_admin import service as admin
-from . import enabled, accounts, identity, replica
+from . import enabled, accounts, identity, replica, roles
 
 bp = Blueprint("native_v05", __name__)
 
@@ -66,6 +66,14 @@ def devices():
         return success(accounts.devices(db,identity.session(db,bearer()),payload()))
 
 
+@bp.post("/team")
+def team():
+    with admin.transaction() as db:
+        actor = identity.session(db, bearer())
+        accounts.checked(db, actor)
+        return success(roles.team(db, actor, payload()))
+
+
 @bp.post("/sync")
 def sync():
     # A branch lock for writers only. Never serialize all shops on the admin lock.
@@ -76,4 +84,4 @@ def sync():
     with engine.begin() as db:
         actor=identity.session(db,bearer())
         scope=accounts.checked(db,actor)
-        return success(replica.exchange(db,actor,scope,payload()))
+        return success(replica.exchange(db,actor,scope,payload(),roles.current(db,actor)))

@@ -2,13 +2,14 @@
 Events are immutable. A repeated operation must have the same body and installation.
 """
 import json
+from . import roles
 from sqlalchemy import text
 from app.modules.platform_admin import crypto as c
 from app.modules.sync.replica_contract import V2_MAX_COMMANDS, V2_MAX_CHANGES
 from app.modules.sync.replica_store import _v2_now_ms
 
 KINDS={"product","stock","sale","customer","supplier","expense","payment","purchase",
-       "order","kot","ready","settle","return","quote","booking","cash","staff","asset"}
+       "order","kot","ready","settle","return","quote","booking","cash","staff","asset","maintenance","attendance","branch","po"}
 
 
 def validate(event):
@@ -22,7 +23,20 @@ def validate(event):
         c.fail("NAME",400,"Invalid description")
     if not integer(event.get("amount")):
         c.fail("AMOUNT",400,"Amount must be in paise")
-    if event["kind"] in {"sale","order","quote","return","purchase","settle","kot"}:
+    if event["kind"] == "payment" and "invoice" in event:
+        c.uuid(event["invoice"])
+        if (not integer(event.get("before"),1) or not 0 < event["amount"] <= event["before"]
+                or type(event.get("supplier")) is not bool):
+            c.fail("PAYMENT",400,"Invalid balance payment")
+    if event["kind"] == "stock":
+        lines = event.get("lines")
+        if (not isinstance(lines, list) or len(lines) != 1 or not isinstance(lines[0], dict)
+                or not integer(lines[0].get("qty"), 1, 1000000)
+                or type(event.get("direction")) is not int or event["direction"] not in (-1, 1)
+                or lines[0].get("track") is not True or event["amount"] != 0):
+            c.fail("STOCK",400,"Invalid stock adjustment")
+        c.uuid(lines[0].get("id"))
+    if event["kind"] in {"sale","order","quote","return","purchase","settle","kot","po"}:
         lines=event.get("lines")
         if not isinstance(lines,list) or not 1<=len(lines)<=100:
             c.fail("LINES",400,"Invalid lines")
@@ -34,6 +48,20 @@ def validate(event):
                 c.fail("LINE",400,"Invalid item")
             c.uuid(line.get("id"))
             total+=line["qty"]*line["price"]
+        discount = event.get("discount", 0)
+        rate = event.get("taxBps", 0)
+        if (not integer(discount, 0, total) or not integer(rate, 0, 10000)
+                or total > 10**11 or (event["kind"] not in {"sale","quote","return"} and (rate or discount))):
+            c.fail("PRICE",400,"Invalid tax or discount")
+        total -= discount
+        tax = (total * rate + 5000) // 10000
+        if not integer(event.get("tax",tax)) or event.get("tax",tax) != tax:
+            c.fail("PRICE",400,"Invalid tax amount")
+        total += tax
+        if not integer(event.get("paid", total), 0, total):
+            c.fail("PAID",400,"Invalid payment")
+        if event.get("paid", total) < total and event["kind"] not in {"sale","purchase"}:
+            c.fail("PAID",400,"Use a sale or purchase for part payment")
         if total!=event["amount"]:
             c.fail("TOTAL",400,"Total mismatch")
     if event["kind"]=="product" and not integer(event.get("stock"),0,10**8):
@@ -44,7 +72,11 @@ def validate(event):
         c.fail("SIZE",413,"Split the bill into smaller bills")
 
 
-def exchange(db,actor,branch,body):
+def exchange(db,actor,branch,body,role):
+    if role not in roles.WRITES:
+        c.fail("ROLE",403,"Unknown role")
+    if body.get("role", "owner") != role or (role != "owner" and body.get("protocol") != 3):
+        c.fail("ROLE",403,"Permissions changed. Sign in again.")
     cursor,items=body.get("cursor"),body.get("items")
     if type(cursor)!=int or not 0<=cursor<2**63 or not isinstance(items,list) or len(items)>V2_MAX_COMMANDS:
         c.fail("FORMAT",400,"Invalid sync page")
@@ -63,6 +95,12 @@ def exchange(db,actor,branch,body):
         ev=item.get("event")
         validate(ev)
         uid,kind=ev["id"],ev["kind"]
+        if kind not in roles.WRITES[role]:
+            c.fail("ROLE",403,"Action not allowed for this role")
+        if kind=="payment" and role!="owner" and "invoice" not in ev:
+            c.fail("INVOICE",400,"Select the original invoice")
+        if role == "employee" and (ev.get("discount") or ev.get("paid",ev["amount"]) != ev["amount"]):
+            c.fail("ROLE",403,"Supervisor approval required")
         encoded=c.canonical(ev)
         import hashlib
         digest=hashlib.sha256(encoded.encode()).hexdigest()
@@ -75,12 +113,49 @@ def exchange(db,actor,branch,body):
             ack.append(uid)
             continue
         aggregate=uid
+        if role in ("employee", "senior_employee") and kind in ("sale","quote","kot","order"):
+            for line in ev["lines"]:
+                raw = db.execute(text("SELECT event_body"+base+
+                    " AND policy_revision='native-v05' AND aggregate_kind='v05_product' AND record_uid=:item"),
+                    dict(**scope,item=line["id"])).scalar()
+                product = json.loads(raw) if raw else {}
+                if (product.get("amount") != line["price"] or product.get("track",False) != line.get("track",True)
+                        or product.get("expiry","") != line.get("expiry","")):
+                    c.fail("PRODUCT",403,"Use the saved branch item and rate")
+        if kind == "payment" and "invoice" in ev:
+            # Group payments by invoice. Ticket resolution ignores payment entries.
+            ref = c.uuid(ev["invoice"])
+            aggregate = ref
+            doc = db.execute(text("SELECT event_body"+base+
+                " AND record_uid=:ref AND policy_revision='native-v05'"),dict(**scope,ref=ref)).scalar()
+            bill = json.loads(doc) if doc else {}
+            if (bill.get("kind") not in {"sale","purchase"} or
+                    ev["supplier"] != (bill["kind"] == "purchase") or
+                    (ev["supplier"] and role not in ("manager","owner"))):
+                c.fail("INVOICE",400,"Choose a permitted invoice")
+            balance = bill["amount"] - bill.get("paid",bill["amount"])
+            related = db.execute(text("SELECT event_body"+base+
+                " AND policy_revision='native-v05' AND aggregate_uid=:ref "
+                "AND aggregate_kind IN ('v05_payment','v05_return')"),dict(**scope,ref=ref))
+            for raw, in related:
+                change = json.loads(raw)
+                if change["kind"] == "return":
+                    balance = 0
+                    break
+                if change.get("invoice") == ref:
+                    balance -= change["amount"]
+            if balance != ev["before"] or balance < ev["amount"]:
+                review.append(uid)
+                continue
         if kind in {"ready","settle","return"}:
             aggregate=c.uuid(ev.get("ref"))
             row=db.execute(text("SELECT event_body"+base+
-                " AND (aggregate_uid=:ref OR record_uid=:ref) ORDER BY change_seq DESC LIMIT 1"),dict(**scope,ref=aggregate)).first()
+                " AND policy_revision='native-v05' AND aggregate_kind!='v05_payment' AND (aggregate_uid=:ref OR record_uid=:ref) ORDER BY change_seq DESC LIMIT 1"),dict(**scope,ref=aggregate)).first()
             prev=json.loads(row[0]) if row else {}
             allowed={"ready":{"order","kot"},"settle":{"order","ready","kot"},"return":{"sale","settle"}}
+            if (kind == "return" and any(ev.get(key,0) != prev.get(key,0)
+                    for key in ("taxBps", "discount"))):
+                c.fail("REFUND",400,"Return must match the original bill")
             if prev.get("kind") not in allowed[kind] or ev.get("lines")!=prev.get("lines") or ev["amount"]!=prev.get("amount"):
                 # Keep a losing offline transition locally for reconciliation.
                 # Unrelated changes in the same upload can continue.
@@ -104,10 +179,13 @@ def exchange(db,actor,branch,body):
         "ORDER BY change_seq LIMIT :count"),dict(**scope,cursor=cursor,head=head,count=V2_MAX_CHANGES))
     events=[]
     size=0
+    start=cursor
     for seq,raw in rows:
         size+=len(raw.encode("utf-8"))
-        if events and size>700000:
+        if cursor>start and size>700000:
             break
-        events.append(json.loads(raw))
+        event = roles.visible(role, json.loads(raw))
+        if event is not None:
+            events.append(event)
         cursor=seq
-    return dict(ack=ack,review=review,events=events,cursor=cursor,more=cursor<head and bool(events))
+    return dict(ack=ack,review=review,events=events,cursor=cursor,more=cursor<head and cursor>start)
