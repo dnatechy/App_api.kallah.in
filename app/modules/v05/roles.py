@@ -12,7 +12,7 @@ OFFERS = {"offer_cashier": "employee", "offer_senior": "senior_employee",
           "offer_manager": "manager"}
 COUNTER = frozenset("sale order kot ready settle quote customer booking".split())
 SENIOR = COUNTER | {"return", "payment", "feedback", "followup"}
-MANAGER = SENIOR | set("supplier product purchase stock expense cash asset po maintenance attendance vendorquote assignment warranty lifecycle".split())
+MANAGER = SENIOR | set("supplier product purchase stock expense cash asset po maintenance attendance loyalty vendorquote assignment warranty lifecycle".split())
 WRITES = {"employee": COUNTER, "senior_employee": SENIOR,
           "manager": MANAGER, "owner": MANAGER | {"staff", "branch", "leave", "payroll", "incentive"}}
 
@@ -49,7 +49,7 @@ def visible(role, event):
                     name="Stock movement", amount=0, direction=event.get("direction", 1)
                     if kind == "stock" else 1, source=kind,
                     ref=event.get("ref", "") if kind == "return" else "",
-                    lines=[dict(id=x["id"], qty=x["qty"], track=x.get("track", True))
+                    lines=[dict(id=x["id"], qty=x["qty"], scale=x.get("scale",1), track=x.get("track", True))
                            for x in event.get("lines", [])])
     return None
 
@@ -66,7 +66,7 @@ def team(db, owner, body):
                             .with_for_update()).mappings().first()
         now = c.now()
         if (not target or target.mobile_mac != mac("mobile", phone) or
-                target.status not in ("pending", "confirmed", "verified") or
+                target.status not in ("pending", "confirmed", "verified", "sms_ready") or
                 target.expires_at <= now or target.mobile_mac == owner.mobile_mac):
             c.fail("INVITE", 409, "Request unavailable or expired")
         if db.execute(select(access.c.request_id).where(
@@ -112,7 +112,7 @@ def invitation(db, row, body):
         if "join" in body:
             c.fail("INVITE", 409, "Request a fresh invitation")
         return None
-    if body.get("protocol") != 3:
+    if body.get("protocol") not in (3,4):
         c.fail("UPGRADE",409,"Use the new V05 app to accept an invitation")
     if offer.expires_at <= c.now():
         c.fail("INVITE", 409, "Invitation expired. Request another code")

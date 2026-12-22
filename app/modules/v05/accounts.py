@@ -41,7 +41,7 @@ def view(db,row):
     role=roles.current(db,row)
     return dict(shop=b.tenant_name, type=b.business_type, branch=str(b.branch_id),
                 device=str(row.device_id), user=str(row.user_id), role=role,
-                expires=row.expires_at, protocol=3,
+                expires=row.expires_at, protocol=4,
                 owner=str(row.user_id) if role == "owner" else None)
 
 
@@ -78,7 +78,7 @@ def setup(db,row,body):
             valid_until=now+timedelta(days=30),updated_at=now))
     else:
         role = roles.current(db, prior)
-        if role != "owner" and body.get("protocol") != 3:
+        if role != "owner" and body.get("protocol") not in (3,4):
             c.fail("UPGRADE",409,"Install the current V05 app for staff access")
         bid,uid=prior.branch_id,prior.user_id
         tid=profile(db,prior).tenant_id

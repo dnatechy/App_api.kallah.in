@@ -3,7 +3,7 @@ from flask import Blueprint, request, current_app
 from app.core.errors import ApiError
 from app.core.response import success
 from app.modules.platform_admin import service as admin
-from . import enabled, accounts, identity, replica, roles
+from . import enabled, accounts, identity, replica, roles, sms
 
 bp = Blueprint("native_v05", __name__)
 
@@ -32,8 +32,21 @@ def payload():
 @bp.post("/login/request")
 def begin():
     admin.limit("v05-start",request.remote_addr or "-")
+    delivery=[]
     with admin.transaction() as db:
-        return success(identity.begin(db,payload()))
+        result=identity.begin(db,payload(),delivery)
+    if delivery:
+        # Release the shared admin transaction before calling an external provider.
+        try:
+            sms.deliver(*delivery[0])
+        except ApiError:
+            from sqlalchemy import update
+            table=identity.access
+            with admin.transaction() as db:
+                db.execute(update(table).where(table.c.request_id==result["request_id"],
+                    table.c.status=="sms_ready").values(status="sms_failed",code_hash=None))
+            raise
+    return success(result)
 
 
 @bp.post("/login/verify")

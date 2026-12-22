@@ -158,3 +158,75 @@ class NativeTest(unittest.TestCase):
         upload(7, dict(activity, linked=bill["id"]), status=400)
         upload(7, dict(activity, stars=0), status=400)
         self.assertEqual(upload(7, activity)["ack"], [activity["id"]])
+
+    def test_sms_binding_delivery_once_and_no_downgrade(self):
+        from unittest.mock import patch
+        import os
+        mobile = "9876543219"
+        body = dict(protocol=4,mobile=mobile,installation=c.uid())
+        with patch.dict(os.environ, {"KALLAH_V05_SMS":"sns","KALLAH_V05_SMS_TEST_MOBILES":mobile}), \
+                patch("app.modules.v05.sms.deliver") as send:
+            self.post("login/request",dict(body,mobile="9876543217"),status=403)
+            result=self.post("login/request",body)
+            self.assertNotIn("code",result)
+            self.assertEqual(result["delivery"],"sms")
+            self.post("login/request",body,status=429)
+            send.assert_called_once()
+            phone,code=send.call_args.args
+            self.assertEqual(phone,mobile)
+            self.assertRegex(code,"^[0-9]{6}$")
+            check=dict(request_id=result["request_id"],proof=result["proof"],
+                       installation=body["installation"],code=code)
+            self.post("login/verify",dict(check,installation=c.uid()),status=403)
+            self.assertIn("token",self.post("login/verify",check))
+            self.post("login/verify",check,status=409)
+
+    def test_weighed_invoice_and_split_payment(self):
+        token=self.post("login/verify",self.approved())["token"]
+        self.post("business",dict(type="vegetable_market",shop="Produce"),token)
+        item=dict(id=c.uid(),time=1,name="Tomato",kind="product",amount=4550,stock=10000,scale=1000)
+        line=dict(id=item["id"],name="Tomato",price=4550,qty=250,scale=1000)
+        sale=dict(id=c.uid(),time=2,name="Bill",kind="sale",lines=[line],amount=1138,paid=1138,
+                  mode="Split",tender={"Cash":1000,"UPI":138})
+        def body(e):
+            return dict(protocol=4,cursor=0,items=[dict(seq=1,event=item),dict(seq=2,event=e)])
+        self.post("sync",body(dict(sale,tender={"Cash":1000,"UPI":139})),token,400)
+        self.post("sync",body(dict(sale,lines=[dict(line,scale=100)])),token,400)
+        self.assertEqual(self.post("sync",body(sale),token)["cursor"],2)
+        self.post("sync",dict(protocol=3,cursor=0,items=[]),token,409)
+
+    def test_two_devices_order_receipt_and_loyalty_conflicts(self):
+        a=self.post("login/verify",self.approved())["token"]
+        self.post("business",dict(shop="Retail",type="retail"),a)
+        self.a.now.return_value+=65
+        b=self.post("login/verify",self.approved())["token"]
+        self.post("business",{},b)
+        order=dict(kind="po",name="Supplier",amount=900,id=c.uid(),time=1,
+                   lines=[dict(id=c.uid(),qty=2,price=450,name="Notebook")])
+        customer=dict(kind="customer",name="QA",id=c.uid(),amount=0,time=1)
+        def send(token,seq,*events,status=200):
+            return self.post("sync",dict(protocol=4,cursor=0,items=[
+                dict(seq=seq+i,event=e) for i,e in enumerate(events)]),token,status)
+        send(a,1,order,customer)
+        receipt=dict(order,id=c.uid(),kind="purchase",paid=0,mode="Credit",ref=order["id"])
+        points=dict(kind="loyalty",id=c.uid(),time=2,amount=0,name="Reward",
+                    linked=customer["id"],before=0,points=5)
+        send(a,3,dict(points,points=-1),status=400)
+        send(a,3,dict(receipt,name="Wrong supplier"),status=400)
+        self.assertEqual(send(a,3,receipt,points)["cursor"],4)
+        stale=[dict(e,id=c.uid()) for e in (receipt,points)]
+        result=send(b,1,*stale)
+        self.assertEqual(result["review"],[e["id"] for e in stale])
+        self.assertEqual(result["cursor"],4)
+        self.assertEqual(send(b,3,dict(points,id=c.uid(),before=5,points=-5))["cursor"],5)
+
+    def test_sms_provider_failure_leaves_no_usable_request(self):
+        import os
+        from unittest.mock import patch
+        from app.core.errors import ApiError
+        mobile="9876543222"
+        with patch.dict(os.environ,{"KALLAH_V05_SMS":"sns","KALLAH_V05_SMS_TEST_MOBILES":mobile}), \
+                patch("app.modules.v05.sms.deliver",side_effect=ApiError(503,"SMS_DELIVERY","Unavailable")):
+            self.post("login/request",dict(protocol=4,mobile=mobile,installation=c.uid()),status=503)
+        with self.a.engine.begin() as db:
+            self.assertEqual(db.exec_driver_sql("SELECT COUNT(*) FROM org_v05_access WHERE code_hash IS NOT NULL").scalar(),0)

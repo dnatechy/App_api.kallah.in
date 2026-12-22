@@ -22,3 +22,15 @@ Invoice amounts use paise. The discount precedes a single additional tax in basi
 Run python -m unittest discover -s .ai/tests -p test_v05.py -v with the project's test dependencies in an isolated test environment. Exercise the team and two-device flows on DEV before rollout. No live provisioning or host changes are part of this source update.
 
 Protocol 3 validates optional partyId on new invoices against the customer or supplier event in the same shop. Ticket status changes, settlements and returns preserve it. Legacy free-text names are never merged. Feedback and follow-up records require senior access, supplier quotes and asset events require manager access, and leave, payroll and incentives are restricted to owners. These activity records are informational. They do not initiate payouts or update account balances.
+
+## DEV.4 protocol
+
+These changes are source-only. Do not deploy to TST or PRD. The phone and shop endpoints now identify protocol 4. Clients must refresh the profile on update. Upgrade all devices before recording weights or split payments. The server refuses to send fractional or split records to older clients. It continues to accept historical integer quantities. A scale of 1000 represents thousandths of kg, L or m. A scale of 1 means whole units. Line totals round once to paise. A split contains exactly two positive amounts and must equal the paid amount. Stock receipts referencing the same order and conflicting loyalty adjustments are reconciled under the branch writer lock. A bulk collection commits atomically on the originating device. Each allocation is resolved separately on sync. Review conflicts against actual funds.
+
+### Optional SMS
+
+Existing signed DEV Admin approval is the default. The optional Amazon SNS path is restricted to enrolled Indian DEV numbers. On a server set KALLAH_V05_SMS to sns, KALLAH_V05_SMS_TEST_MOBILES to a comma-separated test list, KALLAH_V05_SMS_SENDER to the registered sender, KALLAH_V05_SMS_ENTITY_ID and KALLAH_V05_SMS_TEMPLATE_ID to the approved values and KALLAH_V05_SMS_TEXT to the exact registered body with a single {otp} placeholder. The service uses the server's normal boto3 credentials in ap-south-1. Keep credentials and real test numbers out of Git and Android. Configure provider spend controls before enabling a paid service. Do not enable SMS merely by checking out this branch.
+
+The SMS challenge is six digits with five-minute expiry and three attempts. Request proof, device binding, IP rate budgeting and mobile throttling apply. The server calls the provider outside the Admin lock and invalidates a failed request. No silent fallback to Admin if SMS is enabled. No OTP is included in the login response. Synthetic integration tests mock the provider. Neither actual delivery nor the DLT template is verified by these tests.
+
+Verify with python -B -m unittest discover -s .ai/tests -p test_v05.py -v. The fixture replaces MariaDB with in-memory SQLite. Confirm real row locking, provider delivery and offline device reconciliation independently before enabling this backend.

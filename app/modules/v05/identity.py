@@ -5,7 +5,7 @@ from sqlalchemy import (BigInteger, Column, Integer, MetaData, String, Table,
                         insert, select, update, func)
 from app.modules.platform_admin import crypto as c, service as admin
 from app.core.errors import ApiError
-from . import enabled
+from . import enabled, sms
 
 metadata = MetaData()
 access = Table("org_v05_access", metadata,
@@ -27,7 +27,7 @@ def mac(kind, value):
     return c.mac(admin.secret(), "v05:" + kind, "", value)
 
 
-def begin(db, body):
+def begin(db, body, delivery):
     phone = body.get("mobile")
     if not isinstance(phone, str) or not re.fullmatch("[6-9][0-9]{9}", phone):
         c.fail("MOBILE", 400, "Enter a valid Indian mobile number")
@@ -42,10 +42,22 @@ def begin(db, body):
             access.c.status == "pending", access.c.expires_at > now)).scalar_one() >= 10:
         c.fail("BUSY", 429, "Admin queue busy. Try again later.")
     rid, proof = c.uid(), secrets.token_urlsafe(32)
+    use_sms = sms.selected(phone)
+    digest = None
+    if use_sms:
+        if body.get("protocol") != 4:
+            c.fail("UPGRADE",409,"Install DEV.4 for SMS access")
+        status="sms_ready"
+        code,digest = c.code_verifier(admin.secret(),"v05-sms6",rid+mac("proof",proof),6)
+    else:
+        status="pending"
     db.execute(insert(access).values(request_id=rid, mobile_mac=mobile, suffix=phone[-4:],
-        install=install, proof_mac=mac("proof", proof), status="pending", created_at=now,
+        install=install, proof_mac=mac("proof", proof), status=status, code_hash=digest, created_at=now,
         expires_at=now+300, attempts=0, next_attempt=0))
-    return dict(request_id=rid, proof=proof, expires_at=now+300, protocol=3)
+    if use_sms:
+        delivery.append((phone,code))
+    return dict(request_id=rid, proof=proof, expires_at=now+300, protocol=4,
+                delivery="sms" if use_sms else "admin")
 
 
 def pending(db):
@@ -96,11 +108,14 @@ def verify(db, body):
         c.fail("DENIED",403,"Use the device that requested this code")
     if row.status == "pending" and row.expires_at > c.now():
         c.fail("PENDING",409,"Waiting for DEV Admin approval")
-    error = admin.attempt(db,access,access.c.request_id,row,"confirmed",body.get("code"),
-                          "v05-login4",rid+row.proof_mac,4)
+    direct = row.status == "sms_ready"
+    error = admin.attempt(db,access,access.c.request_id,row,"sms_ready" if direct else "confirmed",
+                          body.get("code"),"v05-sms6" if direct else "v05-login4",
+                          rid+row.proof_mac,6 if direct else 4)
     if error:
         return error
-    admin.device(db,row.phone_id)
+    if not direct:
+        admin.device(db,row.phone_id)
     token = secrets.token_urlsafe(36)
     db.execute(update(access).where(access.c.request_id==rid).values(
         status="verified",token_mac=mac("token",token),expires_at=c.now()+900,code_hash=None))
