@@ -576,7 +576,9 @@ def test_partner_consent_requires_current_unique_pair_and_live_request():
     left = save_contact(a, "9000001203", "BOTH")
     def ask():
         return op("partner_request", "request", left)
-    assert a.push(ask())[0]["error_code"] == "CHECK_BOTH_CONTACTS"
+    original = ask()
+    assert a.push(original)[0]["status"] == "applied"
+    assert a.push(op("partner_request", "withdraw", left, request_id=original["op_id"]))[0]["status"] == "applied"
     right = save_contact(b, "9000001201", "CUSTOMER")
     first = ask()
     assert a.push(first)[0]["status"] == "applied"
@@ -594,3 +596,111 @@ def test_partner_consent_requires_current_unique_pair_and_live_request():
     save_contact(b, "9000001201", "BOTH")
     save_contact(b, "9000001201", "CUSTOMER")
     assert a.push(ask())[0]["error_code"] == "CHECK_BOTH_CONTACTS"
+
+
+@dbtest
+def test_discovery_scope_privacy_and_shared_limit():
+    a, b = Phone(), Phone()
+    owner_phone(a, "9000001301")
+    owner_phone(b, "9000001302")
+    owner_phone(b, "9000001303", 2)
+
+    def check(phone, signed=True):
+        return create_app().test_client().post(URL + "/members/resolve",
+            headers=a.headers if signed else {}, json={"phone_e164": phone})
+
+    assert check("+919000001302", False).status_code == 401
+    assert check("invalid").status_code == 422
+    for i, matched in [(1, False), (2, True), (3, True), (4, False)]:
+        assert check("+91900000130" + str(i)).json == {"matched": matched}
+    with transaction() as cur:
+        cur.execute(f"UPDATE {CORE}principals SET community_opt_in=0 WHERE principal_uid=%s",
+                    (b.get("/me").json["member_id"],))
+    for _ in range(20):
+        assert check("+919000001302").json == {"matched": False}
+    assert check("+919000001302").status_code == 429
+
+
+@dbtest
+def test_one_sided_inbox_approval_replay_isolation_and_trade():
+    a, b, outsider = Phone(), Phone(), Phone()
+    owner_phone(a, "9000001401")
+    owner_phone(b, "9000001402")
+    left = save_contact(a, "9000001402", "SUPPLIER")
+
+    def count():
+        with transaction() as cur:
+            return one(cur, f"SELECT COUNT(*) n FROM {CORE}branch_parties WHERE {SCOPE}", b.scope)["n"]
+
+    def invite():
+        ask = op("partner_request", "request", left)
+        assert a.push(ask)[0]["status"] == "applied"
+        assert a.push(ask)[0]["status"] == "duplicate"
+        event = b.get("/sync/pull").json["changes"][-1]
+        assert event["data"]["sender_phone"] == "+919000001401"
+        assert "sealed_sender" not in event["data"]
+        assert event["data"]["request_id"] == ask["op_id"]
+        assert count() == 0
+        return event["entity_id"], ask["op_id"]
+
+    right, rid = invite()
+    stale = op("partner_request", "accept", right, request_id=rid)
+    assert b.push(op("partner_request", "decline", right, request_id=rid))[0]["status"] == "applied"
+    assert count() == 0
+    right, rid = invite()
+    assert b.push(stale)[0]["status"] == "rejected"
+    assert a.push(op("partner_request", "withdraw", left, request_id=rid))[0]["status"] == "applied"
+    right, rid = invite()
+    accept = op("partner_request", "accept", right, request_id=rid)
+    assert outsider.get("/sync/pull").json["changes"] == []
+    assert outsider.push(accept)[0]["status"] == "rejected"
+    assert b.push(accept)[0]["status"] == "applied"
+    assert b.push(accept)[0]["status"] == "duplicate"
+    assert count() == 1
+    with transaction() as cur:
+        assert one(cur, f"SELECT COUNT(*) n FROM {COM}documents WHERE {SCOPE}", b.scope)["n"] == 0
+        assert one(cur, f"SELECT COUNT(*) n FROM {CORE}change_events WHERE {SCOPE} AND event_payload LIKE %s",
+                   (*b.scope, "%9000001401%"))["n"] == 0
+    trade = uid()
+    proposal = op("community_trade", "propose", trade, seller_tenant_id=b.tenant,
+                  buyer_tenant_id=a.tenant, product_id=a.item, quantity_ml=500,
+                  rate_paise_per_litre=7050, service_date=TODAY, session="PM")
+    assert a.push(proposal)[0]["status"] == "applied"
+    assert b.push(op("community_trade", "accept", trade))[0]["status"] == "applied"
+    assert b.get("/sync/pull").json["changes"][-1]["data"]["party_id"] == right
+    assert outsider.get("/sync/pull").json["changes"] == []
+
+
+@dbtest
+def test_contact_saved_while_pending_cannot_duplicate():
+    a, b = Phone(), Phone()
+    owner_phone(a, "9000001501")
+    owner_phone(b, "9000001502")
+    left = save_contact(a, "9000001502", "BOTH")
+    request = op("partner_request", "request", left)
+    assert a.push(request)[0]["status"] == "applied"
+    pending = b.get("/sync/pull").json["changes"][-1]["entity_id"]
+    right = save_contact(b, "9000001501", "CUSTOMER")
+    assert b.push(op("partner_request", "request", right))[0]["status"] == "rejected"
+    for action in ("accept", "decline"):
+        result = b.push(op("partner_request", action, pending, request_id=request["op_id"]))[0]
+        if action == "accept":
+            assert result["error_code"] == "CONTACT_ADDED_RETRY"
+        else:
+            assert result["status"] == "applied"
+    assert b.push(op("partner_request", "request", right))[0]["status"] == "applied"
+
+
+@dbtest
+def test_concurrent_requests_leave_only_one_invite():
+    a, b = Phone(), Phone()
+    owner_phone(a, "9000001601")
+    owner_phone(b, "9000001602")
+    key = save_contact(a, "9000001602", "BOTH")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: a.push(op("partner_request", "request", key))[0], range(2)))
+    assert sorted(r["status"] for r in results) == ["applied", "rejected"]
+    events = b.get("/notifications").json["notifications"]
+    assert len(events) == 1
+    assert "sender_phone" not in events[0]["data"]
+    assert "sealed_sender" not in events[0]["data"]

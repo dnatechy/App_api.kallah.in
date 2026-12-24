@@ -218,6 +218,18 @@ def push(header, body):
     return {"results": results}
 
 
+def client_event(payload, *, include_phone=False):
+    event = json.loads(payload)
+    if event.get("entity_type") == "partner_request":
+        data = event["data"]
+        token = data.pop("sealed_sender", None)
+        if include_phone and token and data.get("state") == "incoming":
+            from .activation import unseal
+            purpose = "invite:" + data["request_id"] + ":" + event["entity_id"]
+            data["sender_phone"] = unseal(purpose, token).decode()
+    return event
+
+
 def pull(c, user, args):
     cursor = args.get("page_token") or args.get("cursor")
     limit = args.get("limit", "100")
@@ -249,7 +261,7 @@ def pull(c, user, args):
         size += len(r["event_payload"].encode())
         if size > 1024 * 1024:
             break
-        changes.append(json.loads(r["event_payload"]))
+        changes.append(client_event(r["event_payload"], include_phone=True))
         start = r["change_seq"]
     return {
         "changes": changes,

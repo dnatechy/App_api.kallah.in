@@ -98,6 +98,15 @@ def create_app(prefix="/dev/api/v1/Dairy"):
     def health():
         return {"service": "Dairy", "environment": "dev", "version": "v1"}
 
+    @app.post(prefix + "/members/resolve")
+    def resolve_member():
+        from .partners import resolve
+        body = request.get_json()
+        require(isinstance(body, dict))
+        with transaction() as c:
+            user = authorize(c, request.headers.get("Authorization", ""), write=True)
+            return resolve(c, user, body.get("phone_e164"))
+
     @app.post(prefix + "/sync/push")
     def push():
         body = request.get_json()
@@ -141,7 +150,7 @@ def create_app(prefix="/dev/api/v1/Dairy"):
                 )
                 return {
                     "notifications": [
-                        json.loads(r["event_payload"]) for r in c.fetchall()
+                        sync.client_event(r["event_payload"]) for r in c.fetchall()
                     ]
                 }
             c.execute(

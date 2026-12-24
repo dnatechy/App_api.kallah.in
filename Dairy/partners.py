@@ -1,10 +1,11 @@
-"""Consent between two Dairy owners using existing, tenant-local party rows."""
+"""Dairy invitations. Only approval creates a missing counterparty."""
 
 import json
 import re
 
-from .activation import lookup, mac, unseal
-from .store import CORE, SCOPE, encode, identifier, now, one, require
+
+from .activation import lookup, mac, unseal, seal
+from .store import CORE, SCOPE, Problem, uid, encode, identifier, now, one, require
 
 
 def owner(c, field, value):
@@ -50,7 +51,7 @@ def contact(c, row):
     return owner(c, "phone", lookup(phone[3:]))
 
 
-def reciprocal(c, target, sender):
+def reciprocal(c, target, sender, *, optional=False):
     c.execute(f"""SELECT slot_no,phone_ciphertext FROM {CORE}verified_phones
         WHERE principal_uid=%s AND active_flag=1 FOR UPDATE""", (sender,))
     keys = []
@@ -63,8 +64,72 @@ def reciprocal(c, target, sender):
         AND p.archived_at IS NULL AND bp.revoked_at IS NULL LIMIT 2 FOR UPDATE""",
         (*target, tuple(keys)))
     matches = c.fetchall()
+    if not matches and optional:
+        return None
     require(len(matches) == 1, "CHECK_BOTH_CONTACTS")
     return party(c, target, matches[0]["party_uid"])
+
+
+def sender_phone(c, principal):
+    row = one(c, f"""SELECT phone_ciphertext FROM {CORE}verified_phones
+        WHERE principal_uid=%s AND slot_no=1 AND active_flag=1 FOR UPDATE""", (principal,))
+    require(row, "CHECK_BOTH_CONTACTS")
+    raw = unseal(f"phone:{principal}:1", row["phone_ciphertext"]).decode()
+    require(re.fullmatch(r"[6-9][0-9]{9}", raw), "CHECK_BOTH_CONTACTS")
+    return "+91" + raw
+
+
+def invitation(c, user, op):
+    # A pending invitation exists only in the sender's terms. Bind every decision
+    # to the recipient principal, branch, invitation UUID and original command UUID.
+    c.execute(f"""SELECT tenant_uid,branch_uid,party_uid FROM {CORE}branch_parties
+        WHERE linked_tenant_uid=%s AND linked_branch_uid=%s AND linked_principal_uid=%s
+        AND link_state='pending' AND revoked_at IS NULL
+        AND JSON_UNQUOTE(JSON_EXTRACT(terms_json,'$.dairy_request.party'))=%s
+        AND JSON_UNQUOTE(JSON_EXTRACT(terms_json,'$.dairy_request.id'))=%s
+        LIMIT 2 FOR UPDATE""", (*user["scope"], user["principal_uid"],
+                                op["entity_id"], identifier(op["payload"].get("request_id"))))
+    rows = c.fetchall()
+    require(len(rows) == 1, "STALE_LINK")
+    row = rows[0]
+    sender = party(c, scope(row), row["party_uid"])
+    saved = sender["terms"]["dairy_request"]
+    require(saved.get("virtual") and saved["state"] == "sent", "STALE_LINK")
+    return virtual(user["scope"], op["entity_id"], saved["sender"], sender, saved["id"])
+
+
+def virtual(target, key, principal, sender, request_id):
+    return dict(tenant_uid=target[0], branch_uid=target[1], party_uid=key,
+                linked_tenant_uid=sender["tenant_uid"], linked_branch_uid=sender["branch_uid"],
+                linked_principal_uid=principal, link_state="pending", virtual=True,
+                terms=dict(dairy_link_revision=1, dairy_request=dict(
+                    id=request_id, state="incoming", party=sender["party_uid"])))
+
+
+def resolve(c, user, phone):
+    require(isinstance(phone, str) and re.fullmatch(r"\+91[6-9][0-9]{9}", phone))
+    # authorize(write=True) locks the active licence across DEV workers.
+    args = (*user["scope"], user["licence_uid"], user["principal_uid"])
+    where = f"{SCOPE} AND licence_uid=%s AND principal_uid=%s AND active_flag=1 AND app_code='dairy'"
+    row = one(c, f"""SELECT settings_json, UNIX_TIMESTAMP() AS ts FROM {CORE}device_licences
+        WHERE {where} FOR UPDATE""", args)
+    require(row, "DEVICE_OR_LICENCE_INACTIVE", 403)
+    window = json.loads(row["settings_json"] or "{}").get("dairy_discovery", [])
+    recent = [stamp for stamp in window if stamp > row["ts"] - 300]
+    require(len(recent) < 24, "RATE_LIMITED", 429)
+    recent.append(row["ts"])
+    c.execute(f"""UPDATE {CORE}device_licences SET settings_json=JSON_SET(
+        COALESCE(settings_json, JSON_OBJECT()), '$.dairy_discovery', JSON_EXTRACT(%s, '$'))
+        WHERE {where}""", (encode(recent), *args))
+    owner(c, "member", user["principal_uid"])
+    try:
+        member = owner(c, "phone", lookup(phone[3:]))
+    except Problem as exc:
+        if exc.code != "CHECK_BOTH_CONTACTS":
+            raise
+        return {"matched": False}
+    return {"matched": member["principal_uid"] != user["principal_uid"]
+            and member["tenant_uid"] != user["scope"][0]}
 
 
 def available(c, row, peer):
@@ -78,22 +143,51 @@ def available(c, row, peer):
 def apply(c, user, op):
     action = op["action"]
     require(action in ("request", "accept", "decline", "withdraw"))
-    local = party(c, user["scope"], op["entity_id"])
+    try:
+        local = party(c, user["scope"], op["entity_id"])
+    except Problem as exc:
+        if exc.code != "SYNC_PARTIES_FIRST" or action not in ("accept", "decline"):
+            raise
+        local = invitation(c, user, op)
     actor = user["principal_uid"]
     start = action == "request"
     active = action == "accept"
     if start or active:
         me = owner(c, "member", actor)
+        if local.get("virtual"):
+            sender = owner(c, "member", local["linked_principal_uid"])
+            require(scope(sender) == (local["linked_tenant_uid"], local["linked_branch_uid"]),
+                    "STALE_LINK")
+            require(not reciprocal(c, user["scope"], sender["principal_uid"], optional=True),
+                    "CONTACT_ADDED_RETRY")
+            available(c, dict(local, link_state="none"), scope(sender))
+            from .ledger import save_party
+            save_party(c, user["scope"], actor, uid(), op["entity_id"], dict(
+                display_name=sender["display_name"], role="BOTH", route_name="Community Trades",
+                phone_e164=sender_phone(c, sender["principal_uid"])))
+            created = party(c, user["scope"], op["entity_id"])
+            created["terms"].update(local["terms"])
+            local.update(terms=created["terms"], contacts_ciphertext=created["contacts_ciphertext"],
+                         revision=created["revision"])
         require(scope(me) == user["scope"] and local["revision"] == op["base_version"],
                 "SYNC_PARTIES_FIRST")
         other = contact(c, local)
         peer = scope(other)
         require(peer[0] != user["scope"][0] and other["principal_uid"] != actor,
                 "CHECK_BOTH_CONTACTS")
-        remote = reciprocal(c, peer, actor)
+        remote = reciprocal(c, peer, actor, optional=start)
+        if remote is None:
+            remote = virtual(peer, uid(), actor, local, op["op_id"])
+            remote["link_state"] = "none"
+            remote["terms"] = {}
         require(reciprocal(c, user["scope"], other["principal_uid"])["party_uid"] ==
                 local["party_uid"], "CHECK_BOTH_CONTACTS")
     if start:
+        # A later manual contact must not allow a second, opposite pending request.
+        require(not one(c, f"""SELECT 1 FROM {CORE}branch_parties WHERE {SCOPE}
+            AND linked_tenant_uid=%s AND linked_branch_uid=%s AND link_state='pending'
+            AND revoked_at IS NULL LIMIT 1 FOR UPDATE""", (*peer, *user["scope"])),
+            "LINK_ALREADY_EXISTS")
         available(c, local, peer)
         available(c, remote, user["scope"])
         request_id = op["op_id"]
@@ -110,7 +204,10 @@ def apply(c, user, op):
         else:
             # Either owner can clear a pending request even after an edit or expiry.
             peer = local["linked_tenant_uid"], local["linked_branch_uid"]
-            remote = party(c, peer, saved["party"])
+            if saved.get("virtual"):
+                remote = virtual(peer, saved["party"], actor, local, request_id)
+            else:
+                remote = party(c, peer, saved["party"])
             me = other = None
         reverse = remote["terms"].get("dairy_request", {})
         require(remote["link_state"] == "pending" and reverse.get("id") == request_id
@@ -128,19 +225,25 @@ def apply(c, user, op):
         terms["dairy_link_revision"] = terms.get("dairy_link_revision", 0) + 1
         if start:
             terms["dairy_request"] = dict(id=request_id, state=direction, party=opposite["party_uid"])
+            if opposite.get("virtual"):
+                terms["dairy_request"].update(virtual=True, sender=actor)
         else:
             terms.pop("dairy_request", None)
-        c.execute(f"""UPDATE {CORE}branch_parties SET link_state=%s, is_partner=%s,
-            linked_principal_uid=%s, linked_tenant_uid=%s, linked_branch_uid=%s,
-            linked_at=%s, terms_json=%s WHERE {SCOPE} AND party_uid=%s""",
-            ("pending" if start else "active" if active else "none", int(active),
-             partner["principal_uid"] if partner else None,
-             partner["tenant_uid"] if partner else None, partner["branch_uid"] if partner else None,
-             now() if active else None, encode(terms), *scope(row), row["party_uid"]))
+        if not row.get("virtual") or active:
+            c.execute(f"""UPDATE {CORE}branch_parties SET link_state=%s, is_partner=%s,
+                linked_principal_uid=%s, linked_tenant_uid=%s, linked_branch_uid=%s,
+                linked_at=%s, terms_json=%s WHERE {SCOPE} AND party_uid=%s""",
+                ("pending" if start else "active" if active else "none", int(active),
+                 partner["principal_uid"] if partner else None,
+                 partner["tenant_uid"] if partner else None, partner["branch_uid"] if partner else None,
+                 now() if active else None, encode(terms), *scope(row), row["party_uid"]))
         data = dict(request_id=request_id, state=direction if start else
                     {"accept": "active", "withdraw": "withdrawn", "decline": "declined"}[action])
         if partner:
             data["business_name"] = partner["display_name"]
+        if start and direction == "incoming":
+            data["sealed_sender"] = seal("invite:" + request_id + ":" + row["party_uid"],
+                                         sender_phone(c, actor).encode())
         if active:
             data["tenant_id"] = partner["tenant_uid"]
         changes.append((scope(row), row["party_uid"], data, terms["dairy_link_revision"]))
