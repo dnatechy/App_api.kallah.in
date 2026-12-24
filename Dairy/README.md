@@ -138,8 +138,11 @@ GET /dev/api/v1/Dairy/m/{slug} and portal/m/{slug} check the subscription on
 every request. Unpublished, archived and expired shops return 404. Save sends
 a curated snapshot of public product names, units and sale prices, explicit
 contact links and an optional resized JPEG (150 KiB maximum). No GPS coordinates,
-personal contacts or internal prices are copied by default. Existing Book routing
-is unchanged. No new table or gateway setting is required.
+personal contacts or internal prices are copied by default. Visitors use https://book.kallah.in/m/{slug}. Deploy the Book route first.
+The old HTML path redirects active shops to Book. Legacy editors retain their
+original response URL. Current clients send book_profile=true and use the saved slug.
+Party sync seals both optional phone numbers into contacts_ciphertext and removes them
+from change events. These numbers do not grant community access. No new table or gateway setting is required.
 
 The sync queue, operator requests and logout snapshots are separate. Logout
 uses auth/logout/upload and auth/logout/complete. Upload requires the current

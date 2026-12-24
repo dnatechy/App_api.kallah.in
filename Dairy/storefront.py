@@ -7,7 +7,7 @@ import secrets
 import string
 from urllib.parse import urlsplit
 
-from flask import request, render_template_string, make_response
+from flask import request, make_response
 from pymysql import IntegrityError
 from .store import (
     CORE,
@@ -22,7 +22,8 @@ from .store import (
     Problem,
 )
 
-BASE = "https://api.kallah.in/dev/api/v1/Dairy/m/"
+BOOK = "https://book.kallah.in/m/"
+LEGACY = "https://api.kallah.in/dev/api/v1/Dairy/m/"
 ALPHABET = string.ascii_lowercase + string.digits
 CUSTOM = re.compile(r"[a-z0-9](?:[a-z0-9]|-(?!-)){1,46}[a-z0-9]")
 RANDOM = re.compile(r"[a-z0-9]{16}")
@@ -218,7 +219,10 @@ def owner(save=False):
                     (slug, encode(p), published, *scope),
                 )
             return dict(
-                p, slug=slug, published=published, can_customize=paid, url=BASE + slug
+                p, slug=slug, published=published, can_customize=paid,
+                public_url=BOOK + slug,
+                # Old clients check their original URL byte-for-byte before opening the editor.
+                url=(BOOK if b.get("book_profile") is True else LEGACY) + slug,
             )
     except IntegrityError as e:
         if e.args[0] == 1062:
@@ -255,7 +259,11 @@ def public(slug):
 
 def page(slug):
     data = public(slug)
-    result = make_response(render_template_string(HTML, s=data), 200 if data else 404)
+    if data:
+        from flask import redirect
+        result = redirect(BOOK + slug, 302)
+    else:
+        result = make_response("Page unavailable", 404)
     result.headers["Content-Security-Policy"] = (
         "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )
@@ -276,34 +284,3 @@ def register(app, prefix):
         data = public(slug)
         require(data, "STORE_NOT_FOUND", 404)
         return data
-
-
-HTML = """<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{ s.name if s else 'Page unavailable' }} · KALLAH Dairy</title>
-<style>
-*{box-sizing:border-box}body{margin:0;padding:clamp(12px,4vw,40px);font:16px/1.55 system-ui,sans-serif;color:#143a35;background:#f7f5ef}
-main{max-width:720px;margin:auto;overflow-wrap:anywhere}header,footer,article,nav{display:flex;align-items:center;justify-content:space-between;gap:12px}header{padding:0 6px 20px;font-size:15px}
-header strong{letter-spacing:.04em}header span,footer{font-size:13px;color:#526b63}
-section{border-radius:26px;background:#fff;overflow:hidden;box-shadow:0 8px 28px #164c3710}
-img,svg{display:block;width:100%;aspect-ratio:3/1;object-fit:cover}img{aspect-ratio:16/8;object-fit:contain;background:#103e38}
-div{padding:clamp(20px,5vw,36px)}h1,h2,p{margin:0}h1{font-size:clamp(28px,6vw,43px);line-height:1.2;letter-spacing:-.025em}
-p{margin-top:10px;color:#48625c}small{display:inline-block;margin-top:12px;border-radius:12px;padding:5px 12px;background:#e5f6ec;color:#155445}
-nav{flex-wrap:wrap;justify-content:flex-start;margin-top:22px}a{display:inline-block;background:#e1efe9;color:#12473d;text-decoration:none;padding:12px 17px;border-radius:15px;font-weight:600}a:first-child{background:#086355;color:white}
-h2{font-size:20px;padding:26px 4px 10px}article{padding:18px 20px;border-bottom:1px solid #ecf1ef}article strong{flex-shrink:0}footer{padding:24px 4px}
-</style><main><header><strong>KALLAH Dairy</strong><span>Local dairy</span></header>
-{% if s %}<section>{% if s.photo %}<img alt="{{ s.name }}" src="data:image/jpeg;base64,{{ s.photo }}">{% else %}
-<svg viewBox="0 0 720 240" aria-hidden="true"><path fill="#073f41" d="M0 0h720v240H0z"/><circle cx="510" cy="116" r="69" fill="#ffce67"/>
-<path fill="#76cf9c" d="M0 210Q180 185 362 137T720 108V240H0Z"/><path fill="#2f977b" d="M0 138Q172 108 410 179T720 169V240H0Z"/>
-<path fill="#115d55" d="M0 202Q240 260 480 182T720 150V240H0Z"/>
-<g fill="#fff8e7"><path d="M300 89h52v30q0 6 14 18t9 32v43q0 10-10 10h-78q-10 0-10-10v-50q0-17 13-27t10-17z"/><rect x="296" y="74" width="60" height="18" fill="#ff986a" rx="5"/><circle cx="326" cy="174" r="23" fill="#0e5950"/><path d="M326 158q-20 23 0 28q20-5 0-28"/></g></svg>{% endif %}
-<div><h1>{{ s.name }}</h1>{% if s.tagline %}<p>{{ s.tagline }}</p>{% endif %}
-{% if s.area %}<small>Serving {{ s.area }}</small>{% endif %}
-{% if s.whatsapp or s.maps or s.instagram or s.website %}<nav>
-{% if s.whatsapp %}<a href="https://wa.me/91{{ s.whatsapp }}">WhatsApp</a>{% endif %}
-{% for link,title in [(s.maps,'Directions'),(s.instagram,'Instagram'),(s.website,'Website')] %}{% if link %}<a href="{{ link }}" rel="noreferrer nofollow">{{ title }}</a>{% endif %}{% endfor %}
-</nav>{% endif %}</div></section>
-{% if s.products %}<h2>Our products</h2><section>{% for item in s.products %}
-<article><b>{{ item.name }}</b><strong>₹{{ '%.2f'|format(item.paise / 100) }} / {{ item.unit }}</strong></article>{% endfor %}</section>{% endif %}
-{% else %}<section><div><h1>Page unavailable</h1><p>Please contact the dairy directly.</p></div></section>{% endif %}
-<footer>Powered by KALLAH Dairy</footer></main></html>"""

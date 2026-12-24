@@ -431,3 +431,26 @@ def test_rollback_and_buyer_initiation():
     assert b.push(revise)[0]["version"] == 3
     assert b.push(op("community_trade", "withdraw", key, 3))[0]["status"] == "applied"
     assert a.get("/trades/inbox").json["trades"] == []
+
+
+@dbtest
+def test_two_party_phones_are_private_and_replay_safe():
+    from Dairy.activation import unseal
+
+    a = Phone()
+    operation = a.customer()
+    first, second = "+919800000001", "+919800000002"
+    operation["payload"].update(phone_e164=first, secondary_phone_e164=second)
+    assert a.push(operation)[0]["status"] == "applied"
+    assert a.push(operation)[0]["status"] == "duplicate"
+    with transaction() as c:
+        r = one(c, f"SELECT contacts_ciphertext,primary_phone_lookup FROM {CORE}parties WHERE tenant_uid=%s AND party_uid=%s", (a.tenant, a.party))
+        assert len(r["primary_phone_lookup"]) == 32
+        assert first.encode() not in r["contacts_ciphertext"]
+        assert json.loads(unseal(f"party:{a.tenant}:{a.party}", r["contacts_ciphertext"])) == {"primary": first, "secondary": second}
+        event = one(c, f"SELECT event_payload FROM {CORE}change_events WHERE {SCOPE} AND entity_uid=%s", (*a.scope, a.party))
+        assert first not in event["event_payload"] and second not in event["event_payload"]
+    another = a.customer()
+    another["entity_id"] = uid()
+    another["payload"].update(phone_e164=first, secondary_phone_e164=first)
+    assert a.push(another)[0]["error_code"] == "INVALID_PHONE"

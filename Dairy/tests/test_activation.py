@@ -189,10 +189,13 @@ def test_page(flow):
     )
     assert post("auth/refresh", active)["storefront_slug"] == slug
     path = "/m/" + slug
-    assert "Test Dairy" in client.get(path).text
+    assert client.get(path).location == "https://book.kallah.in" + path
+    assert client.get("/portal" + path).json["name"] == "Test Dairy"
     assert mobile not in client.get(path).text and "Trichy" not in client.get(path).text
     page = post("storefront/read", {}, token=token)
     assert page["published"] and not page["can_customize"]
+    assert page["public_url"] == "https://book.kallah.in" + path
+    assert post("storefront/read", {"book_profile": True}, token=token)["url"] == page["public_url"]
     page.update(
         tagline="<script>alert(1)</script>",
         instagram="https://instagram.com/example",
@@ -205,11 +208,8 @@ def test_page(flow):
     save(dict(page, photo="bad"), 422)
     page = save(page)
     html = client.get(path)
-    assert (
-        "<script>" not in html.text
-        and "Curd" in html.text
-        and "wa.me/919888822222" in html.text
-    )
+    assert html.status_code == 302 and html.location == "https://book.kallah.in" + path
+    assert client.get("/portal" + path).json["products"][0]["name"] == "Curd"
     assert html.headers["Cache-Control"] == "no-store"
     save(dict(page, version=1), 409)
     page = save(dict(page, published=False))
@@ -224,7 +224,7 @@ def test_page(flow):
     page = save(dict(page, published=True, slug="my-dairy"))
     assert (
         client.get(path).status_code == 404
-        and client.get("/m/my-dairy").status_code == 200
+        and client.get("/m/my-dairy").location == "https://book.kallah.in/m/my-dairy"
     )
     with transaction() as c:
         c.execute(
@@ -270,7 +270,7 @@ def test_logout_restore(flow, monkeypatch):
         client.get("/me", headers={"Authorization": "Bearer " + token}).status_code
         == 403
     )
-    assert client.get("/m/" + active["storefront_slug"]).status_code == 200
+    assert client.get("/m/" + active["storefront_slug"]).status_code == 302
     new_id = uid()
     otp = post("auth/otp/request", dict(installation_id=new_id, mobile=mobile))
     verified = post(

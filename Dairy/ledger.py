@@ -1,5 +1,7 @@
 """Caller holds the branch lock. One SQL transaction includes the receipt and change feed."""
 
+import re
+
 from .store import (
     BOOK,
     COM,
@@ -108,6 +110,20 @@ def journal(
 
 
 def create_party(c, s, actor, event, key, p):
+    # Keep phone data out of the generic change feed. A contact is not a verified identity.
+    from .activation import mac, seal
+
+    primary = p.pop("phone_e164", None)
+    secondary = p.pop("secondary_phone_e164", None)
+    for value in (primary, secondary):
+        if value is not None:
+            require(isinstance(value, str) and re.fullmatch(r"\+[0-9]{10,15}", value), "INVALID_PHONE")
+    require(not secondary or (primary and primary != secondary), "INVALID_PHONE")
+    contacts = lookup = None
+    if primary:
+        purpose = f"party:{s[0]}:{key}"
+        contacts = seal(purpose, encode(dict(primary=primary, secondary=secondary)).encode())
+        lookup = mac("party-phone:" + s[0], primary.encode())
     role = p.get("role")
     require(role in ("CUSTOMER", "SUPPLIER", "BOTH"))
     insert(
@@ -116,6 +132,8 @@ def create_party(c, s, actor, event, key, p):
         tenant_uid=s[0],
         party_uid=key,
         display_name=label(p.get("display_name")),
+        contacts_ciphertext=contacts,
+        primary_phone_lookup=lookup,
         business_name=label(p["business_name"]) if p.get("business_name") else None,
     )
     insert(
