@@ -105,7 +105,7 @@ def create_app(prefix="/dev/api/v1/Dairy"):
         require(isinstance(body, dict))
         with transaction() as c:
             user = authorize(c, request.headers.get("Authorization", ""), write=True)
-            return resolve(c, user, body.get("phone_e164"))
+            return resolve(c, user, body.get("phone_e164"), body.get("profile") is True)
 
     @app.post(prefix + "/sync/push")
     def push():

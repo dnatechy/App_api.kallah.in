@@ -26,6 +26,7 @@ from .store import (
 )
 
 HANDLERS = {
+    ("dairy_product", "create"): ledger.create_product,
     ("party", "create"): ledger.save_party,
     ("ledger_document", "post"): ledger.post,
     ("ledger_document", "reverse"): ledger.reverse,

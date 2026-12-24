@@ -32,17 +32,38 @@ ACCOUNTS = {
 }
 
 
-def product(c, s, item):
-    row = one(
-        c,
-        f"""SELECT sku,base_name FROM {CORE}branch_catalog_items b
-        JOIN {CORE}catalog_items i USING(tenant_uid,item_uid) WHERE {SCOPE}
-        AND item_uid=%s AND b.is_available=1 AND b.archived_at IS NULL
-        AND i.archived_at IS NULL AND i.unit_code='L' AND i.quantity_scale=1000""",
-        (*s, identifier(item)),
-    )
+def product(c, s, item, *, milk_only=True, definition=None):
+    """Only an explicit Dairy catalog definition may create a missing item."""
+    item = identifier(item)
+    row = one(c, f"""SELECT b.sku,i.base_name,i.unit_code,i.quantity_scale
+        FROM {CORE}branch_catalog_items b JOIN {CORE}catalog_items i USING(tenant_uid,item_uid)
+        WHERE {SCOPE} AND item_uid=%s AND b.is_available=1 AND b.archived_at IS NULL
+        AND i.archived_at IS NULL""", (*s, item))
+    if definition is not None:
+        require(isinstance(definition, dict))
+        name = label(definition.get("name"))
+        unit = label(definition.get("unit"), 24)
+        scale = number(definition.get("scale"), 1, 1000)
+        require(scale in (1, 1000) and (unit != "L" or scale == 1000), "INVALID_SCALE")
+        if not row:
+            require(not one(c, f"SELECT 1 FROM {CORE}catalog_items WHERE tenant_uid=%s AND item_uid=%s",
+                            (s[0], item)), "INACTIVE_PRODUCT", 409)
+            sku = "DAIRY_" + item
+            insert(c, CORE + "catalog_items", tenant_uid=s[0], item_uid=item,
+                   base_name=name, unit_code=unit, quantity_scale=scale)
+            insert(c, CORE + "branch_catalog_items", s, item_uid=item, sku=sku,
+                   sale_price_minor=number(definition.get("sale")),
+                   purchase_price_minor=number(definition.get("purchase")))
+            row = dict(sku=sku, base_name=name, unit_code=unit, quantity_scale=scale)
+        require((row["unit_code"], row["quantity_scale"]) == (unit, scale), "UNIT_MISMATCH", 409)
     require(row, "UNKNOWN_MILK_PRODUCT", 409)
+    if milk_only:
+        require(row["unit_code"] == "L" and row["quantity_scale"] == 1000, "UNKNOWN_MILK_PRODUCT", 409)
     return row
+
+
+def create_product(c, s, actor, event, key, p):
+    product(c, s, key, milk_only=False, definition=p)
 
 
 def party(c, s, party_id, supplier=False, *, accepted_trade=False):
@@ -175,7 +196,7 @@ def save_party(c, s, actor, event, key, p, *, base_revision=None):
     date = day(p["effective_date"]) if p.get("effective_date") else now().date()
     if p.get("product_id"):
         item = p["product_id"]
-        product(c, s, item)
+        product(c, s, item, definition=p.pop("catalog", None))
         replace_plans = not editing or p.get("plans_changed", True) or not customer or not row["is_customer"]
         if editing and replace_plans:
             # Keep previous dates and all references from existing delivery documents.
@@ -321,7 +342,12 @@ def post(c, s, actor, event, key, p, **trade):
     require(kind in ("SALE", "PURCHASE", "SKIP"))
     customer, item = p.get("party_id"), p.get("product_id")
     sale = kind != "PURCHASE"
-    party(c, s, customer, not sale, accepted_trade=bool(trade.get("trade_uid")))
+    walk = p.get("walk_in") is True
+    if walk:
+        require(customer is None and not trade and kind == "SALE" and
+                p.get("payment_mode") in ("CASH", "UPI"), "INVALID_WALK_IN")
+    else:
+        party(c, s, customer, not sale, accepted_trade=bool(trade.get("trade_uid")))
     if kind == "SKIP" and not item:
         r = one(
             c,
@@ -331,7 +357,10 @@ def post(c, s, actor, event, key, p, **trade):
         )
         require(r, "PRODUCT_REQUIRED")
         item = p["product_id"] = r["item_uid"]
-    prod = product(c, s, item)
+    prod = product(c, s, item, milk_only=kind == "SKIP" or bool(trade),
+                   definition=None if trade else p.pop("catalog", None))
+    scale, unit = prod["quantity_scale"], prod["unit_code"]
+    require(p.get("session") in ("AM", "PM"))
     if kind == "SKIP":
         slot(c, s, actor, key, p, "sale")
         return
@@ -340,10 +369,14 @@ def post(c, s, actor, event, key, p, **trade):
         require(p.get("posting_key") == f"{kind}:{s[0]}:{key}", "POSTING_KEY_MISMATCH")
     qty, rate = number(p.get("quantity_ml"), 1), number(p.get("rate_paise_per_unit"), 1)
     total = number(p.get("total_paise"), 1, 10**12)
-    require(total == (qty * rate + 500) // 1000, "INVALID_TOTAL")
+    require(total == (qty * rate + scale // 2) // scale, "INVALID_TOTAL")
+    if unit.lower() in {"pc","pcs","piece","pieces","packet","packets","pack","packs","pkt",
+                        "cup","cups","bottle","bottles","box","boxes","tin","tins","unit","units"}:
+        require(qty % scale == 0, "WHOLE_UNITS_REQUIRED")
     mode, date = p.get("payment_mode"), day(p.get("service_date"))
     require(mode in ("CREDIT", "CASH", "UPI"))
-    slot(c, s, actor, key, p, kind, qty, rate, total)
+    if not walk and unit == "L":
+        slot(c, s, actor, key, p, kind, qty, rate, total)
     document(
         c,
         s,
@@ -367,8 +400,8 @@ def post(c, s, actor, event, key, p, **trade):
         line_uid=uid(),
         item_uid=item,
         quantity_value=qty,
-        quantity_scale=1000,
-        unit_code="L",
+        quantity_scale=scale,
+        unit_code=unit,
         unit_price_minor=rate,
         total_minor=total,
         line_snapshot=encode(prod),
@@ -383,8 +416,8 @@ def post(c, s, actor, event, key, p, **trade):
         line_no=1,
         movement_kind="out" if sale else "in",
         quantity_delta=-qty if sale else qty,
-        unit_code="L",
-        quantity_scale=1000,
+        unit_code=unit,
+        quantity_scale=scale,
         occurred_at=now(),
         business_date=date,
     )
@@ -440,7 +473,7 @@ def payment(c, s, actor, event, key, p):
 
 
 def movement(c, s, actor, event, key, p):
-    product(c, s, p.get("product_id"))
+    prod = product(c, s, p.get("product_id"), milk_only=False, definition=p.pop("catalog", None))
     delta = number(p.get("delta_ml"), -(10**9))
     kind = p.get("movement_type")
     require(delta and (kind == "ADJUSTMENT" or (kind == "WASTAGE" and delta < 0)))
@@ -452,8 +485,8 @@ def movement(c, s, actor, event, key, p):
         item_uid=p["product_id"],
         movement_kind="waste" if kind == "WASTAGE" else "adjustment",
         quantity_delta=delta,
-        unit_code="L",
-        quantity_scale=1000,
+        unit_code=prod["unit_code"],
+        quantity_scale=prod["quantity_scale"],
         occurred_at=now(),
         business_date=day(p["service_date"]),
         reason=label(p.get("reason"), 255),
@@ -469,9 +502,9 @@ def reverse(c, s, actor, event, key, p):
                AND entry_uid=%s FOR UPDATE""",
         (*s, key),
     )
-    require(orig, "DOCUMENT_NOT_SYNCED", 424)
-    require(not orig["settlement_uid"] and orig["revision"] == 1, "ALREADY_FINAL", 409)
-    if orig["state"] == "skipped":
+    if orig:
+        require(not orig["settlement_uid"] and orig["revision"] == 1, "ALREADY_FINAL", 409)
+    if orig and orig["state"] == "skipped":
         # Preserve entry #1 and its expected quantity. No monetary or stock posting.
         c.execute(
             f"UPDATE {MILK}milk_entries SET state='pending',actual_ml=NULL,reason=%s,"
@@ -481,13 +514,20 @@ def reverse(c, s, actor, event, key, p):
         return
     doc = one(
         c,
-        f"""SELECT d.*,m.movement_uid,m.quantity_delta,j.journal_uid
+        f"""SELECT d.*,m.movement_uid,m.quantity_delta,m.item_uid,m.unit_code,m.quantity_scale,j.journal_uid
         FROM {COM}documents d JOIN {COM}stock_movements m USING(tenant_uid,branch_uid,document_uid)
         JOIN {BOOK}book_journals j USING(tenant_uid,branch_uid,document_uid)
         WHERE {SCOPE} AND document_uid=%s AND d.origin_app='dairy' AND d.trade_uid IS NULL""",
         (*s, key),
     )
-    require(doc and orig["state"] == "posted", "CANNOT_REVERSE", 409)
+    require(doc or orig, "DOCUMENT_NOT_SYNCED", 424)
+    require(doc and doc["document_kind"] in ("sale", "purchase"), "CANNOT_REVERSE", 409)
+    if orig:
+        require(orig["state"] == "posted", "CANNOT_REVERSE", 409)
+    else:
+        require(doc["unit_code"] != "L" or doc["party_uid"] is None, "CANNOT_REVERSE", 409)
+        require(not one(c, f"SELECT 1 FROM {COM}documents WHERE {SCOPE} AND reverses_uid=%s",
+                        (*s, key)), "ALREADY_FINAL", 409)
     void = uid()
     document(
         c,
@@ -507,11 +547,11 @@ def reverse(c, s, actor, event, key, p):
         COM + "stock_movements",
         s,
         movement_uid=uid(),
-        item_uid=orig["item_uid"],
+        item_uid=doc["item_uid"],
         movement_kind="reversal",
         quantity_delta=-doc["quantity_delta"],
-        unit_code="L",
-        quantity_scale=1000,
+        unit_code=doc["unit_code"],
+        quantity_scale=doc["quantity_scale"],
         reason=reason,
         occurred_at=now(),
         business_date=doc["business_date"],

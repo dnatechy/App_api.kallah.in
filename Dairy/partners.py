@@ -106,7 +106,7 @@ def virtual(target, key, principal, sender, request_id):
                     id=request_id, state="incoming", party=sender["party_uid"])))
 
 
-def resolve(c, user, phone):
+def resolve(c, user, phone, profile=False):
     require(isinstance(phone, str) and re.fullmatch(r"\+91[6-9][0-9]{9}", phone))
     # authorize(write=True) locks the active licence across DEV workers.
     args = (*user["scope"], user["licence_uid"], user["principal_uid"])
@@ -128,8 +128,28 @@ def resolve(c, user, phone):
         if exc.code != "CHECK_BOTH_CONTACTS":
             raise
         return {"matched": False}
-    return {"matched": member["principal_uid"] != user["principal_uid"]
-            and member["tenant_uid"] != user["scope"][0]}
+    matched = (member["principal_uid"] != user["principal_uid"]
+               and member["tenant_uid"] != user["scope"][0])
+    result = {"matched": matched}
+    if not matched or not profile:
+        return result
+    # Never infer sharing consent from registration or the member discovery flag.
+    visible = one(c, f"""SELECT b.public_profile,p.display_name,
+        JSON_EXTRACT(d.settings_json,'$.share_owner_name') AS share_owner
+        FROM {CORE}branches b JOIN {CORE}device_licences d USING(tenant_uid,branch_uid)
+        JOIN {CORE}principals p ON p.principal_uid=d.principal_uid
+        WHERE b.tenant_uid=%s AND b.branch_uid=%s AND d.principal_uid=%s
+        AND b.published_at<=UTC_TIMESTAMP(6) AND b.business_type='dairy'
+        AND d.app_code='dairy' AND d.active_flag=1 AND d.starts_at<=UTC_TIMESTAMP(6)
+        AND d.expires_at>UTC_TIMESTAMP(6) AND d.plan_code IN ('monthly','dev_trial')""",
+        (member["tenant_uid"], member["branch_uid"], member["principal_uid"]))
+    if visible:
+        shop = json.loads(visible["public_profile"] or "{}")
+        if shop.get("name"):
+            result.update(business_name=shop["name"], area=shop.get("area", ""))
+            if str(visible["share_owner"]) == "1":
+                result["owner_name"] = visible["display_name"]
+    return result
 
 
 def available(c, row, peer):

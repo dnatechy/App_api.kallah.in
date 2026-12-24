@@ -179,7 +179,8 @@ def owner(save=False):
             scope = u["scope"]
             row = one(
                 c,
-                f"""SELECT b.public_slug,b.public_profile,b.published_at,d.plan_code
+                f"""SELECT b.public_slug,b.public_profile,b.published_at,d.plan_code,
+                JSON_EXTRACT(d.settings_json,'$.share_owner_name') AS share_owner
               FROM {CORE}branches b JOIN {CORE}device_licences d USING(tenant_uid,branch_uid)
               WHERE b.tenant_uid=%s AND b.branch_uid=%s AND d.licence_uid=%s AND d.active_flag=1
               AND d.app_code='dairy' AND b.business_type='dairy' FOR UPDATE""",
@@ -194,6 +195,7 @@ def owner(save=False):
                       FROM {CORE}branches WHERE {SCOPE}""",
                     (row["plan_code"], *scope),
                 )
+            share = str(row.get("share_owner")) == "1"
             p = json.loads(row["public_profile"] or "{}")
             slug = row["public_slug"]
             published = row["published_at"] is not None
@@ -211,6 +213,13 @@ def owner(save=False):
                     slug = requested
                 published = b.get("published")
                 require(type(published) is bool)
+                if "share_owner_name" in b:
+                    share = b["share_owner_name"]
+                    require(type(share) is bool)
+                    c.execute(f"""UPDATE {CORE}device_licences SET settings_json=JSON_SET(
+                        COALESCE(settings_json, JSON_OBJECT()), '$.share_owner_name', %s)
+                        WHERE {SCOPE} AND licence_uid=%s AND app_code='dairy'""",
+                        (int(share), *scope, u["licence_uid"]))
                 p = details(b)
                 p["version"] = version + 1
                 c.execute(
@@ -219,7 +228,7 @@ def owner(save=False):
                     (slug, encode(p), published, *scope),
                 )
             return dict(
-                p, slug=slug, published=published, can_customize=paid,
+                p, share_owner_name=share, slug=slug, published=published, can_customize=paid,
                 public_url=BOOK + slug,
                 # Old clients check their original URL byte-for-byte before opening the editor.
                 url=(BOOK if b.get("book_profile") is True else LEGACY) + slug,

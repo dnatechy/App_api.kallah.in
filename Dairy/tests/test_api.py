@@ -704,3 +704,93 @@ def test_concurrent_requests_leave_only_one_invite():
     assert len(events) == 1
     assert "sender_phone" not in events[0]["data"]
     assert "sealed_sender" not in events[0]["data"]
+
+
+@dbtest
+def test_opted_profile_fetch_and_unpublish():
+    a, b = Phone(), Phone()
+    owner_phone(a, "9000008601")
+    owner_phone(b, "9000008602")
+    client = b.app.test_client()
+
+    def lookup():
+        return client.post(URL + "/members/resolve", headers=a.headers,
+                           json=dict(phone_e164="+919000008602", profile=True)).json
+
+    assert lookup() == {"matched": True}
+    shop = client.post(URL + "/storefront/read", headers=b.headers, json={}).json
+    assert lookup() == dict(matched=True, business_name="பால் கடை", area="")
+    for published, share in [(True, True), (True, False), (False, True)]:
+        shop.update(published=published, share_owner_name=share, name="Ravi Dairy", area="Trichy")
+        response = client.post(URL + "/storefront/save", headers=b.headers, json=shop)
+        assert response.status_code == 200, response.text
+        shop = response.json
+        expected = {"matched": True}
+        if published:
+            expected.update(business_name="Ravi Dairy", area="Trichy")
+            if share:
+                expected["owner_name"] = "பால் கடை"
+        assert lookup() == expected
+
+
+@dbtest
+@pytest.mark.parametrize("unit,scale,qty,total,walk", [
+    ("pack", 1, 2, 3000, False), ("kg", 1000, 250, 375, False),
+    ("L", 1000, 500, 750, True), ("cup", 1, 1, 1500, True)])
+def test_dairy_counter_and_catalog(unit, scale, qty, total, walk):
+    a = Phone()
+    if not walk:
+        assert a.push(a.customer())[0]["status"] == "applied"
+    item = uid()
+    definition = dict(unit=unit, scale=scale, name="Dairy item", sale=1500, purchase=1000)
+    bill = a.bill()
+    key, p = bill["entity_id"], bill["payload"]
+    p.update(product_id=item, catalog=definition, quantity_ml=qty,
+             rate_paise_per_unit=1500, total_paise=total)
+    if walk:
+        del p["party_id"]
+        p["walk_in"] = True
+        assert a.push(bill)[0]["error_code"] == "INVALID_WALK_IN"
+        p["payment_mode"] = "UPI"
+    else:
+        assert a.push(op("dairy_product", "create", item, **definition))[0]["status"] == "applied"
+    res = a.push(bill)[0]
+    assert res["status"] == "applied", res
+    assert a.push(bill)[0]["status"] == "duplicate"
+    with transaction() as c:
+        row = one(c, f"SELECT party_uid,total_minor FROM {COM}documents WHERE tenant_uid=%s AND document_uid=%s",
+                  (a.tenant, key))
+        assert row == dict(party_uid=None if walk else a.party, total_minor=total)
+        assert not one(c, f"SELECT 1 FROM {MILK}milk_entries WHERE tenant_uid=%s AND entry_uid=%s", (a.tenant, key))
+    undo = op("ledger_document", "reverse", key, document_id=key, reason="test")
+    assert a.push(undo)[0]["status"] == "applied"
+    assert a.push(dict(undo, op_id=uid()))[0]["error_code"] == "ALREADY_FINAL"
+    with transaction() as c:
+        row = one(c, f"""SELECT COUNT(*) n,SUM(quantity_delta) balance FROM {COM}stock_movements
+                  WHERE tenant_uid=%s AND item_uid=%s AND unit_code=%s AND quantity_scale=%s""",
+                  (a.tenant, item, unit, scale))
+        assert row["n"] == 2 and row["balance"] == 0
+
+
+@dbtest
+def test_scale_spoof_and_nonmilk_plan_rollback():
+    a = Phone()
+    assert a.push(a.customer())[0]["status"] == "applied"
+    bad = a.bill()
+    bad["payload"]["catalog"] = dict(name="Milk", unit="pack", scale=1)
+    assert a.push(bad)[0]["error_code"] == "UNIT_MISMATCH"
+    item = uid()
+    sku = dict(unit="pack", scale=1, name="Paneer", sale=1200, purchase=800)
+    assert a.push(op("dairy_product", "create", item, **sku))[0]["status"] == "applied"
+    bad = a.customer()
+    bad["entity_id"] = uid()
+    bad["payload"].update(product_id=item)
+    assert a.push(bad)[0]["error_code"] == "UNKNOWN_MILK_PRODUCT"
+    stock = op("stock_movement", "post", uid(), product_id=item, delta_ml=3,
+               movement_type="ADJUSTMENT", service_date=TODAY, reason="three packets")
+    buy = a.bill("PURCHASE")
+    buy["payload"].update(product_id=item, quantity_ml=2, total_paise=1600, rate_paise_per_unit=800)
+    assert [r["status"] for r in a.push(stock, buy)] == ["applied", "applied"]
+    with transaction() as c:
+        assert one(c, f"SELECT SUM(quantity_delta) n FROM {COM}stock_movements WHERE tenant_uid=%s AND item_uid=%s",
+                   (a.tenant, item))["n"] == 5

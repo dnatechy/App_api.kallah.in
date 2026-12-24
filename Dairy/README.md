@@ -196,3 +196,26 @@ Upgrade both clients. Test discovery, decline, withdrawal and acceptance with a 
 pair of owners. Older clients ignore inbox-only requests. The isolated MariaDB
 tests cover existing links, concurrent sends, repeated decisions and a subsequent
 trade. Hosted device acceptance is separate.
+
+## DEV • Profile Fetch, catalogue quantities and walk-in sales
+
+Deploy Dairy/{__init__,partners,storefront,sync,ledger}.py together from V05.
+Keep the DEV mount, environment and shared gateway unchanged. No DDL or backfill.
+The original member check still returns only matched. An explicit profile=true
+lookup can also return the published shop name and area. The private owner name
+requires a separate, default-off licence preference in Shop page. The profile
+requires current membership, opt-in and publication. No private location or
+secondary number is returned. A lookup never initiates a relationship.
+
+App_Dairy creates dairy_product/create operations for custom stock. A first
+posting can carry catalog metadata for an existing local-only item. Existing
+catalogue units and scales are authoritative. The legacy quantity_ml and
+delta_ml fields hold integer base units at the item's scale. Only litre plans,
+milk skips and litre Community trades can touch milk scheduling. Non-milk
+documents and paid anonymous sales post to Commerce, inventory and Book.
+A walk-in sends walk_in=true with no party_id and must use CASH or UPI.
+Its sale or reversal never creates a route stop or party. Use the same op_id
+for retries. Review previous conflicts separately before any resubmission.
+
+Checked using 25 isolated pytest cases on disposable MariaDB 10.11 and all
+five v1.0.2 schemas. Hosted smoke tests and device acceptance are separate.
