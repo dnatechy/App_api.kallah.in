@@ -1,5 +1,6 @@
 """Caller holds the branch lock. One SQL transaction includes the receipt and change feed."""
 
+import json
 import re
 
 from .store import (
@@ -44,16 +45,20 @@ def product(c, s, item):
     return row
 
 
-def party(c, s, party_id, supplier=False):
+def party(c, s, party_id, supplier=False, *, accepted_trade=False):
     r = one(
         c,
-        f"""SELECT is_customer,is_supplier FROM {CORE}branch_parties
+        f"""SELECT is_customer,is_supplier,is_partner,link_state FROM {CORE}branch_parties
         JOIN {CORE}parties USING(tenant_uid,party_uid) WHERE {SCOPE} AND party_uid=%s
         AND revoked_at IS NULL AND archived_at IS NULL""",
         (*s, identifier(party_id)),
     )
     require(r, "PARTY_NOT_SYNCED", 424)
-    require(r["is_supplier" if supplier else "is_customer"], "PARTY_ROLE_MISMATCH")
+    # Only the internal two-sided acceptance path passes this flag.
+    if accepted_trade:
+        require(r["is_partner"] and r["link_state"] == "active", "ACTIVE_PARTNER_REQUIRED")
+    else:
+        require(r["is_supplier" if supplier else "is_customer"], "PARTY_ROLE_MISMATCH")
 
 
 def journal(
@@ -109,7 +114,7 @@ def journal(
         )
 
 
-def create_party(c, s, actor, event, key, p):
+def save_party(c, s, actor, event, key, p, *, base_revision=None):
     # Keep phone data out of the generic change feed. A contact is not a verified identity.
     from .activation import mac, seal
 
@@ -126,30 +131,61 @@ def create_party(c, s, actor, event, key, p):
         lookup = mac("party-phone:" + s[0], primary.encode())
     role = p.get("role")
     require(role in ("CUSTOMER", "SUPPLIER", "BOTH"))
-    insert(
-        c,
-        CORE + "parties",
-        tenant_uid=s[0],
-        party_uid=key,
-        display_name=label(p.get("display_name")),
-        contacts_ciphertext=contacts,
-        primary_phone_lookup=lookup,
-        business_name=label(p["business_name"]) if p.get("business_name") else None,
-    )
-    insert(
-        c,
-        CORE + "branch_parties",
-        s,
-        party_uid=key,
-        is_customer=role != "SUPPLIER",
-        is_supplier=role != "CUSTOMER",
-        stop_no=number(p.get("route_order", 0)),
-    )
+    name = label(p.get("display_name"))
+    business = label(p["business_name"]) if p.get("business_name") else None
+    address = p.pop("address_text", None)
+    address = encode({"text": label(address, 1000)}) if address else None
+    order = number(p.get("route_order", 0))
+    aliases = p.pop("aliases", [])
+    require(isinstance(aliases, list) and len(aliases) <= 50)
+    terms = {"dairy_route": label(p.get("route_name", "Morning Route")),
+             "dairy_aliases": [label(alias) for alias in aliases]}
+    customer, supplier = role != "SUPPLIER", role != "CUSTOMER"
+    editing = base_revision is not None
+    if editing:
+        row = one(c, f"""SELECT bp.revision, bp.is_customer, bp.is_supplier, bp.terms_json
+            FROM {CORE}branch_parties bp JOIN {CORE}parties cp USING(tenant_uid,party_uid)
+            WHERE {SCOPE} AND party_uid=%s AND bp.revoked_at IS NULL AND cp.archived_at IS NULL
+            FOR UPDATE""", (*s, key))
+        require(row, "PARTY_NOT_SYNCED", 424)
+        require(row["revision"] >= base_revision, "PRIOR_UPDATE_PENDING", 424)
+        require(row["revision"] == base_revision, "STALE_VERSION", 409)
+        require(not p.get("opening_receivable_paise") and not p.get("opening_payable_paise"),
+                "OPENING_ALREADY_POSTED")
+        c.execute(f"""UPDATE {CORE}parties SET display_name=%s, business_name=%s, address_json=%s,
+            contacts_ciphertext=%s, primary_phone_lookup=%s, revision=revision+1, updated_at=UTC_TIMESTAMP(6)
+            WHERE tenant_uid=%s AND party_uid=%s""",
+            (name, business, address, contacts, lookup, s[0], key))
+        merged = json.loads(row["terms_json"] or "{}")
+        merged.update(terms)
+        c.execute(f"""UPDATE {CORE}branch_parties SET is_customer=%s, is_supplier=%s, stop_no=%s,
+            terms_json=%s, revision=revision+1 WHERE {SCOPE} AND party_uid=%s""",
+            (customer, supplier, order, encode(merged), *s, key))
+    else:
+        insert(c, CORE + "parties", tenant_uid=s[0], party_uid=key, display_name=name,
+               contacts_ciphertext=contacts, primary_phone_lookup=lookup,
+               business_name=business, address_json=address)
+        insert(c, CORE + "branch_parties", s, party_uid=key, is_customer=customer,
+               is_supplier=supplier, stop_no=order, terms_json=encode(terms))
+    if not customer:
+        p["am_plan_ml"] = p["pm_plan_ml"] = 0
+        p.pop("sale_rate_paise", None)
+    if not supplier:
+        p.pop("purchase_rate_paise", None)
     date = day(p["effective_date"]) if p.get("effective_date") else now().date()
     if p.get("product_id"):
         item = p["product_id"]
         product(c, s, item)
-        for session in ("AM", "PM"):
+        replace_plans = not editing or p.get("plans_changed", True) or not customer or not row["is_customer"]
+        if editing and replace_plans:
+            # Keep previous dates and all references from existing delivery documents.
+            c.execute(f"""UPDATE {MILK}delivery_plans SET
+                end_on=IF(start_on<%s, DATE_SUB(%s, INTERVAL 1 DAY), end_on),
+                archived_at=IF(start_on=%s, UTC_TIMESTAMP(6), archived_at), revision=revision+1
+                WHERE {SCOPE} AND party_uid=%s AND item_uid=%s AND direction='sale'
+                AND rule_kind='weekly' AND start_on<=%s AND (end_on IS NULL OR end_on>=%s)
+                AND archived_at IS NULL""", (date, date, date, *s, key, item, date, date))
+        for session in (("AM", "PM") if replace_plans else ()):
             qty = number(p.get(session.lower() + "_plan_ml", 0))
             if qty:
                 insert(
@@ -168,6 +204,20 @@ def create_party(c, s, actor, event, key, p):
         for direction in ("sale", "purchase"):
             rate = p.get(direction + "_rate_paise")
             if rate is not None and number(rate):
+                if editing:
+                    old = one(c, f"""SELECT rate_uid, unit_price_minor, DATE(effective_at) AS started
+                        FROM {MILK}milk_rate_cards WHERE {SCOPE} AND party_uid=%s AND item_uid=%s
+                        AND direction=%s AND effective_at<=%s AND (ends_at IS NULL OR ends_at>%s)
+                        ORDER BY effective_at DESC LIMIT 1 FOR UPDATE""", (*s, key, item, direction, date, date))
+                    if old:
+                        if old["unit_price_minor"] == rate:
+                            continue
+                        if old["started"] == date:
+                            c.execute(f"""UPDATE {MILK}milk_rate_cards SET unit_price_minor=%s, revision=revision+1
+                                WHERE {SCOPE} AND rate_uid=%s""", (rate, *s, old["rate_uid"]))
+                            continue
+                        c.execute(f"""UPDATE {MILK}milk_rate_cards SET ends_at=%s, revision=revision+1
+                            WHERE {SCOPE} AND rate_uid=%s""", (date, *s, old["rate_uid"]))
                 insert(
                     c,
                     MILK + "milk_rate_cards",
@@ -271,7 +321,7 @@ def post(c, s, actor, event, key, p, **trade):
     require(kind in ("SALE", "PURCHASE", "SKIP"))
     customer, item = p.get("party_id"), p.get("product_id")
     sale = kind != "PURCHASE"
-    party(c, s, customer, not sale)
+    party(c, s, customer, not sale, accepted_trade=bool(trade.get("trade_uid")))
     if kind == "SKIP" and not item:
         r = one(
             c,

@@ -296,6 +296,10 @@ def test_two_sided_trade():
     with transaction() as c:
         link(c, a.device, b.device)
     assert a.get("/sync/pull").json["changes"][0]["data"]["tenant_id"] == b.tenant
+    linked = a.get("/sync/pull").json["changes"][0]["entity_id"]
+    edit = op("party", "update", linked, role="SUPPLIER", display_name="Linked partner", product_id=a.item)
+    assert a.push(edit)[0]["status"] == "applied"
+    # Local supplier-only sales stay disabled. Community acceptance remains two-sided.
     assert a.push(proposal)[0]["status"] == "applied"
     assert len(b.get("/trades/inbox").json["trades"]) == 1
     assert (
@@ -454,3 +458,38 @@ def test_two_party_phones_are_private_and_replay_safe():
     another["entity_id"] = uid()
     another["payload"].update(phone_e164=first, secondary_phone_e164=first)
     assert a.push(another)[0]["error_code"] == "INVALID_PHONE"
+
+
+@dbtest
+def test_supplier_only_and_party_edits_do_not_repost_balances():
+    a = Phone()
+    original = a.customer()
+    original["payload"].update(role="SUPPLIER", opening_receivable_paise=0,
+                               opening_payable_paise=4000, sale_rate_paise=7200, purchase_rate_paise=5500)
+    assert a.push(original)[0]["status"] == "applied"
+    with transaction() as c:
+        for table in ("delivery_plans", "milk_rate_cards"):
+            assert not one(c, f"SELECT 1 FROM {MILK}{table} WHERE {SCOPE} AND party_uid=%s AND direction='sale'",
+                           (*a.scope, a.party))
+    assert a.push(a.bill("PURCHASE"))[0]["status"] == "applied"
+    assert a.push(a.bill())[0]["error_code"] == "PARTY_ROLE_MISMATCH"
+    body = dict(display_name="Revised", role="BOTH", product_id=a.item, effective_date=TODAY,
+                phone_e164="+919123456789", address_text="Sample", route_name="West",
+                aliases=["Ravi"], sale_rate_paise=7300, purchase_rate_paise=5700, am_plan_ml=500)
+    update = op("party", "update", a.party, **body)
+    assert a.push(update)[0]["version"] == 2
+    assert a.push(update)[0]["status"] == "duplicate"
+    assert a.push(dict(update, op_id=uid()))[0]["error_code"] == "STALE_VERSION"
+    assert a.push(op("party", "update", a.party, version=2, opening_payable_paise=100,
+                     **body))[0]["error_code"] == "OPENING_ALREADY_POSTED"
+    assert a.push(a.bill())[0]["status"] == "applied"
+    body.update(role="CUSTOMER", am_plan_ml=750)
+    assert a.push(op("party", "update", a.party, version=2, **body))[0]["version"] == 3
+    with transaction() as c:
+        c.execute(f"SELECT expected_ml FROM {MILK}delivery_plans WHERE {SCOPE} AND party_uid=%s AND archived_at IS NULL",
+                  (*a.scope, a.party))
+        assert [r["expected_ml"] for r in c.fetchall()] == [750]
+        row = one(c, f"SELECT * FROM {CORE}branch_parties WHERE {SCOPE} AND party_uid=%s", (*a.scope, a.party))
+        assert row["is_customer"] and not row["is_supplier"]
+        assert json.loads(row["terms_json"])["dairy_aliases"] == ["Ravi"]
+    assert a.push(a.bill("PURCHASE"))[0]["error_code"] == "PARTY_ROLE_MISMATCH"

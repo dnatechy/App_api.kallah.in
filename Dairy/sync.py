@@ -26,7 +26,7 @@ from .store import (
 )
 
 HANDLERS = {
-    ("party", "create"): ledger.create_party,
+    ("party", "create"): ledger.save_party,
     ("ledger_document", "post"): ledger.post,
     ("ledger_document", "reverse"): ledger.reverse,
     ("payment", "post"): ledger.payment,
@@ -136,6 +136,11 @@ def execute(c, user, op):
     event = uid()
     if name == "community_trade":
         version, changes = trades.apply(c, user, op, event)
+    elif (name, action) == ("party", "update"):
+        base = number(op["base_version"], 1)
+        data = op["payload"].copy()
+        ledger.save_party(c, s, user["principal_uid"], event, key, data, base_revision=base)
+        version, changes = base + 1, [(s, event, data)]
     else:
         handler = HANDLERS.get((name, action))
         require(handler, "UNSUPPORTED_OPERATION")

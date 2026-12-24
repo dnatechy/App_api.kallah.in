@@ -162,3 +162,16 @@ provision, tests/test_activation and this guide. Existing pre-upgrade access
 tokens remain valid until expiry or logout. Eleven local tests passed with
 disposable MariaDB and substituted OTP and object storage. An end-to-end
 two-device acceptance test still requires the real owner and DEV Admin.
+
+## Party edits and delivery eligibility
+
+The existing sync push accepts party/update as a complete replacement of the editable
+profile, scoped to the signed-in tenant and branch. Use the branch party revision as
+base_version. Each edit advances it once. Replaying the same operation ID is safe.
+Opening journals are create-only. Contacts remain sealed and separate from identity.
+Customer and BOTH roles can have a sale plan. Supplier-only inputs never create sale
+plans, including on older clients. Only an accepted linked Community trade can use
+the opposite trading direction. No SQL schema change is required.
+
+Deploy Dairy/ledger.py and Dairy/sync.py together in DEV before distributing the
+Android editor. The test suite uses an isolated database, never hosted user data.
