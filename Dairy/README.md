@@ -71,9 +71,13 @@ P="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
 "$P" -m Dairy.operator fetch
 ```
 
-Backups are opt-in under More → Sync & backup. The worker checks for requests on
-its next connected sync and saves a daily copy when enabled. The user can also tap
-Back up now. Automatic copies are capped at 512 MiB. A consistent SQLCipher snapshot
+Regular sync sends individual records only. There is no daily database upload.
+For authorised support, request one recovery snapshot using the command above.
+A request expires after 24 hours. Only a matching request for an active Dairy
+licence can get an upload URL. The next connected worker on an updated device
+can supply one encrypted copy up to 512 MiB. Completion consumes the request.
+Fetch retrieves the most recently completed copy. Existing copies are preserved.
+A consistent SQLCipher snapshot
 uses TRUNCATE journaling and a short writer lock while copying, never during upload.
 A signed PUT goes to kallah-dev under dairy/private/. The server checks size and ETag
 before storing the completed pointer. Fetch downloads the latest completed encrypted

@@ -5,10 +5,11 @@ import base64
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
 
-from .activation import unseal, find_phone
+from .activation import unseal, find_phone, open_request
 from .store import CORE, load_hosted_config, one, transaction, require, uid, identifier
 
 
@@ -59,12 +60,16 @@ def main():
             )
             return
         if args.action == "request":
-            meta["requested"] = True
+            if open_request(meta):
+                print("A recovery request is already pending")
+                return
+            meta.pop("requested", None)
+            meta["recovery_request"] = {"id": uid(), "until": int(time.time()) + 86400}
             c.execute(
                 f"UPDATE {CORE}device_licences SET checkpoints_json=%s WHERE licence_uid=%s AND active_flag=1",
                 (json.dumps(meta), licence),
             )
-            print("Requested on next authorised sync")
+            print("One recovery copy requested. Expires in 24 hours.")
             return
         if args.action == "paid":
             require(

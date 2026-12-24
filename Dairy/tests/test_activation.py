@@ -142,12 +142,30 @@ def test_cloud(flow, monkeypatch):
     monkeypatch.setattr(backup, "client", lambda: r2)
     token = active["access_token"]
     req = dict(bytes=8192, md5=base64.b64encode(bytes(16)).decode())
+    assert active["recovery_request"] == ""
+    post("backup/upload", req, 409, token)
+    r2.generate_presigned_url.assert_not_called()
+    rid = uid()
+    def pending(until):
+        with transaction() as c:
+            c.execute(
+                f"UPDATE {CORE}device_licences SET checkpoints_json=%s WHERE licence_uid=%s",
+                (json.dumps({"recovery_request": {"id": rid, "until": until}}), active["licence_id"]),
+            )
+    pending(1)
+    post("backup/upload", dict(req, request_id=rid), 409, token)
+    pending(int(backup.time.time()) + 86400)
+    post("backup/upload", dict(req, request_id=uid()), 409, token)
+    assert post("auth/refresh", active)["recovery_request"] == rid
+    req["request_id"] = rid
     p = post("backup/upload", req, token=token)
     r2.head_object.return_value = dict(ContentLength=123, ETag="0" * 32)
     post("backup/complete", p, 409, token)
     r2.head_object.return_value["ContentLength"] = 8192
     assert post("backup/complete", p, token=token)["saved"]
     post("backup/complete", p, 409, token)
+    post("backup/upload", req, 409, token)
+    assert post("auth/refresh", active)["recovery_request"] == ""
     assert r2.generate_presigned_url.call_args.kwargs["Params"]["Key"].startswith(
         "dairy/private/" + active["tenant_id"] + "/"
     )

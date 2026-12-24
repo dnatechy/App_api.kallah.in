@@ -216,6 +216,13 @@ def find_licence(c, member):
     )
 
 
+def open_request(meta):
+    pending = meta.get("recovery_request") or {}
+    if pending.get("until", 0) <= time.time():
+        return ""
+    return pending.get("id", "")
+
+
 def response(c, lic):
     device = lic["installation_uid"]
 
@@ -234,9 +241,7 @@ def response(c, lic):
         server_ms=epoch(stamp),
         expires_ms=epoch(lic["expires_at"]),
         plan=lic["plan_code"],
-        backup_requested=json.loads(lic["checkpoints_json"] or "{}").get(
-            "requested", False
-        ),
+        recovery_request=open_request(json.loads(lic["checkpoints_json"] or "{}")),
     )
 
 

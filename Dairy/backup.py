@@ -5,8 +5,8 @@ import json
 import os
 import time
 from flask import request
-from .activation import body, ticket, unpack
-from .store import CORE, Problem, authorize, number, require, transaction, uid
+from .activation import body, ticket, unpack, open_request
+from .store import CORE, Problem, authorize, number, require, transaction
 
 BUCKET = "kallah-dev"
 MAX_BYTES = 512 * 1024 * 1024
@@ -33,6 +33,16 @@ def auth(c):
     return authorize(c, request.headers.get("Authorization", ""), write=True)
 
 
+def requested(c, licence, request_id):
+    c.execute(
+        f"SELECT checkpoints_json FROM {CORE}device_licences WHERE licence_uid=%s AND active_flag=1 FOR UPDATE",
+        (licence,),
+    )
+    meta = json.loads(c.fetchone()["checkpoints_json"] or "{}")
+    require(request_id and request_id == open_request(meta), "NO_RECOVERY_REQUEST", 409)
+    return meta
+
+
 def prepare():
     b = body()
     size = number(b.get("bytes"), 4096, MAX_BYTES)
@@ -43,8 +53,10 @@ def prepare():
         raise Problem("INVALID_CHECKSUM") from None
     with transaction() as c:
         u = auth(c)
-        key = object_name(u, uid())
         lic = u["licence_uid"]
+        request_id = b.get("request_id")
+        requested(c, lic, request_id)
+        key = object_name(u, request_id)
     args = dict(
         Bucket=BUCKET,
         Key=key,
@@ -54,7 +66,8 @@ def prepare():
     )
     url = client().generate_presigned_url("put_object", Params=args, ExpiresIn=900)
     return dict(
-        upload=url, receipt=ticket("backup", lic=lic, key=key, size=size, md5=digest)
+        upload=url,
+        receipt=ticket("backup", lic=lic, key=key, size=size, md5=digest, rid=request_id),
     )
 
 
@@ -63,6 +76,7 @@ def finish():
     with transaction() as c:
         u = auth(c)
         require(receipt["lic"] == u["licence_uid"], "DEVICE_MISMATCH", 403)
+        requested(c, receipt["lic"], receipt.get("rid"))
     stat = client().head_object(Bucket=BUCKET, Key=receipt["key"])
     expected = base64.b64decode(receipt["md5"]).hex()
     require(
@@ -74,17 +88,9 @@ def finish():
     with transaction() as c:
         u = auth(c)
         require(receipt["lic"] == u["licence_uid"], "DEVICE_MISMATCH", 403)
-        c.execute(
-            f"SELECT checkpoints_json FROM {CORE}device_licences WHERE licence_uid=%s AND active_flag=1 FOR UPDATE",
-            (receipt["lic"],),
-        )
-        meta = json.loads(c.fetchone()["checkpoints_json"] or "{}")
-        require(
-            meta.get("backup", {}).get("issued", 0) < receipt["issued"],
-            "STALE_BACKUP",
-            409,
-        )
-        meta.update(backup=receipt, requested=False, completed=int(time.time()))
+        meta = requested(c, receipt["lic"], receipt.get("rid"))
+        meta.pop("recovery_request")
+        meta.update(backup=receipt, completed=int(time.time()))
         c.execute(
             f"UPDATE {CORE}device_licences SET checkpoints_json=%s WHERE licence_uid=%s AND active_flag=1",
             (json.dumps(meta), receipt["lic"]),
