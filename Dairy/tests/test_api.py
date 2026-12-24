@@ -493,3 +493,104 @@ def test_supplier_only_and_party_edits_do_not_repost_balances():
         assert row["is_customer"] and not row["is_supplier"]
         assert json.loads(row["terms_json"])["dairy_aliases"] == ["Ravi"]
     assert a.push(a.bill("PURCHASE"))[0]["error_code"] == "PARTY_ROLE_MISMATCH"
+
+
+def owner_phone(device, mobile, slot=1):
+    from Dairy.activation import lookup, seal
+    from Dairy.store import insert
+    member = device.get("/me").json["member_id"]
+    with transaction() as c:
+        c.execute(f"UPDATE {CORE}principals SET community_opt_in=1 WHERE principal_uid=%s", (member,))
+        insert(c, CORE + "verified_phones", phone_uid=uid(), principal_uid=member, slot_no=slot,
+               phone_lookup=lookup(mobile), phone_ciphertext=seal(f"phone:{member}:{slot}", mobile.encode()),
+               verified_at=now())
+
+
+def save_contact(device, mobile, role):
+    key = uid()
+    entry = op("party", "create", key, role=role, display_name="Manual contact", phone_e164="+91" + mobile)
+    assert device.push(entry)[0]["status"] == "applied"
+    return key
+
+
+@dbtest
+def test_three_existing_accounts_consent_and_post_only_once():
+    a, b, c = Phone(), Phone(), Phone()
+    nums = ("9000001101", "9000001102", "9000001103")
+    for device, phone in zip((a, b, c), nums):
+        owner_phone(device, phone)
+    for sender, recipient, third, mine, theirs, qty in (
+        (a, b, c, nums[0], nums[1], 1000), (b, c, a, nums[1], nums[2], 500),
+        (c, a, b, nums[2], nums[0], 750)
+    ):
+        left = save_contact(sender, theirs, "CUSTOMER")
+        right = save_contact(recipient, mine, "SUPPLIER")
+        before = third.get("/sync/pull").json["changes"]
+        ask = op("partner_request", "request", left)
+        assert sender.push(ask)[0]["status"] == "applied"
+        assert sender.push(ask)[0]["status"] == "duplicate"
+        event = recipient.get("/notifications").json["notifications"][0]
+        assert event["entity_id"] == right and event["data"]["state"] == "incoming"
+        assert mine not in str(event) and theirs not in str(event)
+        assert sender.push(op("partner_request", "accept", left, request_id=ask["op_id"]))[0]["status"] == "rejected"
+        trade = uid()
+        proposal = op("community_trade", "propose", trade, seller_tenant_id=sender.tenant,
+                      buyer_tenant_id=recipient.tenant, product_id=sender.item, quantity_ml=qty,
+                      rate_paise_per_litre=7200, service_date=TODAY, session="AM")
+        assert sender.push(proposal)[0]["status"] == "rejected"
+        accept = op("partner_request", "accept", right, request_id=ask["op_id"])
+        assert recipient.push(accept)[0]["status"] == "applied"
+        assert recipient.push(accept)[0]["status"] == "duplicate"
+        for device, key, peer in ((sender, left, recipient), (recipient, right, sender)):
+            event = device.get("/sync/pull").json["changes"][-1]
+            assert event["entity_type"] == "partner_link" and event["entity_id"] == key
+            assert event["data"]["tenant_id"] == peer.tenant
+        assert sender.push(proposal)[0]["status"] == "applied"
+        assert recipient.get("/trades/inbox").json["trades"][0]["trade_uid"] == trade
+        assert third.get("/trades/inbox").json["trades"] == []
+        assert third.push(op("community_trade", "accept", trade))[0]["status"] != "applied"
+        decision = op("community_trade", "accept", trade)
+        assert recipient.push(decision)[0]["status"] == "applied"
+        assert recipient.push(decision)[0]["status"] == "duplicate"
+        for device, key in ((sender, left), (recipient, right)):
+            data = device.get("/sync/pull").json["changes"][-1]["data"]
+            assert data["party_id"] == key and data["total_paise"] == qty * 7200 // 1000
+            with transaction() as cur:
+                assert one(cur, f"SELECT COUNT(*) n FROM {COM}documents WHERE {SCOPE} AND party_uid=%s",
+                           (*device.scope, key))["n"] == 1
+        assert third.get("/sync/pull").json["changes"] == before
+    for device, expected in ((a, -250), (b, 500), (c, -250)):
+        with transaction() as cur:
+            assert one(cur, f"SELECT COUNT(*) n FROM {CORE}branch_parties WHERE {SCOPE}",
+                       device.scope)["n"] == 2
+            assert one(cur, f"SELECT SUM(quantity_delta) q FROM {COM}stock_movements WHERE {SCOPE}",
+                       device.scope)["q"] == expected
+
+
+@dbtest
+def test_partner_consent_requires_current_unique_pair_and_live_request():
+    a, b = Phone(), Phone()
+    owner_phone(a, "9000001201")
+    owner_phone(b, "9000001202")
+    owner_phone(b, "9000001203", 2)
+    left = save_contact(a, "9000001203", "BOTH")
+    def ask():
+        return op("partner_request", "request", left)
+    assert a.push(ask())[0]["error_code"] == "CHECK_BOTH_CONTACTS"
+    right = save_contact(b, "9000001201", "CUSTOMER")
+    first = ask()
+    assert a.push(first)[0]["status"] == "applied"
+    assert b.push(op("partner_request", "decline", right, request_id=first["op_id"]))[0]["status"] == "applied"
+    second = ask()
+    assert a.push(second)[0]["status"] == "applied"
+    assert b.push(op("partner_request", "accept", right, request_id=first["op_id"]))[0]["error_code"] == "STALE_LINK"
+    assert a.push(op("partner_request", "withdraw", left, request_id=second["op_id"]))[0]["status"] == "applied"
+    third = ask()
+    assert a.push(third)[0]["status"] == "applied"
+    edit = op("party", "update", right, role="CUSTOMER", display_name="Edited", phone_e164="+919000001299")
+    assert b.push(edit)[0]["status"] == "applied"
+    assert b.push(op("partner_request", "accept", right, 2, request_id=third["op_id"]))[0]["status"] == "rejected"
+    assert a.push(op("partner_request", "withdraw", left, request_id=third["op_id"]))[0]["status"] == "applied"
+    save_contact(b, "9000001201", "BOTH")
+    save_contact(b, "9000001201", "CUSTOMER")
+    assert a.push(ask())[0]["error_code"] == "CHECK_BOTH_CONTACTS"

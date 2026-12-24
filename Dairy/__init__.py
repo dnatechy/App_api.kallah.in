@@ -133,7 +133,8 @@ def create_app(prefix="/dev/api/v1/Dairy"):
             if path == "/notifications":
                 c.execute(
                     f"""SELECT event_payload FROM {CORE}change_events WHERE {SCOPE}
-                    AND stream_code='dairy' AND event_type LIKE 'community_trade.%%'
+                    AND stream_code='dairy' AND (event_type LIKE 'community_trade.%%'
+                    OR event_type LIKE 'partner_request.%%' OR event_type='partner_link.accept')
                     AND dispatch_state<>'none' AND (recipient_uid IS NULL OR recipient_uid=%s)
                     ORDER BY change_seq DESC LIMIT 50""",
                     (*u["scope"], u["principal_uid"]),

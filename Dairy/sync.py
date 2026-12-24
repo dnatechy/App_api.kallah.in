@@ -134,6 +134,18 @@ def execute(c, user, op):
         require(receipt["request_fingerprint"] == fingerprint, "OP_ID_PAYLOAD_MISMATCH")
         return dict(json.loads(receipt["response_payload"]), status="duplicate")
     event = uid()
+    if name == "partner_request":
+        from . import partners
+        changes = partners.apply(c, user, op)
+        result = {"op_id": oid, "status": "applied", "version": 1, "server_id": key}
+        for target, party_id, data, revision in changes:
+            if target == s:
+                result["version"] = revision
+            kind = "partner_link" if action == "accept" else "partner_request"
+            # The recipient has an independent party ID, even for reciprocal records.
+            persist(c, user, dict(op, entity_type=kind, entity_id=party_id), fingerprint,
+                    dict(result, server_id=party_id, version=revision), (target, uid(), data))
+        return result
     if name == "community_trade":
         version, changes = trades.apply(c, user, op, event)
     elif (name, action) == ("party", "update"):

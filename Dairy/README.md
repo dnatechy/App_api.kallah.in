@@ -175,3 +175,17 @@ the opposite trading direction. No SQL schema change is required.
 
 Deploy Dairy/ledger.py and Dairy/sync.py together in DEV before distributing the
 Android editor. The test suite uses an isolated database, never hosted user data.
+
+## Dairy owner partner requests · DEV
+
+Deploy partners.py, then sync.py and __init__.py together under DEV Dairy.
+No SQL import, manual linking, gateway edit or database migration on the host.
+Upgrade both Android installations before making a request.
+
+- Save each other once with the registered number as the party's primary phone. Either verified owner slot can match. Sync both devices.
+- Send a partner_request/request operation for the existing local party ID and current party revision. The server checks both active, opted-in Dairy owners, scoped contacts, reciprocity and uniqueness. No raw phone or third-party search is exposed by the link operation.
+- The other owner syncs and selects Accept link or Decline. The requester may withdraw. Decisions use their own party ID and the request_id from their pending event. Acceptance rechecks both contacts. Each side gets a partner_link event with its own party ID. Link revisions and party edit revisions are separate.
+- Ordinary ledger entries stay in the initiating business. Only a new accepted Community proposal posts on both sides. Existing sales, purchases, rates and balances are never replayed by linking.
+- For CHECK_BOTH_CONTACTS verify active accounts, registered numbers and unique reciprocal records. For SYNC_PARTIES_FIRST finish pending party saves and sync both devices again. A changed number cannot redirect an approved link.
+
+Test only with a disposable database. The three-owner integration case checks scoped delivery, consent, proposals, third-party exclusion, stock, document counts and replays. Other cases cover declined requests, stale decisions, withdrawals, duplicate contacts, edited numbers and a second verified phone.
