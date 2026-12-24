@@ -1,0 +1,496 @@
+"""Caller holds the branch lock. One SQL transaction includes the receipt and change feed."""
+
+from .store import (
+    BOOK,
+    COM,
+    CORE,
+    MILK,
+    SCOPE,
+    day,
+    encode,
+    identifier,
+    insert,
+    label,
+    now,
+    number,
+    one,
+    require,
+    uid,
+)
+
+ACCOUNTS = {
+    "RECEIVABLE": ("asset", "ar"),
+    "PAYABLE": ("liability", "ap"),
+    "CASH": ("asset", "cash"),
+    "UPI": ("asset", "other"),
+    "SALES": ("income", "other"),
+    "PURCHASES": ("expense", "other"),
+    "OPENING_EQUITY": ("equity", "other"),
+}
+
+
+def product(c, s, item):
+    row = one(
+        c,
+        f"""SELECT sku,base_name FROM {CORE}branch_catalog_items b
+        JOIN {CORE}catalog_items i USING(tenant_uid,item_uid) WHERE {SCOPE}
+        AND item_uid=%s AND b.is_available=1 AND b.archived_at IS NULL
+        AND i.archived_at IS NULL AND i.unit_code='L' AND i.quantity_scale=1000""",
+        (*s, identifier(item)),
+    )
+    require(row, "UNKNOWN_MILK_PRODUCT", 409)
+    return row
+
+
+def party(c, s, party_id, supplier=False):
+    r = one(
+        c,
+        f"""SELECT is_customer,is_supplier FROM {CORE}branch_parties
+        JOIN {CORE}parties USING(tenant_uid,party_uid) WHERE {SCOPE} AND party_uid=%s
+        AND revoked_at IS NULL AND archived_at IS NULL""",
+        (*s, identifier(party_id)),
+    )
+    require(r, "PARTY_NOT_SYNCED", 424)
+    require(r["is_supplier" if supplier else "is_customer"], "PARTY_ROLE_MISMATCH")
+
+
+def journal(
+    c, s, actor, event, doc, customer, date, amount, debit, credit, reversal=None
+):
+    jid = uid()
+    insert(
+        c,
+        BOOK + "book_journals",
+        s,
+        journal_uid=jid,
+        source_stream="dairy",
+        source_event_uid=event,
+        document_uid=doc,
+        business_date=date,
+        posted_at=now(),
+        actor_uid=actor,
+        reverses_journal_uid=reversal,
+    )
+    for n, (side, code) in enumerate((("debit", debit), ("credit", credit)), 1):
+        account = one(
+            c,
+            f"SELECT account_uid,archived_at FROM {BOOK}book_accounts WHERE {SCOPE} "
+            "AND account_code=%s",
+            (*s, code),
+        )
+        if account:
+            require(account["archived_at"] is None, "ACCOUNT_ARCHIVED", 409)
+            aid = account["account_uid"]
+        else:
+            aid = uid()
+            kind, control = ACCOUNTS[code]
+            insert(
+                c,
+                BOOK + "book_accounts",
+                s,
+                account_uid=aid,
+                account_code=code,
+                display_name=code.title(),
+                account_kind=kind,
+                control_kind=control,
+            )
+        insert(
+            c,
+            BOOK + "book_journal_lines",
+            s,
+            journal_uid=jid,
+            line_no=n,
+            account_uid=aid,
+            party_uid=customer,
+            side=side,
+            amount_minor=amount,
+        )
+
+
+def create_party(c, s, actor, event, key, p):
+    role = p.get("role")
+    require(role in ("CUSTOMER", "SUPPLIER", "BOTH"))
+    insert(
+        c,
+        CORE + "parties",
+        tenant_uid=s[0],
+        party_uid=key,
+        display_name=label(p.get("display_name")),
+        business_name=label(p["business_name"]) if p.get("business_name") else None,
+    )
+    insert(
+        c,
+        CORE + "branch_parties",
+        s,
+        party_uid=key,
+        is_customer=role != "SUPPLIER",
+        is_supplier=role != "CUSTOMER",
+        stop_no=number(p.get("route_order", 0)),
+    )
+    date = day(p["effective_date"]) if p.get("effective_date") else now().date()
+    if p.get("product_id"):
+        item = p["product_id"]
+        product(c, s, item)
+        for session in ("AM", "PM"):
+            qty = number(p.get(session.lower() + "_plan_ml", 0))
+            if qty:
+                insert(
+                    c,
+                    MILK + "delivery_plans",
+                    s,
+                    plan_uid=uid(),
+                    party_uid=key,
+                    item_uid=item,
+                    direction="sale",
+                    session_code=session,
+                    rule_kind="weekly",
+                    start_on=date,
+                    expected_ml=qty,
+                )
+        for direction in ("sale", "purchase"):
+            rate = p.get(direction + "_rate_paise")
+            if rate is not None and number(rate):
+                insert(
+                    c,
+                    MILK + "milk_rate_cards",
+                    s,
+                    rate_uid=uid(),
+                    party_uid=key,
+                    item_uid=item,
+                    direction=direction,
+                    effective_at=date,
+                    unit_price_minor=rate,
+                )
+    for field, dr, cr in (
+        ("opening_receivable_paise", "RECEIVABLE", "OPENING_EQUITY"),
+        ("opening_payable_paise", "OPENING_EQUITY", "PAYABLE"),
+    ):
+        amount = number(p.get(field, 0), hi=10**12)
+        if amount:
+            journal(c, s, actor, uid(), None, key, date, amount, dr, cr)
+
+
+def document(c, s, actor, key, kind, party_id, date, total, mode, snapshot, **opts):
+    insert(
+        c,
+        COM + "documents",
+        s,
+        document_uid=key,
+        document_kind=kind,
+        number_series="DAIRY",
+        document_number=key,
+        party_uid=party_id,
+        business_date=date,
+        posted_at=now(),
+        subtotal_minor=total,
+        total_minor=total,
+        payment_method=mode,
+        source_kind="dairy",
+        source_uid=key,
+        actor_uid=actor,
+        receipt_snapshot=encode(snapshot),
+        **opts,
+    )
+
+
+def slot(c, s, actor, key, p, kind, qty=0, rate=None, total=None):
+    item, customer = p["product_id"], p["party_id"]
+    date, session = day(p.get("service_date")), p.get("session")
+    require(session in ("AM", "PM"))
+    args = (*s, customer, item, date, session, kind)
+    current = one(
+        c,
+        f"""SELECT COALESCE(MAX(entry_no),0) AS n,
+        SUM(state IN ('posted','skipped')) AS live FROM {MILK}milk_entries
+        WHERE {SCOPE} AND party_uid=%s AND item_uid=%s AND service_date=%s
+        AND session_code=%s AND direction=%s""",
+        args,
+    )
+    require(qty or not current["live"], "SESSION_ALREADY_RECORDED", 409)
+    if qty:
+        # A later sale supersedes a skip, as it does on the Android route.
+        c.execute(
+            f"""UPDATE {MILK}milk_entries SET state='pending',actual_ml=NULL,revision=revision+1
+            WHERE {SCOPE} AND party_uid=%s AND item_uid=%s AND service_date=%s AND session_code=%s
+            AND direction=%s AND state='skipped'""",
+            args,
+        )
+    plan = one(
+        c,
+        f"""SELECT plan_uid,expected_ml FROM {MILK}delivery_plans WHERE {SCOPE}
+        AND party_uid=%s AND item_uid=%s AND session_code=%s AND direction=%s
+        AND start_on<=%s AND (end_on IS NULL OR end_on>=%s) AND weekday_mask & %s
+        AND archived_at IS NULL ORDER BY (rule_kind='weekly'),start_on DESC,plan_uid LIMIT 1""",
+        (*s, customer, item, session, kind, date, date, 1 << date.weekday()),
+    )
+    insert(
+        c,
+        MILK + "milk_entries",
+        s,
+        entry_uid=key,
+        party_uid=customer,
+        item_uid=item,
+        direction=kind,
+        service_date=date,
+        session_code=session,
+        entry_no=current["n"] + 1,
+        plan_uid=plan["plan_uid"] if plan else None,
+        expected_ml=plan["expected_ml"] if plan and not current["n"] else 0,
+        actual_ml=qty,
+        state="posted" if qty else "skipped",
+        recorded_at=now(),
+        actor_uid=actor,
+        unit_price_minor=rate,
+        amount_minor=total,
+        document_uid=key if qty else None,
+        line_no=1 if qty else None,
+        reason=None if qty else label(p.get("skip_reason"), 255),
+    )
+
+
+def post(c, s, actor, event, key, p, **trade):
+    kind = p.get("doc_type")
+    require(kind in ("SALE", "PURCHASE", "SKIP"))
+    customer, item = p.get("party_id"), p.get("product_id")
+    sale = kind != "PURCHASE"
+    party(c, s, customer, not sale)
+    if kind == "SKIP" and not item:
+        r = one(
+            c,
+            f"SELECT item_uid FROM {CORE}branch_catalog_items WHERE {SCOPE} "
+            "AND sku='COW_MILK'",
+            s,
+        )
+        require(r, "PRODUCT_REQUIRED")
+        item = p["product_id"] = r["item_uid"]
+    prod = product(c, s, item)
+    if kind == "SKIP":
+        slot(c, s, actor, key, p, "sale")
+        return
+    kind = kind.lower()
+    if not trade:
+        require(p.get("posting_key") == f"{kind}:{s[0]}:{key}", "POSTING_KEY_MISMATCH")
+    qty, rate = number(p.get("quantity_ml"), 1), number(p.get("rate_paise_per_unit"), 1)
+    total = number(p.get("total_paise"), 1, 10**12)
+    require(total == (qty * rate + 500) // 1000, "INVALID_TOTAL")
+    mode, date = p.get("payment_mode"), day(p.get("service_date"))
+    require(mode in ("CREDIT", "CASH", "UPI"))
+    slot(c, s, actor, key, p, kind, qty, rate, total)
+    document(
+        c,
+        s,
+        actor,
+        key,
+        kind,
+        customer,
+        date,
+        total,
+        mode,
+        p,
+        session_code=p["session"],
+        **trade,
+    )
+    insert(
+        c,
+        COM + "document_lines",
+        s,
+        document_uid=key,
+        line_no=1,
+        line_uid=uid(),
+        item_uid=item,
+        quantity_value=qty,
+        quantity_scale=1000,
+        unit_code="L",
+        unit_price_minor=rate,
+        total_minor=total,
+        line_snapshot=encode(prod),
+    )
+    insert(
+        c,
+        COM + "stock_movements",
+        s,
+        movement_uid=uid(),
+        item_uid=item,
+        document_uid=key,
+        line_no=1,
+        movement_kind="out" if sale else "in",
+        quantity_delta=-qty if sale else qty,
+        unit_code="L",
+        quantity_scale=1000,
+        occurred_at=now(),
+        business_date=date,
+    )
+    offset = ("RECEIVABLE" if sale else "PAYABLE") if mode == "CREDIT" else mode
+    journal(
+        c,
+        s,
+        actor,
+        event,
+        key,
+        customer,
+        date,
+        total,
+        offset if sale else "PURCHASES",
+        "SALES" if sale else offset,
+    )
+
+
+def payment(c, s, actor, event, key, p):
+    direction, mode = p.get("direction"), p.get("payment_mode")
+    require(
+        direction in ("RECEIPT_FROM_CUSTOMER", "PAYMENT_TO_SUPPLIER")
+        and mode in ("CASH", "UPI")
+    )
+    incoming = direction == "RECEIPT_FROM_CUSTOMER"
+    customer = p.get("party_id")
+    party(c, s, customer, not incoming)
+    total, date = number(p.get("amount_paise"), 1, 10**12), day(p.get("service_date"))
+    document(
+        c,
+        s,
+        actor,
+        key,
+        "receipt" if incoming else "payout",
+        customer,
+        date,
+        total,
+        mode,
+        p,
+    )
+    journal(
+        c,
+        s,
+        actor,
+        event,
+        key,
+        customer,
+        date,
+        total,
+        mode if incoming else "PAYABLE",
+        "RECEIVABLE" if incoming else mode,
+    )
+
+
+def movement(c, s, actor, event, key, p):
+    product(c, s, p.get("product_id"))
+    delta = number(p.get("delta_ml"), -(10**9))
+    kind = p.get("movement_type")
+    require(delta and (kind == "ADJUSTMENT" or (kind == "WASTAGE" and delta < 0)))
+    insert(
+        c,
+        COM + "stock_movements",
+        s,
+        movement_uid=key,
+        item_uid=p["product_id"],
+        movement_kind="waste" if kind == "WASTAGE" else "adjustment",
+        quantity_delta=delta,
+        unit_code="L",
+        quantity_scale=1000,
+        occurred_at=now(),
+        business_date=day(p["service_date"]),
+        reason=label(p.get("reason"), 255),
+    )
+
+
+def reverse(c, s, actor, event, key, p):
+    require(p.get("document_id") == key)
+    reason = label(p.get("reason"), 255)
+    orig = one(
+        c,
+        f"""SELECT * FROM {MILK}milk_entries WHERE {SCOPE}
+               AND entry_uid=%s FOR UPDATE""",
+        (*s, key),
+    )
+    require(orig, "DOCUMENT_NOT_SYNCED", 424)
+    require(not orig["settlement_uid"] and orig["revision"] == 1, "ALREADY_FINAL", 409)
+    if orig["state"] == "skipped":
+        # Preserve entry #1 and its expected quantity. No monetary or stock posting.
+        c.execute(
+            f"UPDATE {MILK}milk_entries SET state='pending',actual_ml=NULL,reason=%s,"
+            f"revision=2 WHERE {SCOPE} AND entry_uid=%s",
+            (reason, *s, key),
+        )
+        return
+    doc = one(
+        c,
+        f"""SELECT d.*,m.movement_uid,m.quantity_delta,j.journal_uid
+        FROM {COM}documents d JOIN {COM}stock_movements m USING(tenant_uid,branch_uid,document_uid)
+        JOIN {BOOK}book_journals j USING(tenant_uid,branch_uid,document_uid)
+        WHERE {SCOPE} AND document_uid=%s AND d.origin_app='dairy' AND d.trade_uid IS NULL""",
+        (*s, key),
+    )
+    require(doc and orig["state"] == "posted", "CANNOT_REVERSE", 409)
+    void = uid()
+    document(
+        c,
+        s,
+        actor,
+        void,
+        "void",
+        doc["party_uid"],
+        doc["business_date"],
+        doc["total_minor"],
+        doc["payment_method"],
+        p,
+        reverses_uid=key,
+    )
+    insert(
+        c,
+        COM + "stock_movements",
+        s,
+        movement_uid=uid(),
+        item_uid=orig["item_uid"],
+        movement_kind="reversal",
+        quantity_delta=-doc["quantity_delta"],
+        unit_code="L",
+        quantity_scale=1000,
+        reason=reason,
+        occurred_at=now(),
+        business_date=doc["business_date"],
+        reverses_uid=doc["movement_uid"],
+    )
+    c.execute(
+        f"""SELECT account_code FROM {BOOK}book_journal_lines JOIN {BOOK}book_accounts
+              USING(tenant_uid,branch_uid,account_uid) WHERE {SCOPE} AND journal_uid=%s
+              ORDER BY line_no DESC""",
+        (*s, doc["journal_uid"]),
+    )
+    codes = [r["account_code"] for r in c.fetchall()]
+    require(
+        len(codes) == 2 and all(x in ACCOUNTS for x in codes), "REVIEW_REQUIRED", 409
+    )
+    journal(
+        c,
+        s,
+        actor,
+        event,
+        void,
+        doc["party_uid"],
+        doc["business_date"],
+        doc["total_minor"],
+        *codes,
+        reversal=doc["journal_uid"],
+    )
+    c.execute(
+        f"UPDATE {MILK}milk_entries SET state='reversed',reason=%s,revision=2 "
+        f"WHERE {SCOPE} AND entry_uid=%s",
+        (reason, *s, key),
+    )
+
+
+def customer_request(c, s, actor, event, key, p):
+    party(c, s, p.get("party_id"))
+    insert(
+        c,
+        MILK + "customer_messages",
+        s,
+        message_uid=key,
+        party_uid=p["party_id"],
+        message_kind="request",
+        source_kind="assisted",
+        locale=label(p.get("locale"), 35),
+        message_text=label(p.get("message_text"), 4000),
+        status="open",
+        created_at=now(),
+        updated_at=now(),
+    )
