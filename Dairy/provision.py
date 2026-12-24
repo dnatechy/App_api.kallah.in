@@ -53,7 +53,7 @@ def enrol(c, data):
         base_minor=0,
         tax_minor=0,
         starts_at=now(),
-        expires_at=now() + timedelta(days=30),
+        expires_at=now() + timedelta(days=3),
     )
     require(0 < len(data["products"]) <= 500)
     for p in data["products"]:
@@ -84,7 +84,7 @@ def issue(c, device):
         c,
         f"""SELECT licence_uid,term_no,installation_uid,principal_uid,tenant_uid,branch_uid
         FROM {CORE}device_licences WHERE installation_uid=%s AND active_flag=1
-        AND app_code='dairy' AND plan_code='dev_trial' AND starts_at<=UTC_TIMESTAMP(6)
+        AND app_code='dairy' AND plan_code IN ('dev_trial','monthly') AND starts_at<=UTC_TIMESTAMP(6)
         AND expires_at>UTC_TIMESTAMP(6)""",
         (identifier(device),),
     )
@@ -102,7 +102,7 @@ def link(c, a, b):
             f"""SELECT tenant_uid,branch_uid,principal_uid,display_name
             FROM {CORE}device_licences JOIN {CORE}branches USING (tenant_uid,branch_uid)
             WHERE installation_uid=%s AND app_code='dairy' AND active_flag=1
-            AND plan_code='dev_trial' AND expires_at>UTC_TIMESTAMP(6) FOR UPDATE""",
+            AND plan_code IN ('dev_trial','monthly') AND expires_at>UTC_TIMESTAMP(6) FOR UPDATE""",
             (device,),
         )
         require(row)

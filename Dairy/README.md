@@ -32,28 +32,64 @@ Importing the package leaves every gateway, application factory and legacy route
    For local standalone tests use process variables instead of this file.
    Compare the existing DEV root and other known routes before and after installation.
 
-## Pair a DEV handset after the service is enabled
+## Android activation and account recovery
 
-Use synthetic data. In the debug app, complete normal onboarding and open More → Sync Health →
-Copy DEV registration. Review the business, IDs and catalog. Transfer that JSON privately
-to a temporary file outside the web root. It contains the public key and business prices.
-From the DEV checkout use its Python virtualenv and set KALLAH_DEPLOY_ENV=dev for
-the operator CLI. Use --hosted to load the private configuration on MilesWeb.
+Use the current App_Dairy debug build. Choose the display language and mother tongue,
+then enter a ten-digit Indian mobile number. DEV reuses the existing four-digit V05
+approval in the biometric Admin queue. Match the device and last four digits before
+approving. The Admin screen may still say POS or DEV V05 LOGIN. No SMS is sent.
+Do not approve unfamiliar requests. A second number requires separate verification.
+Admin challenges expire in five minutes. The encrypted setup ticket expires in 15 minutes.
+Only the issuer handles the Admin transaction. No POS bearer or database password is
+returned to the phone. V05 and Platform Admin must already be enabled on this DEV host.
+The issuer adapter supports both the original two-argument and newer delivery interface.
+
+The first successful activation starts 72 hours on server UTC, one phone per licence.
+A new installation of the same number is held for operator recovery. A renewed session
+cannot restart the free period. Android uses elapsed time plus boot count with an offline
+ceiling of 20 hours. A reboot needs a connection. Normal writes require an unexpired
+server-side licence. Keep the previous local database and key material if upgrading
+from manual onboarding. Do not silently merge an unverified business or demo dataset.
+
+The device protects its random SQLCipher passphrase using Android Keystore. A recovery
+copy is encrypted on the host in the Dairy licence settings. Back up the host secret
+separately using your secure credential store. Losing or rotating it without a key
+migration breaks existing recoveries, phone lookups and sessions.
+
+## Operator commands on MilesWeb
+
+Use only the DEV checkout and the existing Python virtual environment. Omit the tenant
+argument to enter a verified number privately, or append its tenant UUID. Never enter
+an OTP, key, or password into command history.
 
 ```sh
-python -m Dairy.provision --hosted enrol < /private/path/device.json
-python -m Dairy.provision --hosted token INSTALLATION_UUID
-python -m Dairy.provision --hosted link DEVICE_A_UUID DEVICE_B_UUID
+cd ~/api.kallah.in/dev
+export KALLAH_DEPLOY_ENV=dev
+P="$HOME/virtualenv/api.kallah.in/3.10/bin/python"
+"$P" -m Dairy.operator status
+"$P" -m Dairy.operator request
+"$P" -m Dairy.operator fetch
 ```
 
-Use enrol once per new DEV tenant. This creates a new branch, owner, catalog and one
-30-day zero-value trial binding atomically. It refuses ID reuse. Use token only to renew
-the 24-hour bearer. Keep the output private and paste it into Sync Health, save, then sync.
-The app verifies /me before sending data. The server rechecks current membership and
-licence on each operation. The key is registered but proof-of-possession is still pending.
-This is a manual DEV pairing flow. It does not issue paid licences, move devices or send OTPs.
-Only use link after both businesses agree. Pull on both devices to populate Community.
-Both catalogs need the same milk SKU. Accepting records one credit sale and one purchase.
+Backups are opt-in under More → Sync & backup. The worker checks for requests on
+its next connected sync and saves a daily copy when enabled. The user can also tap
+Back up now. Automatic copies are capped at 512 MiB. A consistent SQLCipher snapshot
+uses TRUNCATE journaling and a short writer lock while copying, never during upload.
+A signed PUT goes to kallah-dev under dairy/private/. The server checks size and ETag
+before storing the completed pointer. Fetch downloads the latest completed encrypted
+file into a new private directory with a checksum check. Expired phones cannot upload
+until renewal. Existing objects are retained. Set a bucket lifecycle only after a
+retention policy is agreed. A device migration and Android restore wizard are separate.
+
+Only for an authorised recovery, run `"$P" -m Dairy.operator export-key` separately
+to write the original 32 passphrase bytes to a different 0700 private folder. Never
+place it under a web root, send it over chat, or put it alongside the backup. Remove
+the temporary recovery key securely after use. No HTTP endpoint returns this key.
+
+After independently confirming payment, use
+`"$P" -m Dairy.operator paid --receipt RECEIPT_ID --tax-paise ACTUAL_TAX_PAISE`.
+This records one month for ₹150 plus the actual tax amount. Reusing the same receipt
+for that licence is rejected. This does not collect money or configure recurring billing.
 
 ## API coverage
 
@@ -74,7 +110,7 @@ Both catalogs need the same milk SKU. Accepting records one credit sale and one 
   sale/purchase/skip, reversal of local deliveries, payments, stock adjustments, linked
   requests, and trade propose/update/accept/decline/withdraw. Agreed references are unique
   for active trades in a branch pair. Require manual review for similar trades with no reference.
-- Scheduled delivery, push transport, OTP/refresh, entitlement transfer, member lookup,
+- Scheduled delivery, push transport, SMS delivery, entitlement transfer, member lookup,
   translation endpoints, public ratings, full restore, later catalog edits, unmatched requests,
   historic backfill and full contact sync remain separate work. Notifications are in-app reads.
 

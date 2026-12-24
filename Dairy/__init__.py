@@ -186,6 +186,10 @@ def create_app(prefix="/dev/api/v1/Dairy"):
                 "products": products,
             }
 
+    from . import activation, backup
+    activation.register(app, prefix)
+    backup.register(app, prefix)
+
     return app
 
 
