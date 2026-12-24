@@ -14,6 +14,7 @@ from .store import (
     identifier,
     insert,
     label,
+    load_hosted_config,
     now,
     number,
     one,
@@ -179,6 +180,9 @@ def link(c, a, b):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[:1] == ["--hosted"]:
+        load_hosted_config()
+        args = args[1:]
     token = None
     with transaction() as db:
         if args == ["enrol"]:

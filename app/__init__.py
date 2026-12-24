@@ -66,4 +66,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         from app.core.response import success
         return success({"service":"kallah-api","api_version":"v1",
                         "status":"running","scope":"device-activation-test"})
+
+    # The shared gateway consumes /dev. Keep all Dairy imports off legacy requests.
+    if os.getenv("KALLAH_DEPLOY_ENV") == "dev":
+        from werkzeug.middleware.dispatcher import DispatcherMiddleware
+
+        def dairy_dev(environ, start_response):
+            from Dairy import hosted_app
+            return hosted_app()(environ, start_response)
+
+        app.wsgi_app = DispatcherMiddleware(app.wsgi_app, {"/api/v1/Dairy": dairy_dev})
     return app

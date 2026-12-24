@@ -1,7 +1,7 @@
 # KALLAH Dairy · DEV
 
 This is the isolated Python WSGI slice for App_Dairy on main. The public path is
-`/dev/Dairy/v1/`. The source belongs in the DEV checkout under `Dairy/`.
+`/dev/api/v1/Dairy/`. The source belongs in the DEV checkout under `Dairy/`.
 Importing the package leaves every gateway, application factory and legacy route unchanged.
 
 ## Before enabling the service
@@ -19,25 +19,31 @@ Importing the package leaves every gateway, application factory and legacy route
    The voice schema remains available for the separate consent and audit feature.
    Customer requests use customer_messages. No stored audio or training data is uploaded.
 4. Test standalone from the parent directory with `python -m flask --app Dairy:create_app run --host 127.0.0.1`.
-   Check GET /dev/Dairy/v1/health. This route checks the DEV gate only.
-   For a future approved MilesWeb integration the existing worker strips /dev.
-   Call `from Dairy import mount_dev` and `mount_dev(app)` once on the DEV Flask instance
-   before serving requests. Mount at /Dairy only. Do not add a second /dev or install
-   this on the hosting parent. A directory alone does not publish the API.
-   Compare a known legacy DEV GET before and after mounting. Removing the opt-in call
-   disconnects this module without touching the schema. No mount or restart is included.
+   Check GET /dev/api/v1/Dairy/health. This route checks the DEV gate only.
+   MilesWeb allows /dev/api/v1/ and the worker consumes /dev. The DEV-only registration
+   at the end of app/__init__.py dispatches /api/v1/Dairy to a lazy child app. Legacy
+   requests never import Dairy or read its configuration. No parent rewrite rule,
+   Passenger startup change or shared restart is needed. Restore the previous DEV factory
+   to disconnect this service. Keep a private copy before the first install.
+5. The hosted worker uses ~/private/kallah-dairy-dev/config.json (mode 0600 in a 0700
+   directory outside the web root). The three string keys are DAIRY_DEV_DB_USER,
+   DAIRY_DEV_DB_PASSWORD and DAIRY_DEV_SECRET. The gateway sets KALLAH_DEPLOY_ENV.
+   Keep the dedicated DEV database user separate. The voice schema is read-only.
+   For local standalone tests use process variables instead of this file.
+   Compare the existing DEV root and other known routes before and after installation.
 
 ## Pair a DEV handset after the service is enabled
 
 Use synthetic data. In the debug app, complete normal onboarding and open More → Sync Health →
 Copy DEV registration. Review the business, IDs and catalog. Transfer that JSON privately
 to a temporary file outside the web root. It contains the public key and business prices.
-Run these commands from the parent of Dairy using the private DEV environment.
+From the DEV checkout use its Python virtualenv and set KALLAH_DEPLOY_ENV=dev for
+the operator CLI. Use --hosted to load the private configuration on MilesWeb.
 
 ```sh
-python -m Dairy.provision enrol < /private/path/device.json
-python -m Dairy.provision token INSTALLATION_UUID
-python -m Dairy.provision link DEVICE_A_UUID DEVICE_B_UUID
+python -m Dairy.provision --hosted enrol < /private/path/device.json
+python -m Dairy.provision --hosted token INSTALLATION_UUID
+python -m Dairy.provision --hosted link DEVICE_A_UUID DEVICE_B_UUID
 ```
 
 Use enrol once per new DEV tenant. This creates a new branch, owner, catalog and one
@@ -80,4 +86,4 @@ fresh copies of the five DEV schemas, the above variables and `DAIRY_FRESH_TEST=
 Do not set the test flag in hosting. Tests use independent local connections and cover
 concurrent retries, wrong credentials and device scope, paging, journal balance, skips,
 reversals, linked requests, both trade directions, stale versions and rollback on one-sided
-posting failure. Verified locally on 10.11.18. Hosting and device acceptance remain open.
+posting failure. Verified locally on 10.11.18. Physical device acceptance is separate.

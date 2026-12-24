@@ -4,6 +4,7 @@ import json
 import os
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pymysql
@@ -68,6 +69,21 @@ def now():
 
 def encode(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def load_hosted_config():
+    """Only a server-owned private file can supply the three Dairy values."""
+    require(os.getenv("KALLAH_DEPLOY_ENV") == "dev", "DEV_ONLY", 503)
+    path = Path.home() / "private" / "kallah-dairy-dev" / "config.json"
+    require(not path.is_symlink() and not path.stat().st_mode & 0o077,
+            "DEV_NOT_CONFIGURED", 503)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    keys = ("DAIRY_DEV_DB_USER", "DAIRY_DEV_DB_PASSWORD", "DAIRY_DEV_SECRET")
+    require(isinstance(config, dict) and all(
+        isinstance(config.get(k), str) and config[k] and "\0" not in config[k]
+        for k in keys
+    ) and len(config["DAIRY_DEV_SECRET"]) >= 32, "DEV_NOT_CONFIGURED", 503)
+    os.environ.update({k: config[k] for k in keys})
 
 
 def demand_dev():

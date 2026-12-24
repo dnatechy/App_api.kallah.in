@@ -1,11 +1,11 @@
 """Opt-in DEV WSGI application. Importing this package does not register a route."""
 
 import json
+from functools import lru_cache
 
 import pymysql
 from flask import Flask, request
 from werkzeug.exceptions import HTTPException
-from werkzeug.middleware.dispatcher import DispatcherMiddleware
 
 from . import sync
 from .store import (
@@ -17,6 +17,7 @@ from .store import (
     authorize,
     day,
     demand_dev,
+    load_hosted_config,
     one,
     require,
     transaction,
@@ -61,7 +62,7 @@ def report(c, u):
     }
 
 
-def create_app(prefix="/dev/Dairy/v1"):
+def create_app(prefix="/dev/api/v1/Dairy"):
     app = Flask("Dairy", static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=1048576, DEBUG=False)
 
@@ -188,10 +189,18 @@ def create_app(prefix="/dev/Dairy/v1"):
     return app
 
 
-def mount_dev(host):
-    """Call once during DEV startup only. The existing parent already consumes /dev."""
-    demand_dev()
-    if "dairy_dev" not in host.extensions:
-        child = create_app(prefix="/v1")
-        host.wsgi_app = DispatcherMiddleware(host.wsgi_app, {"/Dairy": child})
-        host.extensions["dairy_dev"] = child
+@lru_cache(maxsize=1)
+def hosted_app():
+    """The DEV worker has already consumed /dev and /api/v1/Dairy."""
+    try:
+        load_hosted_config()
+    except (OSError, ValueError, Problem):
+        from werkzeug.wrappers import Response
+
+        return Response(
+            '{"error_code":"DEV_NOT_CONFIGURED"}',
+            status=503,
+            mimetype="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
+    return create_app(prefix="")

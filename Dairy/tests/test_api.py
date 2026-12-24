@@ -1,43 +1,64 @@
 """Set DAIRY_FRESH_TEST=1 ONLY on an isolated disposable 10.11 instance."""
 
 import base64
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from Dairy import create_app, mount_dev
+
+from Dairy import create_app, hosted_app
+from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from Dairy.provision import enrol, issue, link
 from Dairy.store import BOOK, COM, CORE, MILK, SCOPE, now, one, transaction, uid
 from flask import Flask
 
-URL = "/dev/Dairy/v1"
+URL = "/dev/api/v1/Dairy"
 TODAY = "2026-12-24"
 dbtest = pytest.mark.skipif(
     os.getenv("DAIRY_FRESH_TEST") != "1", reason="disposable MariaDB required"
 )
 
 
-def test_mount(monkeypatch):
+def test_mount(monkeypatch, tmp_path):
     host = Flask("existing")
     host.add_url_rule("/v05/ping", "ping", lambda: "original")
     monkeypatch.setenv("KALLAH_DEPLOY_ENV", "dev")
     monkeypatch.setenv("DAIRY_DEV_SECRET", "d" * 32)
     before = list(host.url_map.iter_rules())
-    assert host.test_client().get("/Dairy/v1/health").status_code == 404
-    mount_dev(host)
-    mount_dev(host)
+    assert host.test_client().get("/api/v1/Dairy/health").status_code == 404
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("DAIRY_DEV_DB_USER", "DAIRY_DEV_DB_PASSWORD"):
+        monkeypatch.setenv(name, "test")
+    cfg = tmp_path / "private" / "kallah-dairy-dev" / "config.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps(dict(DAIRY_DEV_DB_USER="test",
+                                   DAIRY_DEV_DB_PASSWORD="test",
+                                   DAIRY_DEV_SECRET="d" * 32)))
+    cfg.chmod(0o600)
+    host.wsgi_app = DispatcherMiddleware(host.wsgi_app, {
+        "/api/v1/Dairy": lambda e, s: hosted_app()(e, s)
+    })
+    hosted_app.cache_clear()
     assert list(host.url_map.iter_rules()) == before
     client = host.test_client()
     assert client.get("/v05/ping").text == "original"
-    assert client.get("/Dairy/v1/health").json["environment"] == "dev"
+    assert client.get("/api/v1/Dairy/health").json["environment"] == "dev"
     assert (
-        client.get("/Dairy/v1/me", headers={"X-Kallah-Env": "prd"}).status_code == 403
+        client.get("/api/v1/Dairy/me", headers={"X-Kallah-Env": "prd"}).status_code == 403
     )
-    monkeypatch.setenv("KALLAH_DEPLOY_ENV", "prd")
-    assert client.get("/Dairy/v1/health").status_code == 503
+    hosted_app.cache_clear()
+    cfg.chmod(0o644)
+    assert client.get("/api/v1/Dairy/health").status_code == 503
     assert client.get("/v05/ping").text == "original"
+    hosted_app.cache_clear()
+    cfg.chmod(0o600)
+    monkeypatch.setenv("KALLAH_DEPLOY_ENV", "prd")
+    assert client.get("/api/v1/Dairy/health").status_code == 503
+    assert client.get("/v05/ping").text == "original"
+    hosted_app.cache_clear()
 
 
 class Phone:
