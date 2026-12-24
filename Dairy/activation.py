@@ -190,6 +190,26 @@ def verify():
                 p["purpose"] == "owner" and row["slot_no"] == 1, "PHONE_IN_USE", 409
             )
             lic = find_licence(c, row["principal_uid"])
+            if lic:
+                meta = json.loads(lic["checkpoints_json"] or "{}")
+                backup = meta.get("logout")
+                if backup and (
+                    lic["installation_uid"] is None
+                    or meta.get("restoring") == p["device"] == lic["installation_uid"]
+                ):
+                    require(
+                        lic["starts_at"] <= now() < lic["expires_at"], "PLAN_ENDED", 402
+                    )
+                    return dict(
+                        restore=True,
+                        business=lic["display_name"],
+                        ticket=ticket(
+                            "restore_login",
+                            lic=lic["licence_uid"],
+                            device=p["device"],
+                            rid=backup["rid"],
+                        ),
+                    )
             require(
                 lic and lic["installation_uid"] == p["device"], "TRANSFER_REQUIRED", 409
             )
@@ -229,6 +249,8 @@ def response(c, lic):
     def epoch(dt):
         return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
 
+    from .storefront import ensure
+
     stamp = now()
     require(lic["starts_at"] <= stamp < lic["expires_at"], "PLAN_ENDED", 402)
     return dict(
@@ -236,6 +258,7 @@ def response(c, lic):
         member_id=lic["principal_uid"],
         installation_id=device,
         business=lic["display_name"],
+        storefront_slug=ensure(c, (lic["tenant_uid"], lic["branch_uid"])),
         licence_id=lic["licence_uid"],
         access_token=issue(c, device),
         server_ms=epoch(stamp),
@@ -412,6 +435,12 @@ def renew():
             "SIGN_IN_REQUIRED",
             401,
         )
+        meta = json.loads(lic["checkpoints_json"] or "{}")
+        if meta.pop("restoring", None):
+            c.execute(
+                f"UPDATE {CORE}device_licences SET checkpoints_json=%s WHERE licence_uid=%s AND active_flag=1",
+                (json.dumps(meta), lic["licence_uid"]),
+            )
         return response(c, lic)
 
 

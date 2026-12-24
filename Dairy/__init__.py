@@ -157,36 +157,9 @@ def create_app(prefix="/dev/api/v1/Dairy"):
                 ]
             }
 
-    @app.get(prefix + "/portal/m/<slug>")
-    def storefront(slug):
-        with transaction() as c:
-            shop = one(
-                c,
-                f"""SELECT tenant_uid,branch_uid,display_name FROM {CORE}branches
-                JOIN {CORE}tenants USING(tenant_uid) WHERE public_slug=%s AND business_type='dairy'
-                AND published_at<=UTC_TIMESTAMP(6) AND branches.archived_at IS NULL
-                AND tenants.archived_at IS NULL""",
-                (slug,),
-            )
-            require(shop, "STORE_NOT_FOUND", 404)
-            c.execute(
-                f"""SELECT public_slug,public_snapshot FROM {CORE}branch_catalog_items
-                WHERE {SCOPE} AND published_at<=UTC_TIMESTAMP(6) AND archived_at IS NULL
-                AND is_available=1 ORDER BY public_slug LIMIT 100""",
-                (shop["tenant_uid"], shop["branch_uid"]),
-            )
-            products = []
-            for r in c.fetchall():
-                snap = json.loads(r["public_snapshot"])
-                if isinstance(snap, dict) and isinstance(snap.get("name"), str):
-                    products.append({"slug": r["public_slug"], "name": snap["name"]})
-            return {
-                "slug": slug,
-                "business_name": shop["display_name"],
-                "products": products,
-            }
-
-    from . import activation, backup
+    from . import activation, backup, storefront, session
+    session.register(app, prefix)
+    storefront.register(app, prefix)
     activation.register(app, prefix)
     backup.register(app, prefix)
 

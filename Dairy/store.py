@@ -75,14 +75,23 @@ def load_hosted_config():
     """Only a server-owned private file can supply the three Dairy values."""
     require(os.getenv("KALLAH_DEPLOY_ENV") == "dev", "DEV_ONLY", 503)
     path = Path.home() / "private" / "kallah-dairy-dev" / "config.json"
-    require(not path.is_symlink() and not path.stat().st_mode & 0o077,
-            "DEV_NOT_CONFIGURED", 503)
+    require(
+        not path.is_symlink() and not path.stat().st_mode & 0o077,
+        "DEV_NOT_CONFIGURED",
+        503,
+    )
     config = json.loads(path.read_text(encoding="utf-8"))
     keys = ("DAIRY_DEV_DB_USER", "DAIRY_DEV_DB_PASSWORD", "DAIRY_DEV_SECRET")
-    require(isinstance(config, dict) and all(
-        isinstance(config.get(k), str) and config[k] and "\0" not in config[k]
-        for k in keys
-    ) and len(config["DAIRY_DEV_SECRET"]) >= 32, "DEV_NOT_CONFIGURED", 503)
+    require(
+        isinstance(config, dict)
+        and all(
+            isinstance(config.get(k), str) and config[k] and "\0" not in config[k]
+            for k in keys
+        )
+        and len(config["DAIRY_DEV_SECRET"]) >= 32,
+        "DEV_NOT_CONFIGURED",
+        503,
+    )
     os.environ.update({k: config[k] for k in keys})
 
 
@@ -153,10 +162,14 @@ def authorize(c, header, write=False):
         identity = serializer("access").loads(header[7:], max_age=86400)
     except BadData:
         raise Problem("INVALID_OR_EXPIRED_TOKEN", 401) from None
+    require(
+        isinstance(identity, list) and len(identity) in (6, 7), "SIGN_IN_REQUIRED", 401
+    )
+    epoch = identity.pop() if len(identity) == 7 else None
     row = one(
         c,
         f"""SELECT d.tenant_uid,d.branch_uid,d.installation_uid,d.principal_uid,
-        d.licence_uid,b.display_name,b.timezone_name,b.sync_generation,b.last_change_seq,
+        d.licence_uid,d.settings_json,b.display_name,b.timezone_name,b.sync_generation,b.last_change_seq,
         b.report_schedules FROM {CORE}device_licences d
         JOIN {CORE}branch_memberships m USING (tenant_uid,branch_uid,principal_uid)
         JOIN {CORE}principals p USING (principal_uid)
@@ -172,5 +185,10 @@ def authorize(c, header, write=False):
         tuple(identity),
     )
     require(row, "DEVICE_OR_LICENCE_INACTIVE", 403)
+    require(
+        epoch == json.loads(row.pop("settings_json") or "{}").get("session_epoch"),
+        "SIGN_IN_REQUIRED",
+        401,
+    )
     row["scope"] = row["tenant_uid"], row["branch_uid"]
     return row

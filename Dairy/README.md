@@ -127,3 +127,35 @@ Do not set the test flag in hosting. Tests use independent local connections and
 concurrent retries, wrong credentials and device scope, paging, journal balance, skips,
 reversals, linked requests, both trade directions, stale versions and rollback on one-sided
 posting failure. Verified locally on 10.11.18. Physical device acceptance is separate.
+
+## Shop pages and sign-out snapshots (DEV)
+
+The Android shop editor used to write only to Room. Activation and refresh now
+ensure a stable random 16-character link on the Dairy DEV mount. The initial
+page contains only the business name. POST storefront/read and storefront/save
+require the current device token. Only paid licences can change the link.
+GET /dev/api/v1/Dairy/m/{slug} and portal/m/{slug} check the subscription on
+every request. Unpublished, archived and expired shops return 404. Save sends
+a curated snapshot of public product names, units and sale prices, explicit
+contact links and an optional resized JPEG (150 KiB maximum). No GPS coordinates,
+personal contacts or internal prices are copied by default. Existing Book routing
+is unchanged. No new table or gateway setting is required.
+
+The sync queue, operator requests and logout snapshots are separate. Logout
+uses auth/logout/upload and auth/logout/complete. Upload requires the current
+refresh credential and access token. Only a matching storage HEAD permits release
+of the installation. Two rotating R2 keys per tenant are reserved for sign-out.
+A previously signed receipt can confirm a lost completion response. A new OTP
+from the primary number is required for recovery. The new phone gets a short
+download grant and a key envelope for its ephemeral RSA key. The device checks
+the checksum, SQLCipher database and owner, then confirms auth/restore/complete.
+One installation can claim the snapshot at a time. The original licence dates
+and branch stay intact. A successful refresh closes the recovery retry window.
+Never unlink a device manually. Upgrade the original installation before logging
+out. A missing device with no logout snapshot needs separate support.
+
+Changes are confined to Dairy's __init__, storefront, session, activation, store,
+provision, tests/test_activation and this guide. Existing pre-upgrade access
+tokens remain valid until expiry or logout. Eleven local tests passed with
+disposable MariaDB and substituted OTP and object storage. An end-to-end
+two-device acceptance test still requires the real owner and DEV Admin.

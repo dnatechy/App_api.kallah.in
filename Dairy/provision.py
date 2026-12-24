@@ -82,14 +82,15 @@ def enrol(c, data):
 def issue(c, device):
     r = one(
         c,
-        f"""SELECT licence_uid,term_no,installation_uid,principal_uid,tenant_uid,branch_uid
+        f"""SELECT licence_uid,term_no,installation_uid,principal_uid,tenant_uid,branch_uid,settings_json
         FROM {CORE}device_licences WHERE installation_uid=%s AND active_flag=1
         AND app_code='dairy' AND plan_code IN ('dev_trial','monthly') AND starts_at<=UTC_TIMESTAMP(6)
         AND expires_at>UTC_TIMESTAMP(6)""",
         (identifier(device),),
     )
     require(r, "UNKNOWN_DEVICE")
-    return serializer("access").dumps(list(r.values()))
+    epoch = json.loads(r.pop("settings_json") or "{}").get("session_epoch")
+    return serializer("access").dumps([*r.values(), epoch])
 
 
 def link(c, a, b):
