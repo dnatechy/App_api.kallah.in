@@ -66,6 +66,47 @@ def create_product(c, s, actor, event, key, p):
     product(c, s, key, milk_only=False, definition=p)
 
 
+def update_product(c, s, actor, event, key, p):
+    """Update only this branch's Dairy item, keeping quantities and posted lines immutable."""
+    name = label(p.get("name"))
+    sale, buy = number(p.get("sale"), 1), number(p.get("purchase"))
+    available = p.get("available")
+    require(type(available) is bool)
+    row = one(c, f"""SELECT i.unit_code, i.quantity_scale, i.base_name, b.is_available, b.revision,
+        b.sale_price_minor, b.purchase_price_minor FROM {CORE}branch_catalog_items b
+        JOIN {CORE}catalog_items i USING(tenant_uid,item_uid)
+        WHERE {SCOPE} AND item_uid=%s AND i.archived_at IS NULL AND b.archived_at IS NULL FOR UPDATE""",
+        (*s, key))
+    require(row, "UNKNOWN_PRODUCT", 424)
+    require((row["unit_code"], row["quantity_scale"]) == (p.get("unit"), number(p.get("scale"), 1, 1000)),
+            "UNIT_MISMATCH", 409)
+    old = p.get("previous")
+    require(isinstance(old, dict) and type(old.get("available")) is bool)
+    require((row["base_name"], row["sale_price_minor"], row["purchase_price_minor"], bool(row["is_available"])) ==
+            (old.get("name"), old.get("sale"), old.get("purchase"), old["available"]), "CATALOG_CHANGED", 409)
+    if not available:
+        require(not one(c, f"""SELECT 1 FROM {MILK}delivery_plans WHERE {SCOPE}
+            AND item_uid=%s AND archived_at IS NULL AND (end_on IS NULL OR
+            end_on>=DATE(UTC_TIMESTAMP()+INTERVAL 330 MINUTE)) LIMIT 1""", (*s, key)), "PLAN_ACTIVE", 409)
+        balance = one(c, f"""SELECT COALESCE(SUM(quantity_delta),0) qty FROM {COM}stock_movements
+            WHERE {SCOPE} AND item_uid=%s""", (*s, key))
+        require(balance["qty"] == 0, "STOCK_REMAINS", 409)
+        if row["unit_code"] == "L":
+            require(one(c, f"""SELECT 1 FROM {CORE}branch_catalog_items b JOIN {CORE}catalog_items i
+                USING(tenant_uid,item_uid) WHERE {SCOPE} AND item_uid<>%s AND BINARY i.unit_code='L'
+                AND b.is_available=1 AND b.archived_at IS NULL AND i.archived_at IS NULL LIMIT 1""",
+                (*s, key)), "LAST_MILK", 409)
+    if name != row["base_name"]:
+        require(not one(c, f"""SELECT 1 FROM {CORE}branch_catalog_items
+            WHERE tenant_uid=%s AND branch_uid<>%s AND item_uid=%s LIMIT 1""", (*s, key)), "SHARED_ITEM", 409)
+        c.execute(f"""UPDATE {CORE}catalog_items SET base_name=%s, revision=revision+1
+            WHERE tenant_uid=%s AND item_uid=%s""", (name, s[0], key))
+    c.execute(f"""UPDATE {CORE}branch_catalog_items SET sale_price_minor=%s, purchase_price_minor=%s,
+        is_available=%s, revision=revision+1 WHERE {SCOPE} AND item_uid=%s""",
+        (sale, buy, int(available), *s, key))
+    return row["revision"] + 1
+
+
 def party(c, s, party_id, supplier=False, *, accepted_trade=False):
     r = one(
         c,
@@ -584,6 +625,20 @@ def reverse(c, s, actor, event, key, p):
         f"WHERE {SCOPE} AND entry_uid=%s",
         (reason, *s, key),
     )
+
+
+def update_request(c, s, actor, event, key, p):
+    status = p.get("status")
+    require(status in ("acknowledged", "resolved"))
+    row = one(c, f"""SELECT status, revision FROM {MILK}customer_messages WHERE {SCOPE}
+        AND message_uid=%s AND message_kind='request' AND source_kind='assisted' FOR UPDATE""",
+        (*s, key))
+    require(row, "REQUEST_NOT_SYNCED", 424)
+    require(row["status"] == "open" or (row["status"] == "acknowledged" and status == "resolved"),
+            "REQUEST_ALREADY_UPDATED", 409)
+    c.execute(f"""UPDATE {MILK}customer_messages SET status=%s, updated_at=UTC_TIMESTAMP(6),
+        revision=revision+1 WHERE {SCOPE} AND message_uid=%s""", (status, *s, key))
+    return row["revision"] + 1
 
 
 def customer_request(c, s, actor, event, key, p):

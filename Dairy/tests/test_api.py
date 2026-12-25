@@ -794,3 +794,38 @@ def test_scale_spoof_and_nonmilk_plan_rollback():
     with transaction() as c:
         assert one(c, f"SELECT SUM(quantity_delta) n FROM {COM}stock_movements WHERE tenant_uid=%s AND item_uid=%s",
                    (a.tenant, item))["n"] == 5
+
+
+@dbtest
+def test_product_price_archive_restore_and_scope():
+    a, other = Phone(), Phone()
+    key = uid()
+    old = dict(unit="kg", scale=1000, name="Ghee", sale=60000, purchase=40000, available=True)
+    assert a.push(op("dairy_product", "create", key, **old))[0]["status"] == "applied"
+    new = dict(old, name="Fresh ghee", sale=66000, purchase=45000)
+    change = op("dairy_product", "update", key, previous=old, **new)
+    assert other.push(change)[0]["error_code"] == "UNKNOWN_PRODUCT"
+    assert a.push(change)[0]["status"] == "applied"
+    assert a.push(change)[0]["status"] == "duplicate"
+    assert a.push(dict(change, op_id=uid()))[0]["error_code"] == "CATALOG_CHANGED"
+    hidden = dict(new, available=False)
+    assert a.push(op("dairy_product", "update", key, previous=new, **hidden))[0]["status"] == "applied"
+    with transaction() as c:
+        assert one(c, f"""SELECT is_available, sale_price_minor, base_name FROM {CORE}catalog_items
+            JOIN {CORE}branch_catalog_items USING(tenant_uid,item_uid) WHERE {SCOPE} AND item_uid=%s""",
+            (*a.scope, key)) == dict(is_available=0, sale_price_minor=66000, base_name="Fresh ghee")
+    assert a.push(op("dairy_product", "update", key, previous=hidden, **new))[0]["status"] == "applied"
+    milk = dict(unit="L", scale=1000, name="Cow Milk", sale=6000, purchase=4500, available=True)
+    assert a.push(op("dairy_product", "update", a.item, previous=milk, **dict(milk, available=False)))[0]["error_code"] == "LAST_MILK"
+
+
+@dbtest
+def test_inbox_acknowledge_and_resolve():
+    a, key = Phone(), uid()
+    assert a.push(a.customer())[0]["status"] == "applied"
+    create = op("customer_request", "create", key, party_id=a.party, locale="ta-IN", message_text="மாலை பால்")
+    ack = op("customer_request", "update", key, status="acknowledged")
+    done = op("customer_request", "update", key, status="resolved")
+    assert [r["version"] for r in a.push(create, ack, done)] == [1, 2, 3]
+    assert a.push(dict(ack, op_id=uid()))[0]["status"] == "conflict"
+    assert a.push(done)[0]["status"] == "duplicate"

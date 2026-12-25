@@ -27,12 +27,14 @@ from .store import (
 
 HANDLERS = {
     ("dairy_product", "create"): ledger.create_product,
+    ("dairy_product", "update"): ledger.update_product,
     ("party", "create"): ledger.save_party,
     ("ledger_document", "post"): ledger.post,
     ("ledger_document", "reverse"): ledger.reverse,
     ("payment", "post"): ledger.payment,
     ("stock_movement", "post"): ledger.movement,
     ("customer_request", "create"): ledger.customer_request,
+    ("customer_request", "update"): ledger.update_request,
 }
 
 
@@ -165,8 +167,8 @@ def execute(c, user, op):
                 .date()
                 .isoformat()
             )
-        handler(c, s, user["principal_uid"], event, key, data)
-        version = 2 if action == "reverse" else 1
+        revision = handler(c, s, user["principal_uid"], event, key, data)
+        version = revision if action == "update" else (2 if action == "reverse" else 1)
         changes = [(s, event, data)]
     result = {"op_id": oid, "status": "applied", "version": version, "server_id": key}
     for change in changes:

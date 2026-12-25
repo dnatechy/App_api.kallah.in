@@ -115,7 +115,7 @@ for that licence is rejected. This does not collect money or configure recurring
   requests, and trade propose/update/accept/decline/withdraw. Agreed references are unique
   for active trades in a branch pair. Require manual review for similar trades with no reference.
 - Scheduled delivery, push transport, SMS delivery, entitlement transfer, member lookup,
-  translation endpoints, public ratings, full restore, later catalog edits, unmatched requests,
+  translation endpoints, public ratings, full restore, unmatched requests,
   historic backfill and full contact sync remain separate work. Notifications are in-app reads.
 
 ## Verification
@@ -219,3 +219,25 @@ for retries. Review previous conflicts separately before any resubmission.
 
 Checked using 25 isolated pytest cases on disposable MariaDB 10.11 and all
 five v1.0.2 schemas. Hosted smoke tests and device acceptance are separate.
+
+## DEV catalogue and assisted requests
+
+Deploy ledger.py, sync.py and activation.py together within the existing DEV Dairy mount.
+There is no DDL, package, gateway, Book or other API change. Deploy before distributing
+the matching Android client. Revert all three together if needed.
+
+- dairy_product/update posts the previous name, prices and availability alongside
+  the new fields. The server checks branch ownership and the previous values.
+  Units, scales and posted documents remain immutable. Items shared across branches
+  cannot be renamed here. A removed item stays in history and can be restored.
+  Active plans, remaining stock and the last milk product block removal.
+  Activation returns availability and up to 500 non-archived items.
+- customer_request/update advances assisted requests from open to acknowledged
+  or resolved. Only linked requests sync. Unassigned notes stay on the phone.
+- Each edit commits a new event revision. Duplicate operation IDs are replay-safe.
+  Regular changes are pushed from the phone. Only partner and trade events are
+  applied by the phone on pull. The Book publication is still a separate snapshot.
+- The annual offer is display-only on Android. No paid licences, renewal dates,
+  entitlement gates or payment collection are changed by this patch.
+- Verified all 27 Dairy tests using five disposable MariaDB 10.11.18 schemas,
+  including scope isolation, stale updates, restore, request transitions and replay.

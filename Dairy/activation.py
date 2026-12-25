@@ -405,8 +405,10 @@ def activate():
             result["refresh"] = refresh
             c.execute(
                 f"""SELECT item_uid id,base_name name,unit_code unit,quantity_scale scale,sku code,
-                sale_price_minor sale,purchase_price_minor purchase FROM {CORE}catalog_items
-                JOIN {CORE}branch_catalog_items USING(tenant_uid,item_uid) WHERE tenant_uid=%s AND branch_uid=%s LIMIT 50""",
+                sale_price_minor sale,purchase_price_minor purchase, b.is_available available FROM {CORE}catalog_items i
+                JOIN {CORE}branch_catalog_items b USING(tenant_uid,item_uid) WHERE tenant_uid=%s AND branch_uid=%s
+                AND i.archived_at IS NULL AND b.archived_at IS NULL
+                ORDER BY b.is_available DESC, (sku='COW_MILK') DESC, item_uid LIMIT 500""",
                 (lic["tenant_uid"], lic["branch_uid"]),
             )
             result["products"] = c.fetchall()
