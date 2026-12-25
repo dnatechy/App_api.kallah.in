@@ -210,6 +210,33 @@ def verify():
                             rid=backup["rid"],
                         ),
                     )
+                if lic["installation_uid"] != p["device"]:
+                    require(
+                        lic["starts_at"] <= now() < lic["expires_at"], "PLAN_ENDED", 402
+                    )
+                    require(
+                        not one(
+                            c,
+                            f"""SELECT 1 FROM {CORE}device_licences WHERE installation_uid=%s
+                            AND app_code='dairy' AND active_flag=1 AND licence_uid<>%s FOR UPDATE""",
+                            (p["device"], lic["licence_uid"]),
+                        ),
+                        "DEVICE_ALREADY_LINKED",
+                        409,
+                    )
+                    return dict(
+                        takeover_required=True,
+                        business=lic["display_name"],
+                        owner=row["display_name"],
+                        ticket=ticket(
+                            "takeover",
+                            lic=lic["licence_uid"],
+                            member=row["principal_uid"],
+                            device=p["device"],
+                            mobile=p["mobile"],
+                            previous=lic["installation_uid"] or "",
+                        ),
+                    )
             require(
                 lic and lic["installation_uid"] == p["device"], "TRANSFER_REQUIRED", 409
             )
@@ -446,10 +473,75 @@ def renew():
         return response(c, lic)
 
 
+def takeover():
+    b = body()
+    claims = unpack("takeover", b.get("ticket"), 300)
+    device = identifier(b.get("installation_id"))
+    require(claims["device"] == device, "DEVICE_MISMATCH", 403)
+    lang, mother = b.get("language"), b.get("mother")
+    require(lang in LANGS and mother in LANGS, "LANGUAGE")
+    try:
+        raw = base64.b64decode(b.get("database_key"), validate=True)
+        pub = base64.b64decode(b.get("public_key"), validate=True)
+        require(len(raw) == 32 and len(pub) < 512)
+    except (TypeError, ValueError):
+        raise Problem("INVALID_KEY") from None
+    with transaction() as c:
+        lic = find_licence(c, claims["member"])
+        require(lic and lic["licence_uid"] == claims["lic"], "TRANSFER_REQUIRED", 409)
+        require(lic["starts_at"] <= now() < lic["expires_at"], "PLAN_ENDED", 402)
+        require(
+            (lic["installation_uid"] or "") in (claims["previous"], device),
+            "TRANSFER_REQUIRED",
+            409,
+        )
+        require(
+            not one(
+                c,
+                f"""SELECT 1 FROM {CORE}device_licences WHERE installation_uid=%s
+                AND app_code='dairy' AND active_flag=1 AND licence_uid<>%s FOR UPDATE""",
+                (device, lic["licence_uid"]),
+            ),
+            "DEVICE_ALREADY_LINKED",
+            409,
+        )
+        cfg = json.loads(lic["settings_json"] or "{}")
+        meta = json.loads(lic["checkpoints_json"] or "{}")
+        refresh = secrets.token_urlsafe(36)
+        cfg["key"] = seal("db:" + lic["tenant_uid"], raw)
+        cfg["mother"] = mother
+        cfg["session_epoch"] = uid()
+        cfg["renew"] = mac("refresh", refresh.encode()).hex()
+        for k in ["leaving", "claim", "restoring", "recovery_request"]:
+            meta.pop(k, None)
+        meta["switched_at"] = int(time.time())
+        c.execute(
+            f"""UPDATE {CORE}device_licences
+            SET installation_uid=%s, device_public_key=%s, settings_json=%s, checkpoints_json=%s
+            WHERE licence_uid=%s AND active_flag=1 AND app_code='dairy'""",
+            (device, pub, json.dumps(cfg), json.dumps(meta), lic["licence_uid"]),
+        )
+        lic["installation_uid"] = device
+        lic["checkpoints_json"] = json.dumps(meta)
+        result = response(c, lic)
+        result["refresh"] = refresh
+        c.execute(
+            f"""SELECT item_uid id,base_name name,unit_code unit,quantity_scale scale,sku code,
+            sale_price_minor sale,purchase_price_minor purchase, b.is_available available FROM {CORE}catalog_items i
+            JOIN {CORE}branch_catalog_items b USING(tenant_uid,item_uid) WHERE tenant_uid=%s AND branch_uid=%s
+            AND i.archived_at IS NULL AND b.archived_at IS NULL
+            ORDER BY b.is_available DESC, (sku='COW_MILK') DESC, item_uid LIMIT 500""",
+            (lic["tenant_uid"], lic["branch_uid"]),
+        )
+        result["products"] = c.fetchall()
+        return result
+
+
 def register(app, prefix):
     for path, fn in [
         ("auth/otp/request", start),
         ("auth/otp/verify", verify),
+        ("auth/takeover", takeover),
         ("devices/activate", activate),
         ("auth/refresh", renew),
     ]:

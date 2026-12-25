@@ -241,3 +241,19 @@ the matching Android client. Revert all three together if needed.
   entitlement gates or payment collection are changed by this patch.
 - Verified all 27 Dairy tests using five disposable MariaDB 10.11.18 schemas,
   including scope isolation, stale updates, restore, request transitions and replay.
+
+## DEV · Confirmed device switch (takeover)
+
+Deploy `Dairy/activation.py` from `V05` within the existing DEV Dairy mount. No SQL DDL,
+gateway, POS, Bill, Admin or Passenger change is required.
+
+- When a verified primary owner signs in on a new installation while another device is still
+  linked (and no logout snapshot is waiting), `POST auth/otp/verify` returns
+  `takeover_required=true`, `business`, `owner` and a 5-minute signed `takeover` ticket.
+- After explicit user confirmation on the warning dialog, `POST auth/takeover` atomically
+  rebinds `device_licences.installation_uid` and `device_public_key`, seals the new device's
+  database key, rotates `session_epoch` and `renew` (immediately invalidating the previous
+  device's access and refresh tokens), and preserves `tenant_uid`, `branch_uid`, `starts_at`
+  and `expires_at` without resetting the free period.
+- Existing clean **More → Log out** backup restore (`restore=true`) continues to take priority
+  whenever a logout snapshot is available.

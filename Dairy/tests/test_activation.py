@@ -318,3 +318,49 @@ def test_logout_restore(flow, monkeypatch):
         client.get("/me", headers={"Authorization": "Bearer " + token}).status_code
         == 403
     )
+
+
+def test_device_takeover_locks_old_device(flow):
+    client, post, login, b = flow
+    mobile = "9777788900"
+    old_active = post("devices/activate", dict(b, ticket=login(mobile)))
+    old_token = old_active["access_token"]
+    assert client.get("/me", headers={"Authorization": "Bearer " + old_token}).status_code == 200
+
+    new_id = uid()
+    otp = post("auth/otp/request", dict(installation_id=new_id, mobile=mobile))
+    verified = post(
+        "auth/otp/verify",
+        dict(installation_id=new_id, code="1234", challenge=otp["challenge"]),
+    )
+    assert verified["takeover_required"] is True
+    assert verified["business"] == "Test Dairy"
+
+    takeover_req = dict(
+        ticket=verified["ticket"],
+        installation_id=new_id,
+        language="en-IN",
+        mother="ta-IN",
+        database_key=base64.b64encode(secrets.token_bytes(32)).decode(),
+        public_key=b["public_key"],
+    )
+    post("auth/takeover", dict(takeover_req, installation_id=uid()), 403)
+    switched = post("auth/takeover", takeover_req)
+    assert switched["tenant_id"] == old_active["tenant_id"]
+    assert switched["expires_ms"] == old_active["expires_ms"]
+    assert switched["installation_id"] == new_id
+    assert len(switched["products"]) == 1
+
+    # Old device is immediately locked out on both API reads and refresh
+    assert client.get("/me", headers={"Authorization": "Bearer " + old_token}).status_code == 403
+    post("auth/refresh", old_active, 403)
+
+    # New device works normally
+    assert (
+        client.get(
+            "/me", headers={"Authorization": "Bearer " + switched["access_token"]}
+        ).status_code
+        == 200
+    )
+    assert post("auth/refresh", switched)["installation_id"] == new_id
+
