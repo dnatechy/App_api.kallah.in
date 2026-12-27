@@ -75,5 +75,11 @@ def create_app(test_config: dict | None = None) -> Flask:
             from Dairy import hosted_app
             return hosted_app()(environ, start_response)
 
-        app.wsgi_app = DispatcherMiddleware(app.wsgi_app, {"/api/v1/Dairy": dairy_dev})
+        def vcard_dev(environ, start_response):
+            from vCard import hosted_app
+            return hosted_app(app)(environ, start_response)
+
+        app.wsgi_app = DispatcherMiddleware(app.wsgi_app, {
+            "/api/v1/Dairy": dairy_dev, "/api/v1/vCard": vcard_dev,
+        })
     return app

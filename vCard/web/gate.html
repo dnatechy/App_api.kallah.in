@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>KALLAH VCard · Studio</title><meta name="theme-color" content="#191732">
+<base href="@@BASE@@"><link rel="stylesheet" href="studio.css"><link rel="icon" href="data:,"></head><body class="lock">
+<main class="access"><div class="stamp">K</div><div class="eyebrow">KALLAH &nbsp; / &nbsp; VCARD</div>
+<h1>Private preview</h1><p>Enter your access key to open the DEV studio for five minutes.</p>
+<form><label>Access key<input type="password" autocomplete="off" required inputmode="numeric" autofocus maxlength="80" placeholder="••••••"></label>
+<p role="alert"></p><button class="primary wide">Unlock preview <span>→</span></button></form></main>
+<script>
+document.querySelector('form').onsubmit=async e=>{
+ e.preventDefault();const btn=e.target.querySelector('button');btn.disabled=true;
+ try{const r=await fetch('unlock',{method:'POST',headers:{'Content-Type':'application/json','X-VCard':'1'},body:JSON.stringify({key:e.target.querySelector('input').value})});
+ if(r.ok){location.reload();return}
+ document.querySelector('[role=alert]').textContent=r.status===429?'Too many attempts. Try again in five minutes.':r.status===403?'Check your access key.':'Studio unavailable. Please retry.'
+ }catch{document.querySelector('[role=alert]').textContent='Please check your connection.'}
+ finally{btn.disabled=false}
+}
+</script></body></html>

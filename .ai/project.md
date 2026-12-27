@@ -552,3 +552,12 @@ Fixed the live Cash-sale open-drawer sync crash and hardened the entire v2 sync 
 ## 2026-12-22 V05 pilot
 
 See Scripts/v05/README.md for the DEV-only /api/v1/v05 API, Admin approval, rollout and rollback. Separate V05 owners and journal only. No legacy business migration.
+
+
+## 2026-12-27 · KALLAH VCard Studio · V05 DEV
+
+Owner authorized the complete DEV dashboard, editing, preview/publish, QR stand activation and V05 Admin OTP as payment simulation. V05 base 24c5ef1b61aea894bed512d61be4dd8651cd0354. DEV child checkout had an existing Dairy overlay. Verified its app factory against the branch before applying the isolated mount. Outside the scope of this change are TST, PRD, the shared gateway, Admin mobile build, real payments and the protected live gallery.
+
+- Core_Kallah_Backend v01 commit 3a21a843f78f28dd5b1624a710022478b0cc1a6f adds the dedicated DEV schema and checks. The API change only modifies app/__init__.py for the lazy DEV mount and adds vCard/ code, web UI, CLI, preparation scripts and tests. See vCard/README.md for the runbook.
+- https://api.kallah.in/dev/api/v1/vCard/ supports 21 themes and one account with multiple profiles. A verified web order allocates a fresh ID. A sold QR stand requires a one-use key and an owner approval, preserving its preset plan. No prepaid checkout. Draft edits keep the current published snapshot online. Only first publication starts the clock. A one-time alias preserves the printed QR.
+- Nine isolated tests passed locally and on hosting. Chromium at 320, 390, 768 and 1366 CSS pixels passed both paths with a test issuer. All 21 samples rendered at 390, 768 and 1366. External playback was not part of those offline checks. Hosted HTTPS gate, session, both private QA stand plans, samples t001 and t021, alias availability and Dairy health passed. 100 units in stock plus 2 QA-only sold units. No real OTP was issued. Owner Admin-device OTP acceptance WAITING_OUTPUT. No TST or PRD promotion.
