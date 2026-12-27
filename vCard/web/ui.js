@@ -6,7 +6,7 @@ const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[k]+'
 const btn=(label,action,css='',glyph='')=>'<button type="button" class="'+css+'" data-go="'+esc(action)+'">'+(glyph?icon(glyph):'')+esc(label)+'</button>';
 const closeBtn='<button type="button" class="circle" data-go="close" aria-label="Close">'+icon('close')+'</button>';
 const brand='<a href="./" class="brand" aria-label="KALLAH VCard"><b>K</b>KALLAH <i>VCard</i></a>';
-const errors={ACCESS:'Check your access key.',LOCKED:'Preview expired.',UNAVAILABLE:'Studio unavailable. Please try again.',KEY:'Check the stand ID and key. Only a sold, unused key can be activated.',SLUG:'Use 3–40 letters, digits or hyphens starting with a letter. System paths and visiting ID formats are reserved.',TAKEN:'That address is taken. Please choose another.',MOBILE:'Enter a 10-digit Indian mobile number.',WAIT:'Please wait before trying again. Admin codes have a cooldown.',PENDING:'Waiting for approval in the KALLAH Admin app.',DENIED:'That code was not accepted. Please check the Admin app.',OTP:'Enter your four-digit Admin code.',RESTART:'The request expired. Please start again.',PREPAID:'This stand is prepaid. Complete its setup first.',CONTACT_REQUIRED:'Add a name and one public contact method.',QUOTE_DESTINATION:'Add a WhatsApp number or email for quotes.',POST_NUMBER:'Use a unique three-digit product number from 001 to 999.',POST_URL:'Add a title and a valid public Instagram, YouTube, Facebook or LinkedIn post URL.',ARTICLE_URL:'Enter an article link or remove the empty entry.',PHONE:'Check the public phone and WhatsApp numbers. Use 10 digits or +country code.',EMAIL:'Check the email address.',HTTPS_LINK:'Use complete https:// links.',CONFLICT:'A newer draft exists. Reload to avoid replacing it.',USE_OWNER_PHONE:'Enter the mobile number used to sign in.',ADMIN_UNAVAILABLE:'The DEV Admin approval service is unavailable.',EXPIRED:'The term has expired. This page is offline.',CHECK_FIELDS:'Check the length and format of your entries.',SIZE:'This draft is too large. Shorten the descriptions.',TOO_MANY_LINKS:'Keep up to 60 posts and 60 articles.'};
+const errors={PHOTO:'Choose a JPG, PNG or WebP image up to 20 MB. Try a smaller image if needed.',ACCESS:'Check your access key.',LOCKED:'Preview expired.',UNAVAILABLE:'Studio unavailable. Please try again.',KEY:'Check the stand ID and key. Only a sold, unused key can be activated.',SLUG:'Use 3–40 letters, digits or hyphens starting with a letter. System paths and visiting ID formats are reserved.',TAKEN:'That address is taken. Please choose another.',MOBILE:'Enter a 10-digit Indian mobile number.',WAIT:'Please wait before trying again. Admin codes have a cooldown.',PENDING:'Waiting for approval in the KALLAH Admin app.',DENIED:'That code was not accepted. Please check the Admin app.',OTP:'Enter your four-digit Admin code.',RESTART:'The request expired. Please start again.',PREPAID:'This stand is prepaid. Complete its setup first.',CONTACT_REQUIRED:'Add a name and one public contact method.',QUOTE_DESTINATION:'Add a WhatsApp number or email for quotes.',POST_NUMBER:'Use a unique three-digit product number from 001 to 999.',POST_URL:'Add a title and a valid public Instagram, YouTube, Facebook or LinkedIn post URL.',ARTICLE_URL:'Enter an article link or remove the empty entry.',PHONE:'Check the public phone and WhatsApp numbers. Use 10 digits or +country code.',EMAIL:'Check the email address.',HTTPS_LINK:'Use complete https:// links.',CONFLICT:'A newer draft exists. Reload to avoid replacing it.',USE_OWNER_PHONE:'Your session needs to be refreshed. Please sign in again.',ADMIN_UNAVAILABLE:'The DEV Admin approval service is unavailable.',EXPIRED:'The term has expired. This page is offline.',CHECK_FIELDS:'Check the length and format of your entries.',SIZE:'This draft is too large. Shorten the descriptions.',TOO_MANY_LINKS:'Keep up to 60 posts and 60 articles.'};
 let me,catalogue,active,section='profile',kind='all',job='',themeFor='',currentScreen='',notifyTimer,checkout={},saving=false;
 const cardFor=code=>me.cards.find(x=>x.code.replace('-','')===code.replace('-',''));
 const theme=id=>catalogue.cards.find(c=>c.id===id);
@@ -30,12 +30,13 @@ async function api(action,data={}){
 function header(){
  topbar.className='';
  topbar.innerHTML='<nav class="bar">'+brand+'<div class="row">'+
+ (currentScreen==='editor'?btn('Meta information','tab:meta','meta-button','news'): '')+
  (me.logged?(currentScreen==='dashboard'?btn('New card','purchase','primary','plus'):btn('My cards','home','plain','user'))+'<button aria-label="Sign out" title="Sign out" class="circle" data-go="logout">'+icon('out')+'</button>':
  btn('Sign in','login','plain')+btn('Purchase','purchase','primary'))+'</div></nav>';
 }
 let y=0;window.addEventListener('scroll',()=>{topbar.classList.toggle('away',currentScreen==='gallery'&&scrollY>y&&scrollY>110);y=scrollY},{passive:true});
 function screen(name,html){
- currentScreen=name;header();stage.innerHTML=html;window.scrollTo(0,0)
+ stage.classList.remove('immersive');document.body.dataset.screen=name;currentScreen=name;header();stage.innerHTML=html;window.scrollTo(0,0)
 }
 function modal(title,content,style=''){
  sheet.className=style;sheet.innerHTML='<div class="between"><h2>'+esc(title)+'</h2>'+closeBtn+'</div><div class="stack steps">'+content+'<p role="alert"></p></div>';
@@ -54,7 +55,7 @@ function gallery(code=''){
  const list=['all','individual','business'];
  const hero=change?'<div class="between"><h1>Choose a design</h1>'+btn('Back','edit:'+code,'','back')+'</div><p style="margin-top:12px">'+esc(label(cardFor(code)))+' · Your details and printed QR stay the same.</p>':
  '<div class="intro"><div class="eyebrow">Digital visiting cards</div><h1>One scan. <em>All of you.</em></h1><p>Pick a design for your work, your business or your next big idea.</p><div class="fan" aria-hidden="true"><i></i><i></i><i><b>K.</b><svg viewBox="0 0 24 24"><path d="M0 0h10v10H0zM14 0h10v10H14zM0 14h10v10H0zM14 14h4v4h-4zM20 14h4v10h-4zM14 20h4v4h-4z"/><path fill="white" d="M2 2h6v6H2zM16 2h6v6h-6zM2 16h6v6H2z"/></svg></i></div></div>';
- screen('gallery','<div class="wrap">'+hero+'<div class="filter"><div class="pills">'+list.map(k=>btn(cap(k),'kind:'+k,k===kind?'on':'')).join('')+'</div><select aria-label="Show profession first" id="profession"><option value="">All professions</option>'+catalogue.jobs.filter(j=>j.id!=='other').sort((a,b)=>a.label[0].localeCompare(b.label[0])).map(j=>'<option value="'+esc(j.id)+'" '+(j.id===job?'selected':'')+'>'+esc(j.label[0])+'</option>').join('')+'<option value="other" '+(job==='other'?'selected':'')+'>Other</option></select></div><div class="labels"></div><div class="gallery"></div></div>');
+ screen('gallery','<div class="wrap">'+hero+'<div class="filter"><div class="pills">'+list.map(k=>btn(cap(k),'kind:'+k,k===kind?'on':'')).join('')+'</div><select aria-label="Show profession first" id="profession"><option value="">All professions</option>'+catalogue.jobs.filter(j=>j.id!=='other'&&(kind==='all'||j.type===kind||j.type==='all')).sort((a,b)=>a.label[0].localeCompare(b.label[0])).map(j=>'<option value="'+esc(j.id)+'" '+(j.id===job?'selected':'')+'>'+esc(j.label[0])+'</option>').join('')+'<option value="other" '+(job==='other'?'selected':'')+'>Other</option></select></div><div class="labels"></div><div class="gallery"></div></div>');
  $('#profession').onchange=e=>{job=e.target.value;tiles()};tiles()
 }
 function tiles(){
@@ -62,15 +63,36 @@ function tiles(){
  const rank=c=>!j||job==='other'?999:j.rank?.includes(c.n)?j.rank.indexOf(c.n):c.roles.includes(job)?10:999;
  const priority=[1,7,21,15,5,14,4,8,11,3,16,10,12,6,18,9,13,17,20,19,2];
  const list=catalogue.cards.filter(c=>kind==='all'||c.type===kind).sort((a,b)=>rank(a)-rank(b)||priority.indexOf(a.n)-priority.indexOf(b.n));
+ themeList=list.map(c=>c.id);
  $('.labels').innerHTML=list.length+' designs <small>'+(list.some(c=>rank(c)<999)?'Recommended first':'')+'</small>';
  $('.gallery').innerHTML=list.map((c,i)=>{
  const picked=themeFor&&cardFor(themeFor).data.theme===c.id;
  return '<button class="tile '+(picked?'active':'')+'" data-go="look:'+c.id+'"><img src="'+c.preview+'" '+(i>7?'loading="lazy"':'')+' alt="">'+(picked||rank(c)<999?'<span class="pick tag">'+(picked?'Selected':'Top match')+'</span>':'')+'<span class="between"><span><strong>'+esc(c.title[0])+'</strong><small>'+esc(c.name[0])+'</small></span>'+icon('arrow')+'</span></button>'}).join('')
 }
-function viewer(title,route,actions){
- sheet.className='viewer';sheet.innerHTML='<header class="between"><strong>'+esc(title)+'</strong><div class="row"><div class="switch">'+btn('Desktop','wide','on')+btn('Mobile','narrow')+'</div>'+closeBtn+'</div></header><iframe title="Card preview" allow="autoplay; fullscreen; clipboard-write" src="'+esc(route)+'"></iframe><div class="between actions">'+actions+'</div>';
- if(!sheet.open)sheet.showModal()
+let themeList=[],beforeView=0;
+function fullView(id=''){
+ const preview=!id, index=themeList.indexOf(id);
+ if(currentScreen!=='viewer'){
+  beforeView=scrollY;
+  history.pushState({view:true},'',location.pathname+'#preview');
+ }
+ const target=i=>themeList[(index+i+themeList.length)%themeList.length];
+ const route=preview?'draft/'+active.code:themeFor?'try/'+themeFor+'/'+id:'sample/'+id;
+ const button=(label,cmd,svg)=>'<button type="button" data-go="'+cmd+'" class="circle" aria-label="'+label+'" title="'+label+'">'+icon(svg)+'</button>';
+ const controls=preview?btn('Edit','return','plain','back')+btn('Publish','release','primary','next'):
+  button('Previous','look:'+target(-1),'back')+btn('Next','look:'+target(1),'','next')+btn('Choose this','choose:'+id,'primary');
+ screen('viewer','<div class="viewbar">'+button('Back','return','close')+'<strong>'+esc(preview?'Private preview':theme(id).name[0])+'</strong><div class="row">'+controls+
+  btn('Hide header','hide','plain hidebar','preview')+'</div></div>'+btn('Show header','showbar','showbar','preview')+
+  '<iframe title="Card preview" allow="autoplay; fullscreen; clipboard-write" src="'+esc(route)+'"></iframe>')
 }
+function leaveView(){
+ if(currentScreen!=='viewer')return;
+ const preview=!location.hash&&!!active&&!!$('#stage iframe')&&$('#stage iframe').getAttribute('src').startsWith('draft/');
+ if(preview)editor(active.code);
+ else gallery(themeFor);
+ scrollTo(0,beforeView)
+}
+addEventListener('popstate',()=>{if(currentScreen==='viewer'){if(sheet.open)closeSheet();leaveView()}});
 function access(mode){
  if(mode==='setup'){
   screen('setup','<div class="center"><div class="access"><div class="stamp">K</div><div class="eyebrow">KALLAH VCard · QR stand</div><h1>Set up your card</h1><p>Your visiting ID</p><div class="code">'+esc(launch.code)+'</div>'+btn('Setup','setup','primary wide','next')+'</div></div>');
@@ -85,13 +107,13 @@ function keyForm(){
 function signIn(mode='login',claim=null){
  checkout={purpose:mode};
  modal(mode==='claim'?'Stand verified':'Welcome to KALLAH',(claim?'<span class="tag live">'+esc(label(claim))+' · Prepaid</span><p>Your term starts on first publish. No checkout needed.</p>':'')+
- '<p>Register or sign in with your mobile number. Your DEV code comes through KALLAH Admin.</p><form class="stack" data-form="start">'+mobile()+'<button class="primary">Register or sign in '+icon('next')+'</button></form>')
+ (me.logged?'<p>Link this stand to your signed-in account. Confirm with KALLAH Admin.</p>':'<p>Register or sign in with your mobile number. Your DEV code comes through KALLAH Admin.</p>')+'<form class="stack" data-form="start">'+mobile()+'<button class="primary">'+(me.logged?'Link to my account ':'Register or sign in ')+icon('next')+'</button></form>')
 }
-function mobile(){return '<label>Mobile number · India (+91)<input name="mobile" inputmode="numeric" autocomplete="tel-national" required pattern="[6-9][0-9]{9}" maxlength="10" placeholder="10-digit mobile number"></label>'}
+function mobile(){return me.logged?'':'<label>Mobile number · India (+91)<input name="mobile" inputmode="numeric" autocomplete="tel-national" required pattern="[6-9][0-9]{9}" maxlength="10" placeholder="10-digit mobile number"></label>'}
 function purchase(id='',alias=''){
  const pre=alias?cardFor(alias):null;
  const plan=pre?.plan||theme(id)?.type||(kind==='business'?'business':'individual');
- checkout={purpose:alias?'alias':'purchase',plan,years:pre?.years||1,theme:id||pre?.data.theme||(plan==='business'?'t001':'t007'),code:alias};
+ checkout={explicitDesign:!!id||!!alias,purpose:alias?'alias':'purchase',plan,years:pre?.years||1,theme:id||pre?.data.theme||(plan==='business'?'t001':'t007'),code:alias};
  modal(alias?'Choose your link':'Choose your plan','<form class="stack" data-form="start"><div id="offers" class="stack"></div>'+
  (!alias?'<label class="check"><input id="custom" type="checkbox">Add a custom link · ₹100 once</label>':'')+
  '<div id="slugBox" '+(!alias?'hidden':'')+'><label>vcard.kallah.in/<input placeholder="mani-baskar" name="slug" maxlength="40"></label><div class="between"><small id="status">Your printed QR stays valid.</small>'+btn('Check','check','link')+'</div></div>'+
@@ -113,7 +135,7 @@ function totals(){
 }
 function line(a,n,last=false){return '<div class="between '+(last?'bill':'')+'"><span>'+esc(a)+'</span><b>'+money(n)+'</b></div>'}
 function otp(b){
- modal(b.quote?'Confirm your order':'Verify your mobile','<span class="tag">DEV · KALLAH Admin</span><p>Approve <b>'+esc(b.device)+'</b> in the Admin app. Enter the four-digit code here before the preview expires.</p>'+
+ modal(b.quote?'Confirm your order':'Verify your mobile','<span class="tag">DEV · KALLAH Admin</span><p>Approve <b>'+esc(b.device)+'</b> in the Admin app. Enter the four-digit code within five minutes, before access expires.</p>'+
  (b.quote?'<div class="summary">'+line('DEV total · no charge',b.quote.total)+'</div>':'')+
  '<form class="stack" data-form="otp"><label>Admin OTP<input id="otp" name="otp" inputmode="numeric" required maxlength="4" pattern="[0-9]{4}" autocomplete="one-time-code" placeholder="••••"></label><button class="primary">'+(b.quote?'Confirm DEV payment':'Verify & continue')+icon('next')+'</button></form>')
 }

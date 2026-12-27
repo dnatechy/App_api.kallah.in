@@ -3,8 +3,8 @@
 <title>KALLAH VCard · Studio</title><meta name="theme-color" content="#191732">
 <base href="@@BASE@@"><link rel="stylesheet" href="studio.css"><link rel="icon" href="data:,"></head><body class="lock">
 <main class="access"><div class="stamp">K</div><div class="eyebrow">KALLAH &nbsp; / &nbsp; VCARD</div>
-<h1>Private preview</h1><p>Enter your access key to open the DEV studio for five minutes.</p>
-<form><label>Access key<input type="password" autocomplete="off" required inputmode="numeric" autofocus maxlength="80" placeholder="••••••"></label>
+<h1>Private preview</h1><p>Enter your access key to open the DEV studio for 30 minutes.</p>
+<form><label>Access key<input type="password" autocomplete="off" required inputmode="numeric" autofocus maxlength="6" minlength="6" pattern="[0-9]{6}" oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" placeholder="••••••"></label>
 <p role="alert"></p><button class="primary wide">Unlock preview <span>→</span></button></form></main>
 <script>
 document.querySelector('form').onsubmit=async e=>{

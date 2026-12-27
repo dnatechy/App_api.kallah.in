@@ -3,6 +3,9 @@ from contextlib import contextmanager
 from hashlib import sha256
 import hmac
 import json
+import base64
+from cryptography.fernet import Fernet
+from .starter import starter, retheme
 import re
 import secrets
 import time
@@ -74,7 +77,7 @@ class Store:
 
     def open_session(self):
         raw = secrets.token_urlsafe(32)
-        end = self.now() + 300
+        end = self.now() + 1800
         with self.transaction() as q:
             q.execute('DELETE FROM vc_sessions WHERE expires<=?', self.now())
             q.execute('DELETE FROM vc_limits WHERE ends<=?', self.now())
@@ -85,6 +88,32 @@ class Store:
         rec = q.one('SELECT * FROM vc_sessions WHERE sid=? AND expires>?', sid, self.now(), lock=lock)
         check(rec, 'LOCKED', 401)
         return rec
+
+    def phone_box(self):
+        # Only a short-lived, encrypted session copy. Never include it in a card or a response.
+        key=base64.urlsafe_b64encode(bytes.fromhex(self.mac('session-phone','v1')))
+        return Fernet(key)
+
+    def idle(self, s):
+        op=json.loads(s['operation'] or '{}')
+        return dump({'contact':op['contact']}) if s['owner_id'] and op.get('contact') else None
+
+    def current(self, row):
+        data=json.loads(row['draft'])
+        # Old unpublished drafts had no marker. Keep all nonempty owner values.
+        if not row['snapshot'] and 'defaults' not in data:
+            new=starter(self.assets,data['theme'],row['plan'])
+            for key,value in data.items():
+                if not value or key=='theme':
+                    continue
+                if key=='social':
+                    new['social'].update(value)
+                    new['defaults']=[k for k in new['defaults'] if k not in {'social.'+x for x in value}]
+                else:
+                    new[key]=value
+                    new['defaults']=[k for k in new['defaults'] if k!=key and not k.startswith(key+'.')]
+            return new
+        return data
 
     def address(self, row):
         return self.cfg['url'] + (row['slug'] or display(row['code']))
@@ -123,8 +152,8 @@ class Store:
         digest = self.mac('stand:' + code, raw)
         check(row and row['channel'] == 'stand' and row['state'] == 'sold' and row['sale_ref']
               and hmac.compare_digest(row['key_mac'] or '', digest), 'KEY', 403)
-        q.execute('UPDATE vc_sessions SET claim_code=?,claim_mac=?,operation=NULL WHERE sid=?',
-                  code, digest, s['sid'])
+        q.execute('UPDATE vc_sessions SET claim_code=?,claim_mac=?,operation=? WHERE sid=?',
+                  code, digest, self.idle(s), s['sid'])
         return dict(code=display(code), plan=row['plan'], years=row['years'])
 
     def stand(self, q, s):
@@ -136,9 +165,16 @@ class Store:
     def begin(self, q, s, b):
         mode = b.get('purpose')
         check(mode in ('login','purchase','claim','alias'))
-        mobile = text(b, 'mobile', 10)
+        if s['owner_id']:
+            check(mode!='login','RESTART',409)
+            sealed=json.loads(s['operation'] or '{}').get('contact')
+            check(sealed,'LOCKED',401)
+            mobile=self.phone_box().decrypt(sealed.encode()).decode()
+        else:
+            mobile = text(b, 'mobile', 10)
         check(re.fullmatch('[6-9][0-9]{9}', mobile), 'MOBILE')
-        op = dict(mode=mode, mobile_mac=self.mac('owner', mobile), device=str(uuid.uuid4()), end=s['expires'])
+        op = dict(mode=mode, mobile_mac=self.mac('owner', mobile), device=str(uuid.uuid4()),
+                  contact=self.phone_box().encrypt(mobile.encode()).decode(), end=min(self.now()+300,s['expires']))
         if mode in ('purchase', 'alias'):
             check(not s['claim_code'], 'PREPAID', 409)
             if mode == 'alias':
@@ -161,11 +197,11 @@ class Store:
         proof = self.issuer(dict(mobile=mobile, installation=op['device']), False)
         op.update(rid=proof['request_id'], proof=proof['proof'])
         q.execute('UPDATE vc_sessions SET operation=? WHERE sid=?', dump(op), s['sid'])
-        return dict(device=op['device'][:8], ends=s['expires'], quote=op.get('quote'), purpose=mode)
+        return dict(device=op['device'][:8], ends=op['end'], quote=op.get('quote'), purpose=mode)
 
     def verify(self, q, s, b):
         op = json.loads(s['operation'] or '{}')
-        check(op and op['end'] > self.now(), 'RESTART', 409)
+        check(op.get('end',0) > self.now(), 'RESTART', 409)
         pin = text(b, 'otp', 4)
         check(re.fullmatch('[0-9]{4}', pin), 'OTP')
         mode, bill = op['mode'], op.get('quote')
@@ -177,14 +213,14 @@ class Store:
         if mode == 'alias':
             check(not self.owned(q, s, op['target'], True)['slug'], 'HAS_SLUG')
         ok = self.issuer(dict(installation=op['device'], request_id=op['rid'], proof=op['proof'], code=pin), True)
-        check(ok is True and self.now() < s['expires'], 'RESTART', 403)
+        check(ok is True and self.now() < op['end'], 'RESTART', 403)
         owner = q.one('SELECT owner_id FROM vc_accounts WHERE phone_lookup=?', op['mobile_mac'], lock=True)
         oid = owner['owner_id'] if owner else uuid.uuid4().hex
         if not owner:
             q.execute('INSERT INTO vc_accounts VALUES(?,?,?)', oid, op['mobile_mac'], self.now())
         code = op.get('target')
         if mode=='claim':
-            data = draft(dict(theme='t001' if row['plan']=='business' else 't007'), row['plan'])
+            data = starter(self.assets,'t001' if row['plan']=='business' else 't007',row['plan'])
             check(q.execute("""UPDATE vc_cards SET owner_id=?,state='claimed',key_mac=NULL,draft=?
                          WHERE code=? AND key_mac=? AND owner_id IS NULL AND state='sold'""",
                          oid, dump(data), code, s['claim_mac']) == 1, 'KEY', 409)
@@ -195,7 +231,7 @@ class Store:
                     break
             else:
                 raise Denied('RESTART', 409)
-            data = draft(dict(theme=op['theme']), bill['plan'])
+            data = starter(self.assets,op['theme'],bill['plan'])
             q.execute("""INSERT INTO vc_cards(code,channel,plan,years,state,owner_id,slug,draft,created)
                          VALUES(?,'web',?,?,'claimed',?,?,?,?)""",
                       code,bill['plan'],bill['years'],oid,bill['slug'],dump(data),self.now())
@@ -206,27 +242,35 @@ class Store:
             q.execute('INSERT INTO vc_orders VALUES(?,?,?,?,?,?)',
                       op['rid'].replace('-', ''), oid, code, mode, dump(bill), self.now())
         raw = secrets.token_urlsafe(32)
-        q.execute('UPDATE vc_sessions SET sid=?,owner_id=?,operation=NULL,claim_code=NULL,claim_mac=NULL WHERE sid=?',
-                  self.mac('session', raw), oid, s['sid'])
+        q.execute('UPDATE vc_sessions SET sid=?,owner_id=?,operation=?,claim_code=NULL,claim_mac=NULL WHERE sid=?',
+                  self.mac('session', raw), oid, dump({'contact':op['contact']}), s['sid'])
         return dict(code=code, purpose=mode, expires=s['expires'], _cookie=raw)
 
     def summary(self, row):
         return {**{k:row[k] for k in ('channel','plan','years','slug','revision','published_revision','first_publish','expires')},
                 'code':display(row['code']), 'address':self.address(row),
-                'permanent':self.cfg['url']+display(row['code']), 'data':json.loads(row['draft'])}
+                'permanent':self.cfg['url']+display(row['code']), 'data':self.current(row)}
 
     def edit(self, q, s, b, action):
         row = self.owned(q,s,b.get('code'),True)
         rev = row['revision']
         check(b.get('revision') == rev,'CONFLICT',409)
         now = self.now()
-        if action=='save':
-            data = draft(b.get('data'), row['plan'])
+        if action in ('save','design'):
+            if action=='design':
+                theme=text(b,'theme')
+                check(theme in THEMES,'THEME')
+                data=retheme(self.current(row),starter(self.assets,theme,row['plan']))
+            else:
+                data = draft(b.get('data'), row['plan'])
             if dump(data) != row['draft']:
                 q.execute('UPDATE vc_cards SET revision=?,draft=? WHERE code=?',rev+1,dump(data),row['code'])
         else:
             check(not row['expires'] or now < row['expires'], 'EXPIRED', 409)
-            ready(json.loads(row['draft']), row['plan'])
+            current=self.current(row)
+            ready(current, row['plan'])
+            if dump(current)!=row['draft']:
+                q.execute('UPDATE vc_cards SET draft=? WHERE code=?',dump(current),row['code'])
             if row['published_revision'] != rev:
                 q.execute('INSERT INTO vc_releases VALUES(?,?,?,?)',row['code'],rev,row['draft'],now)
                 q.execute("""UPDATE vc_cards SET snapshot=draft,published_revision=revision,
@@ -251,7 +295,7 @@ class Store:
                 q.execute('DELETE FROM vc_sessions WHERE sid=?',sid)
                 return {}
             if action=='cancel':
-                q.execute('UPDATE vc_sessions SET operation=NULL,claim_code=NULL,claim_mac=NULL WHERE sid=?',sid)
+                q.execute('UPDATE vc_sessions SET operation=?,claim_code=NULL,claim_mac=NULL WHERE sid=?',self.idle(s),sid)
                 return {}
             if action=='key':
                 return self.precheck(q,s,b)
@@ -265,7 +309,7 @@ class Store:
                 return self.begin(q,s,b)
             if action=='verify':
                 return self.verify(q,s,b)
-            if action in ('save','publish'):
+            if action in ('save','design','publish'):
                 return self.edit(q,s,b,action)
             raise Denied('NOT_FOUND',404)
 

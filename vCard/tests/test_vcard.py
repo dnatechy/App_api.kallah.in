@@ -141,7 +141,9 @@ class VCardTests(unittest.TestCase):
         self.auth(mobile='9123456789')
         with self.assertRaises(Denied):
             self.call('save',code=c,revision=0,data={})
-        self.now+=300
+        self.now+=1799
+        self.assertTrue(self.call('me')['logged'])
+        self.now+=1
         with self.assertRaisesRegex(Denied,'LOCKED'):
             self.call('me')
 
@@ -160,3 +162,66 @@ class VCardTests(unittest.TestCase):
         import datetime as dt
         self.assertEqual(dt.datetime.fromtimestamp(anniversary(1709164800,1),dt.timezone.utc).date().isoformat(),'2025-02-28')
 
+
+    def test_contact_reuse_and_independent_expiry(self):
+        c=self.buy()
+        self.call('cancel')
+        self.now+=320
+        self.call('begin',purpose='alias',slug='sample-alias',code=c)
+        with self.db.transaction() as q:
+            stored=self.db.session(q,self.sid)['operation']
+            self.assertNotIn('9876543210',stored)
+        self.now+=301
+        with self.assertRaisesRegex(Denied,'RESTART'):
+            self.call('verify',otp='4821')
+        self.call('begin',purpose='purchase',plan='individual',years=1,theme='t007',mobile='9012345678')
+        result=self.call('verify',otp='4821')
+        self.sid=self.db.mac('session',result['_cookie'])
+        self.assertEqual(len(self.call('me')['cards']),2)
+
+    def test_gate_and_redirect(self):
+        import io
+        host=self.site
+        def unlock(key):
+            body=json.dumps({'key':key}).encode()
+            headers=[]
+            result=host.handle(dict(REQUEST_METHOD='POST',PATH_INFO='/unlock',HTTP_X_VCARD='1',
+                                CONTENT_LENGTH=str(len(body)),CONTENT_TYPE='application/json',
+                                **{'wsgi.input':io.BytesIO(body)}),headers)
+            return result,headers
+        for bad in ('12345','1234567','12345a','１２３４５６'):
+            with self.assertRaisesRegex(Denied,'ACCESS'):
+                unlock(bad)
+        result,headers=unlock('123456')
+        self.assertEqual(result[1]['ends'],self.now+1800)
+        self.assertIn('Max-Age=1800',str(headers))
+        self.db.cfg['front']='test-only'
+        from .. import URL
+        headers=[]
+        self.assertEqual(host.handle(dict(REQUEST_METHOD='GET',PATH_INFO='/8K2-M7X'),headers)[0],'redirect')
+        self.assertEqual(headers,[('Location',URL+'8K2-M7X')])
+
+    def test_invalid_photos(self):
+        for bad in ['data:image/svg+xml;base64,AAAA','data:image/webp;base64,AAAA','data:image/webp;base64,!!!!']:
+            with self.assertRaisesRegex(Denied,'PHOTO'):
+                draft(dict(theme='t001',logo_url=bad),'individual')
+
+    def test_template_defaults(self):
+        import os
+        from ..starter import starter, retheme
+        from ..model import ready
+        if not os.getenv('VCARD_ASSETS'):
+            self.skipTest('Set VCARD_ASSETS to check private themes')
+        assets=Path(os.environ['VCARD_ASSETS'])
+        for plan in ('business','individual'):
+            for n in range(1,22):
+                doc=starter(assets,f't{n:03}',plan)
+                self.assertTrue(doc['name'] and doc['posts'] and doc['social'])
+                self.assertIn('name',doc['defaults'])
+                ready(doc,plan)
+                doc['name']='Custom'
+                doc['about']=''
+                doc['posts']=[]
+                doc['defaults']=[x for x in doc['defaults'] if x not in ('name','about')]
+                changed=retheme(doc,starter(assets,'t021',plan))
+                self.assertEqual((changed['name'],changed['about'],changed['posts']),('Custom','',[]))

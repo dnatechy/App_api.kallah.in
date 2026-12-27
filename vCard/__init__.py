@@ -21,12 +21,16 @@ TYPES = {'html':'text/html; charset=utf-8', 'json':'application/json; charset=ut
          'css':'text/css; charset=utf-8','js':'application/javascript; charset=utf-8',
          'ttf':'font/ttf','txt':'text/plain','jpg':'image/jpeg','png':'image/png','webp':'image/webp'}
 COOKIE = '__Secure-kvcdev'
-URL = 'https://api.kallah.in/dev/api/v1/vCard/'
+UPSTREAM = 'https://api.kallah.in/dev/api/v1/vCard/'
+URL = 'https://vcard.kallah.in/'
 
 
 def settings():
     c = json.loads((HOME/'config.json').read_text())
-    check(c['url']==URL and len(c['secret'])>=48 and type(c['tax_bps']) is int and 0<=c['tax_bps']<=5000, 'CONFIG',503)
+    check(c['url'] in (UPSTREAM,URL) and len(c['secret'])>=48 and type(c['tax_bps']) is int and 0<=c['tax_bps']<=5000, 'CONFIG',503)
+    c['url']=URL
+    c['front']=(HOME/'front.key').read_text().strip()
+    check(re.fullmatch('[0-9a-f]{64}',c['front']),'CONFIG',503)
     return c
 
 
@@ -54,6 +58,7 @@ def encode(data):
 class Site:
     def __init__(self, db, assets, secure=True):
         self.db, self.assets, self.secure = db, assets, secure
+        db.assets=assets
         self.base = urlsplit(db.cfg['url']).path
         self.cookie = COOKIE if secure else 'local-test'
 
@@ -78,7 +83,20 @@ class Site:
     def render(self, record, ends):
         theme = record['template_id']
         shell = (self.assets/(theme+'.html')).read_text()
-        if record['card_id']=='preview_'+theme:
+        common=record['common']
+        title=common.get('meta_title') or ' · '.join(filter(None,[common.get('name'),common.get('headline')])) or 'VCard'
+        desc=common.get('meta_description') or common.get('about','')[:230]
+        escape=lambda s:html.escape(s,quote=True).replace('@','&#64;')
+        head='<title>'+escape(title)+'</title>'
+        for kind, key, val in [('name','description',desc), ('name','keywords',common.get('meta_keywords')),
+                               ('property','og:title',title), ('property','og:description',desc),
+                               ('property','og:url',record.get('outbound',{}).get('card_url'))]:
+            if val:
+                head+=f'<meta {kind}="{key}" content="{escape(val)}">'
+        if record.get('favicon'):
+            head+='<link rel="icon" type="image/png" sizes="64x64" href="'+escape(record['favicon'])+'">'
+        shell=shell.replace('<title>VCard</title>',head)
+        if record['card_id']=='preview_'+theme or common.get('starter_banner') or common.get('starter_logo'):
             for file in (self.assets/theme).iterdir():
                 uri='data:'+TYPES[file.suffix[1:]]+';base64,'+base64.b64encode(file.read_bytes()).decode()
                 shell=shell.replace('@@BASE@@assets/'+theme+'/'+file.name,uri)
@@ -92,22 +110,29 @@ class Site:
         check(en.get('HTTP_X_KALLAH_ENV','dev').lower()=='dev','ENVIRONMENT',409)
         if route=='health':
             return 'json', {'service':'vCard','environment':'DEV','status':'running'}
+        # Old DEV QR addresses still resolve, but the studio has just one browser origin.
+        front=self.db.cfg.get('front')
+        if front and not hmac.compare_digest(en.get('HTTP_X_VCARD_FRONT',''),front):
+            check(method in ('GET','HEAD') and re.fullmatch('[a-zA-Z0-9_/-]{0,140}',route),'ORIGIN',403)
+            headers.append(('Location',URL+route))
+            return 'redirect',b''
         cookies = SimpleCookie()
         cookies.load(en.get('HTTP_COOKIE',''))
         raw = cookies[self.cookie].value if self.cookie in cookies else ''
         sid = self.db.mac('session',raw)
-        ip = en.get('REMOTE_ADDR','-')
+        ip = en.get('HTTP_X_VCARD_IP') if front else en.get('REMOTE_ADDR','-')
+        check(ip and len(ip)<64,'ORIGIN',403)
 
-        def cookie(value):
+        def cookie(value, ends=0):
             headers.append(('Set-Cookie', f'{self.cookie}={value}; Path={self.base}; HttpOnly; SameSite=Lax; '
-                            + ('Secure; ' if self.secure else '') + ('Max-Age=300' if value else 'Max-Age=0')))
+                            + ('Secure; ' if self.secure else '') + ('Max-Age='+str(max(0,ends-self.db.now())) if value else 'Max-Age=0')))
 
         if method=='POST':
             origin = self.db.cfg['url'].removesuffix(self.base)
             check(en.get('HTTP_X_VCARD')=='1' and en.get('HTTP_ORIGIN',origin)==origin
                   and en.get('CONTENT_TYPE','').split(';')[0]=='application/json', 'ORIGIN',403)
             length = en.get('CONTENT_LENGTH','0') or '0'
-            check(length.isdigit() and 0<int(length)<=250000,'SIZE',413)
+            check(length.isdigit() and 0<int(length)<=900000,'SIZE',413)
             try:
                 body=json.loads(en['wsgi.input'].read(int(length)))
             except (ValueError,RecursionError):
@@ -117,15 +142,15 @@ class Site:
                 self.db.throttle('gate:'+ip, 20)
                 cfg=self.db.cfg
                 key=body.get('key')
-                check(isinstance(key,str) and len(key)<=80, 'ACCESS',403)
+                check(isinstance(key,str) and re.fullmatch('[0-9]{6}',key), 'ACCESS',403)
                 digest=hashlib.pbkdf2_hmac('sha256',key.encode(),bytes.fromhex(cfg['salt']),260000).hex()
                 check(hmac.compare_digest(digest,cfg['gate']), 'ACCESS',403)
                 value, ends=self.db.open_session()
-                cookie(value)
+                cookie(value,ends)
                 return 'json',{'ends':ends}
             result=self.db.action(sid,route,body,ip)
             if '_cookie' in result:
-                cookie(result.pop('_cookie'))
+                cookie(result.pop('_cookie'),result['expires'])
             if route=='logout':
                 cookie('')
             return 'json',result
@@ -142,7 +167,7 @@ class Site:
             try:
                 session=self.db.session(q,sid)
             except Denied:
-                if '/' in route or '.' in route:
+                if (('/' in route and not re.fullmatch('sample/t[0-9]{3}',route)) or '.' in route):
                     raise
                 return 'html',self.page('gate.html')
             ends=session['expires']
@@ -150,12 +175,22 @@ class Site:
                 theme=route[7:]
                 check(theme in THEMES,'NOT_FOUND',404)
                 sample=json.loads((self.assets/(theme+'.json')).read_text())
+                sample['outbound']['card_url']=self.db.cfg['url']+route
                 return 'html',self.render(sample,ends)
+            if route.startswith('try/'):
+                from .starter import starter, retheme
+                from .model import render_record
+                parts=route.split('/')
+                check(len(parts)==3 and parts[2] in THEMES,'NOT_FOUND',404)
+                row=self.db.owned(q,session,parts[1])
+                data=retheme(self.db.current(row),starter(self.assets,parts[2],row['plan']))
+                doc=render_record(row['code'],row['plan'],data,self.db.address(row))
+                return 'html',self.render(doc,ends)
             if route.startswith('draft/'):
                 row=self.db.owned(q,session,route[6:])
                 address=self.db.address(row)
                 from .model import render_record
-                doc=render_record(row['code'],row['plan'],json.loads(row['draft']),address)
+                doc=render_record(row['code'],row['plan'],self.db.current(row),address)
                 return 'html',self.render(doc,ends)
 
             check(not route or re.fullmatch('[a-zA-Z0-9-]{3,40}',route),'NOT_FOUND',404)
