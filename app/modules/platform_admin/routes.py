@@ -597,3 +597,14 @@ def get_device_command_status(db, actor, request_uid):
 
 from admin.sync.api import register as register_sync_console
 register_sync_console(blueprint, authenticated, body)
+
+
+@blueprint.get('/vcard-shop/<view>')
+@authenticated()
+def shop_workspace(db, actor, view):
+    if view not in ('orders', 'detail', 'products'):
+        c.fail('NOT_FOUND', 404, 'Unknown Shop view')
+    result = s.vcard_shop(actor, 'read', view, request.args)
+    if view == 'detail':
+        s.audit(db, 'vcard.order.opened', result['receipt'], actor=actor)
+    return result

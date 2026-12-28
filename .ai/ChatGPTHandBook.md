@@ -1,3 +1,13 @@
+## 2026-12-28 · DEV VCard Shop
+
+Customers had a receipt and no operator dispatch queue. The DEV Shop now lists digital, physical and combined orders once. Platform Admin can filter by status, search by receipt, VCard ID or tracking prefix, open an audited delivery address, add or hide products, change prices and mark parcels packed, dispatched or delivered. Owners see manual tracking updates in Shop → Orders. No payment capture or courier booking.
+
+The existing scoped DEV browser sign-in and signed phone approval plus six-digit commit code apply. Keep API V05, Admin Dev_v01 and the Site_vCard v01 shop overlay together. Apply the two additive tables in studio/shop/operations.sql on VCard DEV only, after orders.sql. No shared environment or POS schema changes.
+
+Tested using isolated SQLite fixtures with the original Platform Admin signed challenge and a temporary signing device, plus 37 Studio and Shop tests. Chromium at 320, 390, 768 and 1366 verified adding a photo, changing a price, hiding a product, searching a dispatch, updating tracking and reading the customer API. Three customer checkout paths passed per width using independent fixtures to respect the OTP cooldown. No real OTP or delivery. Flutter SDK unavailable here, so no new Flutter build, phone install or physical-device acceptance. Source verification is independent of hosting.
+
+app/modules/platform_admin/routes.py registers the scoped reads. service.py delegates only vcard-products and vcard-dispatch to the installed VCard manager. DEV-only environment and role checks gate reads, stages and commits. Image data stays out of phone summaries. The signed payload retains its digest. Do not roll the whole API branch over the deployed child. Deploy these two modules only after verifying the installed originals and the companion overlay. A transaction gap between the platform and vCard stores is guarded by revision and last approval ID. On interrupted saves check both the order and the approval before retrying.
+
 ## 2026-12-19 - DEV posted bill stock reconciliation
 
 POS retires the original lines and preserves their inventory movements. Check the scoped document's original line and movement identities before accepting a price edit or a quantity increase. Only the incremental stock is new. Keep missing history, excess stock and unsupported decreases held for review. Original posting still requires exact line evidence. No migration or manual re-entry.

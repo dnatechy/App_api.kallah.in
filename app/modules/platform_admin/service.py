@@ -569,6 +569,8 @@ def verify_pos_secret_access(db, actor, body):
 def public_change(payload):
     """Never expose password hashes or password material in approval listings/signatures."""
     change = json.loads(payload) if isinstance(payload, str) else dict(payload)
+    # Only the verified image digest belongs on the phone and approval screens.
+    change.pop('_shop_image', None)
     fields = dict(change.get('changes') or {})
     if '_password_hash' in fields:
         fields.pop('_password_hash')
@@ -582,6 +584,40 @@ def visible_approval(row):
             'status': 'expired' if row['expires_at'] <= c.now() and row['status'] in ('pending', 'confirmed') else row['status'],
             'expires_at': row['expires_at'], 'created_at': row['created_at'],
             'result': json.loads(row['result']) if row['result'] else None}
+
+
+SHOP_RESOURCES = ('vcard-products', 'vcard-dispatch')
+
+
+def vcard_shop(actor, action, *args):
+    """The DEV overlay owns the VCard store. Never share customer auth or DB credentials."""
+    import os
+    if (os.getenv('KALLAH_DEPLOY_ENV') != 'dev' or os.getenv('R2_BUCKET') != 'kallah-dev'
+            or request.headers.get('X-Kallah-Env') != 'dev'
+            or request.headers.get('X-Kallah-Admin-UI') != 'scoped'
+            or actor['kind'] != 'browser' or actor['admin_id'] != 1):
+        c.fail('SHOP_SCOPE', 403, 'Open the DEV Admin workspace')
+    try:
+        from vCard.model import Denied
+        from vCard.shop import manager
+        store = manager.connect()
+    except Exception:
+        c.fail('SHOP_OFFLINE', 503, 'VCard Shop is not configured')
+    try:
+        return {'read':manager.read, 'prepare':manager.prepare, 'execute':manager.execute}[action](store, *args)
+    except Denied as exc:
+        message = {
+            'STALE_REVISION':'Another edit was saved. Refresh and review the latest version.',
+            'TRANSITION':'Refresh the order and check its current status.',
+            'TRACKING':'Enter a courier and a valid tracking ID.',
+            'PHOTO':'Choose a smaller product photo.',
+            'NO_CHANGE':'There are no changes to save.',
+            'NOT_FOUND':'This order has no parcel or is unavailable.',
+            'ADDRESS_UNAVAILABLE':'The delivery address cannot be opened.',
+        }.get(exc.code, 'Check the submitted Shop details.')
+        c.fail(exc.code, exc.status, message)
+    except Exception:
+        c.fail('SHOP_OFFLINE', 503, 'Shop unavailable. Check the latest record before retrying.')
 
 
 def stage(db, actor, body):
@@ -598,7 +634,8 @@ def stage(db, actor, body):
         t.approvals.c.status.in_(['pending', 'confirmed']), t.approvals.c.expires_at > c.now())).scalar_one()
     if pending >= 20:
         c.fail('QUEUE_FULL', 429, 'Resolve existing pending changes')
-    payload = c.canonical(prepare(db, body))
+    payload = c.canonical(vcard_shop(actor, 'prepare', body)
+                          if body.get('resource') in SHOP_RESOURCES else prepare(db, body))
     row = dict(approval_id=c.uid(), session_id=actor['session_id'], idempotency_key=idem,
         request_hash=request_hash, payload=payload, digest=c.digest(payload), status='pending',
         attempts=0, next_attempt=0, expires_at=c.now() + 120, created_at=c.now(), result=None)
@@ -644,7 +681,9 @@ def execute_change(db, row, actor):
     # Nested transaction ensures even an SQL error cannot commit partial business writes.
     try:
         with db.begin_nested():
-            result = execute(db, json.loads(row['payload']))
+            change = json.loads(row['payload'])
+            result = (vcard_shop(actor, 'execute', change, row['approval_id'])
+                      if change['resource'] in SHOP_RESOURCES else execute(db, change))
     except (ApiError, IntegrityError) as error:
         if isinstance(error, IntegrityError):
             error = ApiError(409, 'CONSTRAINT_CONFLICT', 'Conflicting record or dependency; refresh before a new request')
