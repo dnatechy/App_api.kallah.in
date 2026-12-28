@@ -126,3 +126,9 @@ The existing scoped DEV browser sign-in and signed phone approval plus six-digit
 Tested using isolated SQLite fixtures with the original Platform Admin signed challenge and a temporary signing device, plus 37 Studio and Shop tests. Chromium at 320, 390, 768 and 1366 verified adding a photo, changing a price, hiding a product, searching a dispatch, updating tracking and reading the customer API. Three customer checkout paths passed per width using independent fixtures to respect the OTP cooldown. No real OTP or delivery. Flutter SDK unavailable here, so no new Flutter build, phone install or physical-device acceptance. Source verification is independent of hosting.
 
 V05 DEV source only. Scope limited to app/modules/platform_admin/routes.py and service.py plus context documents. Deployment must retain all child-only overlays. TST, PRD, shared gateway, credentials, mobile and POS are excluded.
+
+## 2026-12-28 · DEV Shop buyer lookup and product gallery
+
+VC-SHOP-GALLERY | dnatechy/App_api.kallah.in V05@1e5f943e5c13f7a355ca54258ba0da16e3f1a825 | SELF:VC-SHOP-GALLERY-API | In-place DEV feature requested by the owner. Search verified mobile across orders, link WhatsApp and support product photos and videos. Update app/modules/platform_admin/routes.py plus the two existing context files and this ledger. Pair with Site_vCard v01 and App_Kallah_Admin Dev_v01. No migration, PRD/TST rollout, gateway, R2, Flutter or POS change.
+
+Source tests passed on isolated data including CSRF, authentication, a signed gallery approval and 42 Studio / Shop tests. At commit time DEV hosting verification and owner acceptance are pending. Verify original checksums and keep backups of only affected files. Install the matching DEV Shop manager and customer bundle with these routes before the web console. Roll back those files together if required.

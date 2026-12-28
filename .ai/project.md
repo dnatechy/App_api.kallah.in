@@ -1,3 +1,13 @@
+## 2026-12-28 · DEV Shop buyer search and product galleries
+
+Operators could only find receipts by ID or tracking. Web Shop now sends searches in the body of a CSRF-protected POST to /vcard-shop/orders. A complete Indian mobile number matches one verified account across digital, physical and combined orders, including older receipts. The results and counters share the same search. Prefix a numeric tracking reference with # to disambiguate. An audited receipt offers separate phone and WhatsApp links. Opening chat leaves sending to the operator.
+
+Products support one to five ordered WebP photos and up to three YouTube links. The editor uses /vcard-shop/product-approval for the existing signed approval flow. The 60,000 byte request limit is scoped to that handler. The platform's other handlers retain 32,768 bytes. Administration and checkout share the original product record. The cover remains compatible with the original single-image client. Only digests go to the phone for image approval.
+
+Verified 42 Studio and Shop tests, paired signed admin route tests and JS syntax. Chromium at 320, 390, 768 and 1366 pixels exercised search and filtering, contact targets, signed product creation and edits, gallery display, the player URL and fallback, dispatch and all three checkout paths using isolated fixtures. The unrelated sync registration was stubbed locally. External playback, physical device acceptance and real approvals were excluded. No schema, credentials, app build or POS changes.
+
+The changes in app/modules/platform_admin/routes.py depend on Site_vCard v01 studio/shop/manager.py and App_Kallah_Admin Dev_v01 web/shop. Keep the DEV child overlays and existing phone approvals in place.
+
 ## 2026-12-28 · DEV VCard Shop
 
 Customers had a receipt and no operator dispatch queue. The DEV Shop now lists digital, physical and combined orders once. Platform Admin can filter by status, search by receipt, VCard ID or tracking prefix, open an audited delivery address, add or hide products, change prices and mark parcels packed, dispatched or delivered. Owners see manual tracking updates in Shop → Orders. No payment capture or courier booking.

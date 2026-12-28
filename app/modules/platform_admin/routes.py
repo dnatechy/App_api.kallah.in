@@ -28,7 +28,9 @@ def boundary():
     s.secret()
     if not request.is_secure:
         c.fail('HTTPS_REQUIRED', 403, 'HTTPS is required')
-    if request.content_length and request.content_length > 32768:
+    # Only the scoped DEV product editor needs room for compressed gallery images.
+    maximum = 60000 if request.endpoint == 'platform_admin.shop_product_approval' else 32768
+    if request.content_length and request.content_length > maximum:
         c.fail('REQUEST_TOO_LARGE', 413, 'Admin request exceeds the size limit')
     if request.method not in ('GET', 'HEAD') and not request.headers.get('Authorization', '').startswith('Bearer '):
         if request.path not in ('/api/v1/admin/mobile/challenge', '/api/v1/admin/mobile/session') and not origin:
@@ -608,3 +610,22 @@ def shop_workspace(db, actor, view):
     if view == 'detail':
         s.audit(db, 'vcard.order.opened', result['receipt'], actor=actor)
     return result
+
+
+@blueprint.post('/vcard-shop/orders')
+@authenticated()
+def shop_order_search(db, actor):
+    # Keep customer numbers out of query strings, referrers and access logs.
+    data = body()
+    if not set(data) <= {'page', 'status', 'search'}:
+        c.fail('INVALID_INPUT', 400, 'Unknown search field')
+    return s.vcard_shop(actor, 'read', 'orders', data)
+
+
+@blueprint.post('/vcard-shop/product-approval')
+@authenticated()
+def shop_product_approval(db, actor):
+    data = body()
+    if data.get('resource') != 'vcard-products':
+        c.fail('INVALID_INPUT', 400, 'A VCard product is required')
+    return s.stage(db, actor, data)
