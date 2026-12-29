@@ -74,8 +74,16 @@ def audit(db, event, target=None, outcome='completed', actor=None):
 def limit(category, ip):
     # Separate committed transaction: failed requests cannot roll back budgets.
     stamp = c.now()
+    # Independent five-minute editor budgets allow an entire 132-design pass.
+    # Authentication, approvals and modification codes keep their existing caps.
+    global_max, ip_max = {
+        'authenticated-write': (120, 60),
+        'print-template': (600, 300),
+        'print-symbol': (600, 300),
+        'print-chunk': (600, 300),
+    }.get(category, (60, 12))
     with transaction() as db:
-        for key, maximum in [('global:' + category, 120 if category == 'authenticated-write' else 60), ('ip:' + category + ':' + ip, 60 if category == 'authenticated-write' else 12)]:
+        for key, maximum in [('global:' + category, global_max), ('ip:' + category + ':' + ip, ip_max)]:
             bucket = c.mac(secret(), 'rate', key, '')
             row = db.execute(select(t.rates).where(t.rates.c.bucket == bucket).with_for_update()).mappings().first()
             if row and row['window_start'] > stamp - 300:

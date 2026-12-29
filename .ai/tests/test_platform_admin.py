@@ -83,15 +83,15 @@ class AdminSecurityTests(unittest.TestCase):
         self.auth = {'Authorization': 'Bearer '+result['token']}
         return result
 
-    def browser(self):
-        start = self.data(self.call('/browser-login/start', {}))
+    def browser(self, headers=None):
+        start = self.data(self.call('/browser-login/start', {}, headers=headers))
         self.csrf = start['csrf_token']
         lid = start['login_id']
         challenge = self.data(self.call('/browser-login/'+lid+'/challenge', {'decision':'confirm'}, phone=True))
         with patch('secrets.randbelow', return_value=42):
             confirmed = self.data(self.call('/browser-login/'+lid+'/confirm', self.signed(challenge), phone=True))
         self.assertEqual(confirmed['code'], '0042')
-        response = self.call('/browser-login/verify', {'login_id':lid,'code':'0042'})
+        response = self.call('/browser-login/verify', {'login_id':lid,'code':'0042'}, headers=headers)
         result = self.data(response)
         self.assertNotIn('token', result)
         self.assertIn('HttpOnly', response.headers['Set-Cookie'])
@@ -235,6 +235,44 @@ class AdminSecurityTests(unittest.TestCase):
             db.execute(update(t.devices).where(t.devices.c.installation_id==self.phone_id).values(status='revoked',revoked_at=c.now()))
         self.assertEqual(self.call('/me',method='GET').status_code,401)
         self.assertEqual(self.call('/me',method='GET',phone=True).status_code,401)
+
+    @patch.dict('os.environ', {'KALLAH_DEPLOY_ENV':'dev', 'R2_BUCKET':'kallah-dev'})
+    def test_print_template_only_uses_scoped_session_and_retains_audit(self):
+        headers = {'X-Kallah-Env':'dev', 'X-Kallah-Admin-UI':'scoped'}
+        path = '/vcard-shop/print/template'
+        target = 'a' * 32
+        data = dict(target_id=target, expected_revision=0, changes={'png':'fixture'})
+        self.assertEqual(self.call(path, data, headers=headers).status_code, 401)
+        self.mobile()
+        self.browser(headers)
+        self.assertEqual(self.call(path, data, phone=True, headers=headers).status_code, 403)
+        self.assertEqual(self.call(path, data, headers={**headers, 'X-CSRF-Token':'bad'}).status_code, 403)
+        self.assertEqual(self.call(path, data, headers={**headers, 'Origin':'https://example.invalid'}).status_code, 403)
+        for extra in ({'resource':'vcard-batch'}, {'operation':'create'}, {'changes':{'delete':True}},
+                      {'changes':{'png':'data','chunks':[]}}, {'expected_revision':True},
+                      {'changes':{'delete':True, 'png':'data'}, 'expected_revision':1}):
+            self.assertEqual(self.call(path, {**data, **extra}, headers=headers).status_code, 400)
+        # VCard is an external overlay. Exercise the full Admin stack up to its boundary.
+        with patch('app.modules.platform_admin.service.vcard_shop') as shop:
+            for rev in range(3):
+                data['expected_revision'] = rev
+                if rev == 2:
+                    data['changes'] = {'delete':True}
+                prepared = {'resource':'vcard-template', 'target_id':target, 'changes':{'ticket':'fixture'}}
+                done = dict(target_id=target, revision=rev+1)
+                shop.side_effect = [prepared, done]
+                self.assertEqual(self.data(self.call(path, data, headers=headers)), done)
+                prepare, execute = shop.call_args_list[-2:]
+                self.assertEqual(prepare.args[1:], ('prepare', dict(data, resource='vcard-template',
+                                  operation='update' if rev else 'create')))
+                self.assertEqual(execute.args[1:3], ('execute', prepared))
+                self.assertEqual(prepare.args[0]['session_id'], execute.args[0]['session_id'])
+        with self.engine.connect() as db:
+            self.assertIsNone(db.execute(select(t.approvals)).first())
+            events = db.execute(select(t.audit.c.event).where(t.audit.c.target_id==target)).scalars()
+            self.assertCountEqual(events, ['vcard.template.created','vcard.template.updated','vcard.template.archived'])
+        self.now.return_value += 1201
+        self.assertEqual(self.call(path, data, headers=headers).status_code, 401)
 
     def test_06_browser_change_stays_pending_until_distinct_six_digit_commit(self):
         self.mobile()

@@ -1,4 +1,4 @@
-"""HTTPS-only, narrow CORS Platform Admin routes; all writes stage or prove approval."""
+"""HTTPS-only, narrow CORS Platform Admin routes and scoped workspace operations."""
 from functools import wraps
 from flask import g, Blueprint, request, current_app, make_response
 from sqlalchemy import select, update, func
@@ -30,7 +30,8 @@ def boundary():
         c.fail('HTTPS_REQUIRED', 403, 'HTTPS is required')
     # Keep all print transfers below the 2 MiB gateway cap.
     maximum = 60000 if request.endpoint == 'platform_admin.shop_product_approval' else 32768
-    if request.endpoint in ('platform_admin.print_approval', 'platform_admin.print_chunk'):
+    if request.endpoint in ('platform_admin.print_approval', 'platform_admin.print_chunk',
+                            'platform_admin.print_template'):
         maximum = 2 * 1024 * 1024
     if request.content_length and request.content_length > maximum:
         c.fail('REQUEST_TOO_LARGE', 413, 'Admin request exceeds the size limit')
@@ -112,7 +113,16 @@ def authenticated(mobile=False):
         @wraps(fn)
         def call(*args, **kwargs):
             if request.method != 'GET':
-                budget('modification-code' if request.path.endswith('/commit') else 'authenticated-write')
+                category = 'modification-code' if request.path.endswith('/commit') else 'authenticated-write'
+                # An edit includes a QR preview and possibly several PNG chunks.
+                # Keep those requests separate from approval and code attempt limits.
+                if fn.__name__ == 'print_template':
+                    category = 'print-template'
+                elif fn.__name__ == 'print_chunk':
+                    category = 'print-chunk'
+                elif fn.__name__ == 'print_operation' and kwargs.get('action') == 'symbol':
+                    category = 'print-symbol'
+                budget(category)
             with s.transaction() as db:
                 actor = s.authenticate(db, mobile)
                 result = fn(db, actor, *args, **kwargs)
@@ -654,18 +664,54 @@ def print_chunk(db, actor):
     return s.vcard_shop(actor, 'print', 'chunk', {'session':actor['session_id'], 'block':body().get('block')})
 
 
-@blueprint.post('/vcard-shop/print/approval')
-@authenticated()
-def print_approval(db, actor):
-    data = body()
-    if data.get('resource') not in s.PRINT_RESOURCES:
-        c.fail('INVALID_INPUT', 400, 'A print request is required')
+def assemble_print_upload(actor, data):
     changes = data.get('changes')
     if isinstance(changes, dict) and 'chunks' in changes:
         if data['resource'] != 'vcard-template' or 'png' in changes:
             c.fail('INVALID_INPUT', 400, 'Unexpected attachment')
         changes['png'] = s.vcard_shop(actor, 'print', 'assemble',
                                       {'session':actor['session_id'], 'chunks':changes.pop('chunks')})
+
+
+@blueprint.post('/vcard-shop/print/template')
+@authenticated()
+def print_template(db, actor):
+    """Only template writes use the active DEV owner session as authorization."""
+    data = body()
+    changes = data.get('changes')
+    revision = data.get('expected_revision')
+    if (set(data) != {'target_id', 'expected_revision', 'changes'} or
+            not isinstance(changes, dict) or type(revision) is not int or revision < 0):
+        c.fail('INVALID_INPUT', 400, 'A template and its current revision are required')
+    if 'delete' in changes:
+        if not revision or changes.get('delete') is not True or len(changes) != 1:
+            c.fail('INVALID_INPUT', 400, 'Choose one saved template to delete')
+        event = 'archived'
+    else:
+        sources = {'png', 'chunks', 'source', 'original_sha256'}
+        allowed = sources | {'name', 'design_id', 'category', 'url', 'qr', 'source_revision'}
+        if set(changes) - allowed or len(sources.intersection(changes)) != 1:
+            c.fail('INVALID_INPUT', 400, 'Choose one original for this template')
+        event = 'updated' if revision else 'created'
+
+    # Resource, operation, change reference and prepared data are server-owned.
+    # Both steps use the same scoped Shop checks and versioned renderer as before.
+    data.update(resource='vcard-template', operation='update' if revision else 'create')
+    assemble_print_upload(actor, data)
+    prepared = s.vcard_shop(actor, 'prepare', data)
+    change_id = c.uid()
+    result = s.vcard_shop(actor, 'execute', prepared, change_id)
+    s.audit(db, 'vcard.template.' + event, result['target_id'], actor=actor)
+    return result
+
+
+@blueprint.post('/vcard-shop/print/approval')
+@authenticated()
+def print_approval(db, actor):
+    data = body()
+    if data.get('resource') not in s.PRINT_RESOURCES:
+        c.fail('INVALID_INPUT', 400, 'A print request is required')
+    assemble_print_upload(actor, data)
     return s.stage(db, actor, data)
 
 

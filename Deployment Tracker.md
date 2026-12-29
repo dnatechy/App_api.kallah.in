@@ -160,3 +160,7 @@ VC-PRINT-HOST | V05 base 838ab2207bebce8e351480975402ce22e6139a61 → 8f424fc5dc
 - G4 WAITING_OUTPUT for enrolled-phone HTTPS acceptance. DEV health and vCard health returned 200. Anonymous orders, templates and original downloads returned 401. Browser reached Admin sign-in. Signed fixture and actual InnoDB rollback tests passed separately. Both categories passed link and stock runs with 12 decoded PNGs and four sale/payment flows. No persistent test rows. All 528 previous design previews and legacy data checks passed. R2 is outside this private file workflow.
 - G5 WAITING_OUTPUT for physical scan and enrolled phone use. No app release, POS sync or device installation in scope.
 - G6 WAITING_APPROVAL for owner acceptance. No promotion to another environment.
+
+## DEV VC-PRINT-SESSION · 2026-12-29
+
+In-place request from the owner to remove the per-template phone code. API V05 base b0095e4e9f44988d9fd2a247a9b7256e68fba78b paired with Admin Dev_v01 base cb7896761736ff7f819231a733a3e16bd61c97f6 and the current numbered template overlay. Update only the two existing platform_admin source files and three existing Shop files above, plus the platform test and context records. Scope is DEV Print Studio and the existing owner session. No promotion, dependencies, DDL or common hosting changes. Verify previous hashes and back up those five runtime files together. Install the API first, run isolated tests, then check the served UI, health and anonymous rejection. Restore the five files from the private backup on failure.

@@ -1,3 +1,11 @@
+## 2026-12-29 · DEV Print Studio template saves and deletes
+
+The owner requested no phone prompt or one-time code per template during large editing sessions. The existing signed-in DEV Platform Admin browser can create, update, duplicate and archive templates using POST /vcard-shop/print/template. The server sets the resource and operation. Only the editor and the validated, versioned template renderer are in scope. Session, CSRF, owner and DEV checks, audit, QR verification, original assets, template numbering, conflict handling and batch history remain. Delete requires a confirmation click and archives the template. The other print operations including bulk generation, sales and payments still need signed approval. The original signed endpoint remains compatible with older clients. A new five-minute budget per editor operation separates previews, saves and upload chunks from approval attempts.
+
+The paired rollout updates API V05 app/modules/platform_admin/{routes.py,service.py} and Admin Dev_v01 web/shop/{index.html,shop.js,print.js}. The existing Site_vCard v01 e451aff97fecb009aede06bcccc0804847169040 overlay is unchanged. No migration, gateway, dependency, app installation, TST or PRD change.
+
+Isolated results before hosting. 61 API and 71 vCard/Shop tests passed. Another fixture passed 132 template creations, one edit and 132 archives with 265 audit records, no approval rows, preserved PNGs and stale-write rejection. The signed workflow suite still passed. Chromium with a local Flask test client passed desktop and mobile saves, numbered edits, duplication, cancel and confirm delete, filter retention and large uploads.
+
 ## 2026-12-29 · Print Studio deployed to DEV
 
 Open https://admin.kallah.in/dev/shop/#print/library with the registered DEV Admin phone. This deployment replaces the earlier source-only status. The DEV Shop uses App_Kallah_Admin Dev_v01 9b3d0688bf2ba8df22becfe3f008c85af7de588d (web/shop/index.html, shop.js, print.js and print.css), App_api.kallah.in V05 8f424fc5dc4eecf64e25aed673b65792bcc50c4a (app/modules/platform_admin/routes.py and service.py) and Site_vCard.kallah.in v01 962c037342df56ceb679f95a701888baf9a94103 (studio/shop/artwork.py and printing.py deployed under the DEV vCard/shop overlay). Hosting retains its existing V05 checkout and companion overlays. Avoid resetting it.
