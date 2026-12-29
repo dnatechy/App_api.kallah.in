@@ -586,7 +586,7 @@ def visible_approval(row):
             'result': json.loads(row['result']) if row['result'] else None}
 
 
-SHOP_RESOURCES = ('vcard-products', 'vcard-dispatch')
+SHOP_RESOURCES = ('vcard-products', 'vcard-dispatch', 'vcard-stand-sale')
 
 
 def vcard_shop(actor, action, *args):
@@ -613,6 +613,14 @@ def vcard_shop(actor, action, *args):
             'PHOTO':'Choose a smaller product photo.',
             'NO_CHANGE':'There are no changes to save.',
             'NOT_FOUND':'This order has no parcel or is unavailable.',
+            'WAIT':'Too many key requests. Try again in five minutes.',
+            'VISITING_ID':'Enter a visiting ID such as ABC-234.',
+            'STAND_MISSING':'Stand not found. Refresh the inventory.',
+            'KEY_RETIRED':'This key is no longer available. Refresh the inventory.',
+            'KEY_OFFLINE':'No matching private key was found. Check the operator batch file.',
+            'ORDER_REFERENCE':'Use a unique 3–90 character order line reference.',
+            'DUPLICATE_SALE':'This sale reference is in use. Enter a unique order line reference.',
+            'NOT_IN_STOCK':'This stand is no longer in stock. Refresh the inventory.',
             'ADDRESS_UNAVAILABLE':'The delivery address cannot be opened.',
         }.get(exc.code, 'Check the submitted Shop details.')
         c.fail(exc.code, exc.status, message)

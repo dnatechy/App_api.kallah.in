@@ -1,3 +1,13 @@
+## 2026-12-29 · VCard Shop QR Inventory on DEV
+
+Open https://admin.kallah.in/dev/shop/#inventory with the existing scoped browser login. Operators can search a printed Visiting ID or prefix, paste a KALLAH scan link and filter by plan or state. Select one row for its batch, term and sale reference. In stock and Sold allow audited, rate-limited key reveal from the private batch CSV after matching the stored verifier. The browser hides it on close, tab change or after 30 seconds. Copy uses the system clipboard. Activated and Voided keys stay retired. Never put exports, key values, phones or private configuration in Git.
+
+Mark as sold requires a unique order-line reference and the existing signed Admin phone confirmation. Only an unassigned stock row can change to sold. An approved sale enables the prepaid claim. The term still begins at first publish. Activated by uses the verified owner ID, encrypted mobile where available and a separately labelled published name. An older activated account with no stored contact can populate it at the next verified login. Website purchases are excluded.
+
+Paired deployment uses App_Kallah_Admin Dev_v01 web/shop/{index.html,shop.css,shop.js}, App_api.kallah.in V05 app/modules/platform_admin/{routes.py,service.py} and Site_vCard.kallah.in v01 studio/shop/{manager.py,checkout.py}. The latter installs as vCard/shop/{manager.py,__init__.py} in the DEV overlay. Requires the existing vc_order_contacts and private stand batch files. No schema change. Install matched files with checksum checks and a private backup. Restore the same seven files together for rollback. Preserve other overlays.
+
+Verification before release: 47 isolated Studio and Shop tests passed with the existing DEV sample assets. A Flask fixture exercised browser scope, CSRF, key audit, signed phone confirmation, claim and replay refusal. The unrelated sync registration was stubbed locally. A DOM test with stubbed API and clipboard covered the inventory tab, URL search, paging, filters, reveal, copy, hiding, sale, owner and sign out. DEV read-only checks verified matching keys and retired access. A physical phone login and real stock mutation were not part of testing.
+
 ## 2026-12-28 · DEV Shop buyer search and product galleries
 
 Operators could only find receipts by ID or tracking. Web Shop now sends searches in the body of a CSRF-protected POST to /vcard-shop/orders. A complete Indian mobile number matches one verified account across digital, physical and combined orders, including older receipts. The results and counters share the same search. Prefix a numeric tracking reference with # to disambiguate. An audited receipt offers separate phone and WhatsApp links. Opening chat leaves sending to the operator.

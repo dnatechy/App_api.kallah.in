@@ -132,3 +132,9 @@ V05 DEV source only. Scope limited to app/modules/platform_admin/routes.py and s
 VC-SHOP-GALLERY | dnatechy/App_api.kallah.in V05@1e5f943e5c13f7a355ca54258ba0da16e3f1a825 | SELF:VC-SHOP-GALLERY-API | In-place DEV feature requested by the owner. Search verified mobile across orders, link WhatsApp and support product photos and videos. Update app/modules/platform_admin/routes.py plus the two existing context files and this ledger. Pair with Site_vCard v01 and App_Kallah_Admin Dev_v01. No migration, PRD/TST rollout, gateway, R2, Flutter or POS change.
 
 Source tests passed on isolated data including CSRF, authentication, a signed gallery approval and 42 Studio / Shop tests. At commit time DEV hosting verification and owner acceptance are pending. Verify original checksums and keep backups of only affected files. Install the matching DEV Shop manager and customer bundle with these routes before the web console. Roll back those files together if required.
+
+## 2026-12-29 · DEV VCard Shop QR inventory
+
+VC-STAND | V05@7aa6e3612b33b4677f402fdcdcd38c8afe443d73 | SELF:VC-STAND-API | Owner requested in-place DEV Admin lookup, reveal/copy, sale and activation identity. Update app/modules/platform_admin/routes.py and service.py, .ai/project.md, .ai/ChatGPTHandBook.md and this tracker. Pair with Admin Dev_v01 and VCard Studio v01. Existing authenticated workspace, audit log and signed change review are required. Keep all stock and private exports in place. No migrations, gateway, TST, PRD, app builds or POS changes.
+
+47 isolated regressions passed. Separate signed Platform Admin fixture passed. Preflight matched the seven previous hosted files against source, checked available keys in memory and verified retired key refusal. Deploy only the paired DEV files listed in the handbook. Preserve its private backup for rollback. Source results are separate from handset acceptance.

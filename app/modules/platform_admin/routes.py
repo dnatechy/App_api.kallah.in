@@ -629,3 +629,18 @@ def shop_product_approval(db, actor):
     if data.get('resource') != 'vcard-products':
         c.fail('INVALID_INPUT', 400, 'A VCard product is required')
     return s.stage(db, actor, data)
+
+
+@blueprint.post('/vcard-shop/stands')
+@blueprint.post('/vcard-shop/stand-detail')
+@blueprint.post('/vcard-shop/stand-key')
+@authenticated()
+def shop_stands(db, actor):
+    # Never include an activation key, mobile or search term in a URL or audit entry.
+    view = request.path.rsplit('/', 1)[-1]
+    data = body()
+    result = s.vcard_shop(actor, 'read', view, data)
+    if view != 'stands':
+        event = 'vcard.stand.key' if view == 'stand-key' else 'vcard.stand.opened'
+        s.audit(db, event, result['code'], actor=actor)
+    return result
