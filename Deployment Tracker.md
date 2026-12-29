@@ -144,3 +144,7 @@ VC-STAND | V05@7aa6e3612b33b4677f402fdcdcd38c8afe443d73 | SELF:VC-STAND-API | Ow
 VC-PRINT | V05@7e18d4b2395daf8e4e35f8039045a678aaebae83 | SELF:VC-PRINT-API | Owner requested reusable artwork, batches, stock, orders and production accounting. Source only. Pair platform_admin routes.py and service.py with Admin Dev_v01 Shop UI and Site_vCard v01 Shop printing overlay. See updated project context and Shop README.
 
 68 isolated vCard/Shop tests and 60 Admin tests passed, plus paired signed approval, downloads and browser checks. No environment changed. Pending DEV impact review, backup, dependency preflight, six additive vc_print_* tables in the isolated vCard database, paired hosting verification and owner acceptance. Keep inventory files and existing data on rollback. No promotion.
+
+## 2026-12-29 · VC-PRINT DEV rollout
+
+VC-PRINT-HOST | V05@838ab2207bebce8e351480975402ce22e6139a61 | SELF:VC-PRINT-HOST | Existing V05 DEV checkout at 18c7ebd947fdcac7c94ac74376003512d71fd155 with matching Shop overlay. Owner approved DEV rollout, six additive tables in dnatechy_vcard_dev and pinned dependencies. Matched expected installed API routes.py, service.py, vCard/shop/{__init__.py,manager.py} and Admin shop/{index.html,shop.js,shop.css}. Retain current overlays and gateway. Companion commits start from Site_vCard v01 d047185 and Admin Dev_v01 a696b2c. Protect old receipts and all existing stock. New gateway-compatible chunk and ZIP transfer tests passed. G0 approved. Runtime evidence pending at source checkpoint.

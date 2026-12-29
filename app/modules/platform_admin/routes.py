@@ -28,11 +28,10 @@ def boundary():
     s.secret()
     if not request.is_secure:
         c.fail('HTTPS_REQUIRED', 403, 'HTTPS is required')
-    # Keep large, lossless uploads confined to the authenticated print approval route.
+    # Keep all print transfers below the 2 MiB gateway cap.
     maximum = 60000 if request.endpoint == 'platform_admin.shop_product_approval' else 32768
-    if request.endpoint == 'platform_admin.print_approval':
-        maximum = 29 * 1024 * 1024
-        request.max_content_length = maximum
+    if request.endpoint in ('platform_admin.print_approval', 'platform_admin.print_chunk'):
+        maximum = 2 * 1024 * 1024
     if request.content_length and request.content_length > maximum:
         c.fail('REQUEST_TOO_LARGE', 413, 'Admin request exceeds the size limit')
     if request.method not in ('GET', 'HEAD') and not request.headers.get('Authorization', '').startswith('Bearer '):
@@ -649,12 +648,24 @@ def shop_stands(db, actor):
     return result
 
 
+@blueprint.post('/vcard-shop/print/chunk')
+@authenticated()
+def print_chunk(db, actor):
+    return s.vcard_shop(actor, 'print', 'chunk', {'session':actor['session_id'], 'block':body().get('block')})
+
+
 @blueprint.post('/vcard-shop/print/approval')
 @authenticated()
 def print_approval(db, actor):
     data = body()
     if data.get('resource') not in s.PRINT_RESOURCES:
         c.fail('INVALID_INPUT', 400, 'A print request is required')
+    changes = data.get('changes')
+    if isinstance(changes, dict) and 'chunks' in changes:
+        if data['resource'] != 'vcard-template' or 'png' in changes:
+            c.fail('INVALID_INPUT', 400, 'Unexpected attachment')
+        changes['png'] = s.vcard_shop(actor, 'print', 'assemble',
+                                      {'session':actor['session_id'], 'chunks':changes.pop('chunks')})
     return s.stage(db, actor, data)
 
 
