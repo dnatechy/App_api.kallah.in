@@ -148,3 +148,15 @@ VC-PRINT | V05@7e18d4b2395daf8e4e35f8039045a678aaebae83 | SELF:VC-PRINT-API | Ow
 ## 2026-12-29 · VC-PRINT DEV rollout
 
 VC-PRINT-HOST | V05@838ab2207bebce8e351480975402ce22e6139a61 | SELF:VC-PRINT-HOST | Existing V05 DEV checkout at 18c7ebd947fdcac7c94ac74376003512d71fd155 with matching Shop overlay. Owner approved DEV rollout, six additive tables in dnatechy_vcard_dev and pinned dependencies. Matched expected installed API routes.py, service.py, vCard/shop/{__init__.py,manager.py} and Admin shop/{index.html,shop.js,shop.css}. Retain current overlays and gateway. Companion commits start from Site_vCard v01 d047185 and Admin Dev_v01 a696b2c. Protect old receipts and all existing stock. New gateway-compatible chunk and ZIP transfer tests passed. G0 approved. Runtime evidence pending at source checkpoint.
+
+## 2026-12-29 · VC-PRINT-HOST deployment evidence
+
+VC-PRINT-HOST | V05 base 838ab2207bebce8e351480975402ce22e6139a61 → 8f424fc5dc4eecf64e25aed673b65792bcc50c4a | Admin Dev_v01 9b3d0688bf2ba8df22becfe3f008c85af7de588d | Site_vCard v01 962c037342df56ceb679f95a701888baf9a94103 | SELF:VC-PRINT-HOST-EVIDENCE
+
+- G0 PASS. The owner requested DEV hosting, the six tables and dependencies. Existing private overlays retained. Before deployment the installer matched source hashes and verified the private ten-table dump and original file copies.
+- G1 PASS. The three release commits were pushed and verified. Local suites passed 60 Admin and 68 Shop/vCard tests. Isolated signed test, large upload and ZIP checks passed. DEV private wheel imports and decode passed.
+- G3 PASS before G2. The restricted app account could not run CREATE. cPanel phpMyAdmin executed USE and six additive statements from Site_vCard studio/shop/printing.sql in dnatechy_vcard_dev. No grant changes. The app account verified all six InnoDB schemas, nullability, primary and unique keys and foreign keys. Deployment completed with unchanged legacy snapshots.
+- G2 PASS. cPanel rollout output confirmed DEV V05 checkout 18c7ebd947fdcac7c94ac74376003512d71fd155 plus the eight hashed files from the exact source revisions above. Private release kv-print-1229b recorded backup, packages, qa, db, backend, signed, real, api, web and https PASS. Rollback restores only the scoped files, leaving the new schema and data in place.
+- G4 WAITING_OUTPUT for enrolled-phone HTTPS acceptance. DEV health and vCard health returned 200. Anonymous orders, templates and original downloads returned 401. Browser reached Admin sign-in. Signed fixture and actual InnoDB rollback tests passed separately. Both categories passed link and stock runs with 12 decoded PNGs and four sale/payment flows. No persistent test rows. All 528 previous design previews and legacy data checks passed. R2 is outside this private file workflow.
+- G5 WAITING_OUTPUT for physical scan and enrolled phone use. No app release, POS sync or device installation in scope.
+- G6 WAITING_APPROVAL for owner acceptance. No promotion to another environment.
