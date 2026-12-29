@@ -138,3 +138,9 @@ Source tests passed on isolated data including CSRF, authentication, a signed ga
 VC-STAND | V05@7aa6e3612b33b4677f402fdcdcd38c8afe443d73 | SELF:VC-STAND-API | Owner requested in-place DEV Admin lookup, reveal/copy, sale and activation identity. Update app/modules/platform_admin/routes.py and service.py, .ai/project.md, .ai/ChatGPTHandBook.md and this tracker. Pair with Admin Dev_v01 and VCard Studio v01. Existing authenticated workspace, audit log and signed change review are required. Keep all stock and private exports in place. No migrations, gateway, TST, PRD, app builds or POS changes.
 
 47 isolated regressions passed. Separate signed Platform Admin fixture passed. Preflight matched the seven previous hosted files against source, checked available keys in memory and verified retired key refusal. Deploy only the paired DEV files listed in the handbook. Preserve its private backup for rollback. Source results are separate from handset acceptance.
+
+## 2026-12-29 · DEV Print Studio source
+
+VC-PRINT | V05@7e18d4b2395daf8e4e35f8039045a678aaebae83 | SELF:VC-PRINT-API | Owner requested reusable artwork, batches, stock, orders and production accounting. Source only. Pair platform_admin routes.py and service.py with Admin Dev_v01 Shop UI and Site_vCard v01 Shop printing overlay. See updated project context and Shop README.
+
+68 isolated vCard/Shop tests and 60 Admin tests passed, plus paired signed approval, downloads and browser checks. No environment changed. Pending DEV impact review, backup, dependency preflight, six additive vc_print_* tables in the isolated vCard database, paired hosting verification and owner acceptance. Keep inventory files and existing data on rollback. No promotion.

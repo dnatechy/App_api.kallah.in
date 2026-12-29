@@ -586,7 +586,8 @@ def visible_approval(row):
             'result': json.loads(row['result']) if row['result'] else None}
 
 
-SHOP_RESOURCES = ('vcard-products', 'vcard-dispatch', 'vcard-stand-sale')
+PRINT_RESOURCES = ('vcard-template', 'vcard-batch', 'vcard-print-sale', 'vcard-print-payment')
+SHOP_RESOURCES = ('vcard-products', 'vcard-dispatch', 'vcard-stand-sale', *PRINT_RESOURCES)
 
 
 def vcard_shop(actor, action, *args):
@@ -604,9 +605,32 @@ def vcard_shop(actor, action, *args):
     except Exception:
         c.fail('SHOP_OFFLINE', 503, 'VCard Shop is not configured')
     try:
+        # Keep the optional renderer and its dependencies off legacy Shop paths.
+        if action in ('print', 'download') or (action in ('prepare', 'execute') and args[0]['resource'] in PRINT_RESOURCES):
+            from vCard.shop import printing
+            return {'print':printing.view, 'download':printing.download,
+                    'prepare':printing.prepare, 'execute':printing.execute}[action](store, *args)
         return {'read':manager.read, 'prepare':manager.prepare, 'execute':manager.execute}[action](store, *args)
     except Denied as exc:
         message = {
+            'PRINT_PNG':'Use one static PNG, up to 20 MB and 16 MP, 8 bits per channel or lower.',
+            'PRINT_URL':'Enter a valid HTTP or HTTPS website URL.',
+            'PRINT_COLOR':'Choose valid QR colours.',
+            'PRINT_GEOMETRY':'Keep the four corners inside the image, clockwise, without crossing.',
+            'PRINT_MARGIN':'Use a margin from 0 to 24 modules.',
+            'PRINT_DENSITY':'Enlarge the QR. Each module needs at least three output pixels.',
+            'PRINT_SCAN':'Scan failed. Increase size or contrast, use a solid background and leave four clear modules.',
+            'PRINT_ID':'Choose a registered print record.',
+            'PRINT_TEMPLATE':'Select an available template.',
+            'PRINT_DUPLICATE':'Remove duplicate URLs or visiting IDs.',
+            'PRINT_QUANTITY':'Select between 1 and 1,000 links per batch.',
+            'PRINT_DESIGN':'Choose a registered design number.',
+            'PRINT_MONEY':'Check totals, payment and print costs.',
+            'PRINT_UNAVAILABLE':'Select verified, unsold images. Complete all files before ZIP download.',
+            'PRINT_CHANGED':'This print request changed or expired. Refresh and review it.',
+            'PRINT_ORDER':'Match the order design, product type and linked VCard before printing.',
+            'PRINT_DEALER':'Enter the wholesale dealer name.',
+            'PRINT_CHANNEL':'Check the sales channel and marketplace name.',
             'STALE_REVISION':'Another edit was saved. Refresh and review the latest version.',
             'TRANSITION':'Refresh the order and check its current status.',
             'TRACKING':'Enter a courier and a valid tracking ID.',

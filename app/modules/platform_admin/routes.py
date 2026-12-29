@@ -28,8 +28,11 @@ def boundary():
     s.secret()
     if not request.is_secure:
         c.fail('HTTPS_REQUIRED', 403, 'HTTPS is required')
-    # Only the scoped DEV product editor needs room for compressed gallery images.
+    # Keep large, lossless uploads confined to the authenticated print approval route.
     maximum = 60000 if request.endpoint == 'platform_admin.shop_product_approval' else 32768
+    if request.endpoint == 'platform_admin.print_approval':
+        maximum = 29 * 1024 * 1024
+        request.max_content_length = maximum
     if request.content_length and request.content_length > maximum:
         c.fail('REQUEST_TOO_LARGE', 413, 'Admin request exceeds the size limit')
     if request.method not in ('GET', 'HEAD') and not request.headers.get('Authorization', '').startswith('Bearer '):
@@ -114,7 +117,7 @@ def authenticated(mobile=False):
             with s.transaction() as db:
                 actor = s.authenticate(db, mobile)
                 result = fn(db, actor, *args, **kwargs)
-            return reply(result)
+            return result if isinstance(result, current_app.response_class) else reply(result)
         return call
     return decorate
 
@@ -644,3 +647,53 @@ def shop_stands(db, actor):
         event = 'vcard.stand.key' if view == 'stand-key' else 'vcard.stand.opened'
         s.audit(db, event, result['code'], actor=actor)
     return result
+
+
+@blueprint.post('/vcard-shop/print/approval')
+@authenticated()
+def print_approval(db, actor):
+    data = body()
+    if data.get('resource') not in s.PRINT_RESOURCES:
+        c.fail('INVALID_INPUT', 400, 'A print request is required')
+    return s.stage(db, actor, data)
+
+
+@blueprint.post('/vcard-shop/print/<action>')
+@authenticated()
+def print_operation(db, actor, action):
+    if action not in ('advance', 'symbol', 'history'):
+        c.fail('NOT_FOUND', 404, 'Unknown print action')
+    data = body()
+    result = s.vcard_shop(actor, 'print', action, data)
+    if action == 'advance':
+        s.audit(db, 'vcard.print.render', data['id'], actor=actor)
+    return result
+
+
+@blueprint.get('/vcard-shop/print/<view>')
+@authenticated()
+def print_workspace(db, actor, view):
+    if view not in ('templates', 'config', 'batch', 'sale'):
+        c.fail('NOT_FOUND', 404, 'Unknown print view')
+    result = s.vcard_shop(actor, 'print', view, request.args)
+    if view != 'templates':
+        s.audit(db, 'vcard.print.' + view, request.args['id'], actor=actor)
+    return result
+
+
+@blueprint.get('/vcard-shop/print/files/<which>/<key>/<int:seq>')
+@authenticated()
+def print_download(db, actor, which, key, seq):
+    from io import BytesIO
+    from flask import send_file
+    data, name = s.vcard_shop(actor, 'download', which, key, seq)
+    if which not in ('thumbnail', 'small'):
+        s.audit(db, 'vcard.print.' + which, key, actor=actor)
+    if which == 'zip':
+        response = current_app.response_class(data, mimetype='application/zip')
+        response.headers.set('Content-Disposition','attachment',filename=name)
+    else:
+        response = send_file(BytesIO(data), as_attachment=True, download_name=name,
+                             mimetype='image/png', conditional=False, etag=False, max_age=0)
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
